@@ -344,11 +344,11 @@ static inline uint32_t platform_identity_alt32(void) {
 }
 
 static inline const char *platform_identity_alt_name(char *const buf, const size_t size) {
-    if (buf == NULL || size == 0)
-        return buf;
-    if (gethostname(buf, size) != 0)
-        buf[0] = '\0';
-    buf[size - 1] = '\0';
+    if (buf != NULL && size > 0) {
+        if (gethostname(buf, size) != 0)
+            buf[0] = '\0';
+        buf[size - 1] = '\0';
+    }
     return buf;
 }
 
@@ -498,13 +498,10 @@ static inline int hw_uart_write(__attribute__((unused)) const int port, const ui
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            if (errno == EAGAIN) {
-                struct pollfd p = { .fd = s_hw_uart_fd, .events = POLLOUT };
-                if (poll(&p, 1, 1000) <= 0)
-                    break;
-                continue;
-            }
-            break;
+            if (errno != EAGAIN)
+                break;
+            if (poll(&(struct pollfd){ .fd = s_hw_uart_fd, .events = POLLOUT }, 1, 1000) <= 0)
+                break;
         }
         off += (size_t)n;
     }
@@ -526,8 +523,7 @@ static inline int hw_uart_read(__attribute__((unused)) const int port, uint8_t *
         const int64_t remain_us = deadline - esp_timer_get_time();
         if (remain_us <= 0)
             break;
-        struct pollfd p = { .fd = s_hw_uart_fd, .events = POLLIN };
-        const int pr = poll(&p, 1, (int)(remain_us / 1000) + 1);
+        const int pr = poll(&(struct pollfd){ .fd = s_hw_uart_fd, .events = POLLIN }, 1, (int)(remain_us / 1000) + 1);
         if (pr < 0) {
             if (errno == EINTR)
                 continue;
@@ -560,12 +556,12 @@ static inline esp_err_t hw_uart_flush(__attribute__((unused)) const int port) {
 }
 
 static inline void hw_uart_stop(__attribute__((unused)) const int port) {
-    if (s_hw_uart_fd < 0)
-        return;
-    (void)tcdrain(s_hw_uart_fd);
-    close(s_hw_uart_fd);
-    s_hw_uart_fd = -1;
-    ESP_LOGD("hw_uart", "stopped");
+    if (s_hw_uart_fd >= 0) {
+        (void)tcdrain(s_hw_uart_fd);
+        close(s_hw_uart_fd);
+        s_hw_uart_fd = -1;
+        ESP_LOGD("hw_uart", "stopped");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

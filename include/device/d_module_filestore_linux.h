@@ -246,16 +246,16 @@ static inline int _filestore_linux_read(void *const ctx, const uint32_t id, cons
 
 static inline void _filestore_linux_destroy(void *const ctx, const uint32_t id) {
     filestore_linux_t *const fs = (filestore_linux_t *)ctx;
-    if (fs == NULL || !fs->open)
-        return;
-    _filestore_linux_release(fs, id);
-    _filestore_linux_walk_close(fs); /* a walk holding this entry is no longer a walk of what is here */
-    char path[FILESTORE_LINUX_FULL_MAX];
-    if (_filestore_linux_meta_path(fs, id, path, sizeof(path)))
-        (void)unlink(path);
-    if (_filestore_linux_path(fs, id, path, sizeof(path)) && unlink(path) == 0) {
-        fs->stat_destroy++;
-        _filestore_linux_dr_sync(fs); /* gone, and stays gone */
+    if (fs != NULL && fs->open) {
+        _filestore_linux_release(fs, id);
+        _filestore_linux_walk_close(fs); /* a walk holding this entry is no longer a walk of what is here */
+        char path[FILESTORE_LINUX_FULL_MAX];
+        if (_filestore_linux_meta_path(fs, id, path, sizeof(path)))
+            (void)unlink(path);
+        if (_filestore_linux_path(fs, id, path, sizeof(path)) && unlink(path) == 0) {
+            fs->stat_destroy++;
+            _filestore_linux_dr_sync(fs); /* gone, and stays gone */
+        }
     }
 }
 
@@ -509,12 +509,12 @@ static inline const d_filestore_t *filestore_linux_open(filestore_linux_t *const
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void filestore_linux_close(filestore_linux_t *const fs) {
-    if (fs == NULL || !fs->open)
-        return;
-    _filestore_linux_wr_close(fs);
-    _filestore_linux_rd_close(fs);
-    _filestore_linux_walk_close(fs);
-    fs->open = false;
+    if (fs != NULL && fs->open) {
+        _filestore_linux_wr_close(fs);
+        _filestore_linux_rd_close(fs);
+        _filestore_linux_walk_close(fs);
+        fs->open = false;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

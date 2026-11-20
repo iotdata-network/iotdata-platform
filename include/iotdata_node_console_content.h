@@ -250,48 +250,48 @@ static inline void _iotdata_node_console_content_up_end(iotdata_node_console_con
 static inline void _iotdata_node_console_content_up_line(iotdata_node_console_content_t *const s, const uint32_t now_ms, const char *const line) {
     if (s->line_over) {
         s->up_bad++; /* longer than we said we would take: whatever it is, it is not our line */
-        return;
+    } else {
+        if (strcmp(line, "end") == 0) {
+            iotdata_node_content_insert_abort(s->store, IOTDATA_NODE_CONTENT_ERR_STATE);
+            iotdata_node_console_reply("content: insert %06" PRIx32 " abandoned by the sender at %" PRIu32 " of %" PRIu32 "\n", s->up_id, s->up_seen, s->up_size);
+            _iotdata_node_console_content_up_end(s);
+        } else {
+            if (line[0] != 'd' || line[1] != ' ') {
+                s->up_bad++;
+            } else {
+                char *end = NULL;
+                const unsigned long off = strtoul(line + 2, &end, 10);
+                if (end == line + 2 || end == NULL || *end != ' ') {
+                    s->up_bad++;
+                } else {
+                    uint8_t raw[IOTDATA_NODE_CONSOLE_CONTENT_PAYLOAD];
+                    const int n = _iotdata_node_console_content_decode(end + 1, raw, sizeof(raw));
+                    if (n < 0) {
+                        s->up_bad++;
+                        /* The module must be told, because a line nobody could decode is a hole: left alone, the
+                           next line would arrive at the right offset for a file with a gap in it. */
+                        iotdata_node_content_insert_abort(s->store, IOTDATA_NODE_CONTENT_ERR_CHECKSUM);
+                    } else {
+                        s->up_lines++;
+                        /* The high-water counts what was OFFERED, not what was taken, so a refused insert still knows
+                           when the sender has finished sending and the console can come back. */
+                        if ((uint32_t)off + (uint32_t)n > s->up_seen)
+                            s->up_seen = (uint32_t)off + (uint32_t)n;
+                        (void)iotdata_node_content_insert_write(s->store, (uint32_t)off, raw, (size_t)n, now_ms);
+                        /* The credit, once a window's worth has gone by and again at the end -- the end unconditionally,
+                           because a transfer whose last window is a short one would otherwise never be acknowledged and
+                           a host waiting on credit would wait for the insert timeout instead. */
+                        if (s->up_seen >= s->up_size || s->up_seen - s->up_acked >= (uint32_t)IOTDATA_NODE_CONSOLE_CONTENT_WINDOW) {
+                            s->up_acked = s->up_seen;
+                            iotdata_node_console_reply("content: insert %06" PRIx32 " ack %" PRIu32 "\n", s->up_id, s->up_acked);
+                        }
+                        if (s->up_seen >= s->up_size)
+                            _iotdata_node_console_content_up_end(s);
+                    }
+                }
+            }
+        }
     }
-    if (strcmp(line, "end") == 0) {
-        iotdata_node_content_insert_abort(s->store, IOTDATA_NODE_CONTENT_ERR_STATE);
-        iotdata_node_console_reply("content: insert %06" PRIx32 " abandoned by the sender at %" PRIu32 " of %" PRIu32 "\n", s->up_id, s->up_seen, s->up_size);
-        _iotdata_node_console_content_up_end(s);
-        return;
-    }
-    if (line[0] != 'd' || line[1] != ' ') {
-        s->up_bad++;
-        return;
-    }
-    char *end = NULL;
-    const unsigned long off = strtoul(line + 2, &end, 10);
-    if (end == line + 2 || end == NULL || *end != ' ') {
-        s->up_bad++;
-        return;
-    }
-    uint8_t raw[IOTDATA_NODE_CONSOLE_CONTENT_PAYLOAD];
-    const int n = _iotdata_node_console_content_decode(end + 1, raw, sizeof(raw));
-    if (n < 0) {
-        s->up_bad++;
-        /* The module must be told, because a line nobody could decode is a hole: left alone, the
-           next line would arrive at the right offset for a file with a gap in it. */
-        iotdata_node_content_insert_abort(s->store, IOTDATA_NODE_CONTENT_ERR_CHECKSUM);
-        return;
-    }
-    s->up_lines++;
-    /* The high-water counts what was OFFERED, not what was taken, so a refused insert still knows
-       when the sender has finished sending and the console can come back. */
-    if ((uint32_t)off + (uint32_t)n > s->up_seen)
-        s->up_seen = (uint32_t)off + (uint32_t)n;
-    (void)iotdata_node_content_insert_write(s->store, (uint32_t)off, raw, (size_t)n, now_ms);
-    /* The credit, once a window's worth has gone by and again at the end -- the end unconditionally,
-       because a transfer whose last window is a short one would otherwise never be acknowledged and
-       a host waiting on credit would wait for the insert timeout instead. */
-    if (s->up_seen >= s->up_size || s->up_seen - s->up_acked >= (uint32_t)IOTDATA_NODE_CONSOLE_CONTENT_WINDOW) {
-        s->up_acked = s->up_seen;
-        iotdata_node_console_reply("content: insert %06" PRIx32 " ack %" PRIu32 "\n", s->up_id, s->up_acked);
-    }
-    if (s->up_seen >= s->up_size)
-        _iotdata_node_console_content_up_end(s);
 }
 
 static inline size_t _iotdata_node_console_content_sink(void *const ctx, const uint32_t now_ms, const uint8_t *const buf, const size_t len) {
@@ -326,73 +326,73 @@ static inline void _iotdata_node_console_content_insert(const uint32_t now_ms, c
     iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
     if (argc < 5) {
         iotdata_node_console_reply("content insert <id> <bytes> <crc64>\n");
-        return;
+    } else {
+        if (s->up || s->down || iotdata_node_console_sink_active()) {
+            iotdata_node_console_reply("content: insert refused, the console is already busy\n");
+        } else {
+            const uint32_t id = (uint32_t)(strtoul(argv[2], NULL, 16) & 0xFFFFFFuL);
+            const uint32_t size = (uint32_t)strtoul(argv[3], NULL, 0);
+            const uint64_t crc = (uint64_t)strtoull(argv[4], NULL, 16);
+            const iotdata_node_content_status_t st = iotdata_node_content_insert_begin(s->store, id, size, crc, now_ms);
+            if (st != IOTDATA_NODE_CONTENT_OK) {
+                iotdata_node_console_reply("content: insert %06" PRIx32 " refused, %s\n", id, iotdata_node_content_status_name(st));
+            } else {
+                s->up = true;
+                s->up_id = id;
+                s->up_size = size;
+                s->up_seen = s->up_acked = s->up_lines = s->up_bad = 0u;
+                s->line_len = 0u;
+                s->line_over = false;
+                /* The device says what it will accept rather than the host assuming: the payload size is a
+                   build option here, and a host that guessed it would break the day it changed. */
+                iotdata_node_console_reply("content: insert %06" PRIx32 " ready, %" PRIu32 " bytes, lines of up to %u, window %u (`d <offset> <base64>`, `end` to abandon)\n", id, size, (unsigned)IOTDATA_NODE_CONSOLE_CONTENT_PAYLOAD,
+                                           (unsigned)IOTDATA_NODE_CONSOLE_CONTENT_WINDOW);
+                iotdata_node_console_sink_set(_iotdata_node_console_content_sink, s);
+            }
+        }
     }
-    if (s->up || s->down || iotdata_node_console_sink_active()) {
-        iotdata_node_console_reply("content: insert refused, the console is already busy\n");
-        return;
-    }
-    const uint32_t id = (uint32_t)(strtoul(argv[2], NULL, 16) & 0xFFFFFFuL);
-    const uint32_t size = (uint32_t)strtoul(argv[3], NULL, 0);
-    const uint64_t crc = (uint64_t)strtoull(argv[4], NULL, 16);
-    const iotdata_node_content_status_t st = iotdata_node_content_insert_begin(s->store, id, size, crc, now_ms);
-    if (st != IOTDATA_NODE_CONTENT_OK) {
-        iotdata_node_console_reply("content: insert %06" PRIx32 " refused, %s\n", id, iotdata_node_content_status_name(st));
-        return;
-    }
-    s->up = true;
-    s->up_id = id;
-    s->up_size = size;
-    s->up_seen = s->up_acked = s->up_lines = s->up_bad = 0u;
-    s->line_len = 0u;
-    s->line_over = false;
-    /* The device says what it will accept rather than the host assuming: the payload size is a
-       build option here, and a host that guessed it would break the day it changed. */
-    iotdata_node_console_reply("content: insert %06" PRIx32 " ready, %" PRIu32 " bytes, lines of up to %u, window %u (`d <offset> <base64>`, `end` to abandon)\n", id, size, (unsigned)IOTDATA_NODE_CONSOLE_CONTENT_PAYLOAD,
-                               (unsigned)IOTDATA_NODE_CONSOLE_CONTENT_WINDOW);
-    iotdata_node_console_sink_set(_iotdata_node_console_content_sink, s);
 }
 
 static inline void _iotdata_node_console_content_download(__attribute__((unused)) const uint32_t now_ms, const int argc, char **const argv) {
     iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
     if (argc < 3) {
         iotdata_node_console_reply("content download <id>\n");
-        return;
+    } else {
+        if (s->up || s->down || iotdata_node_console_sink_active()) {
+            iotdata_node_console_reply("content: download refused, the console is already busy\n");
+        } else {
+            const uint32_t id = (uint32_t)(strtoul(argv[2], NULL, 16) & 0xFFFFFFuL);
+            uint32_t total = 0u, held = 0u;
+            if (!iotdata_node_content_stat(s->store, id, &total, &held)) {
+                iotdata_node_console_reply("content: download %06" PRIx32 " refused, %s\n", id, iotdata_node_content_status_name(IOTDATA_NODE_CONTENT_ERR_ABSENT));
+            } else {
+                s->down = true;
+                s->down_id = id;
+                s->down_off = 0u;
+                s->down_size = held;
+                s->down_crc = _IOTDATA_CRC64_INIT;
+                /* The length first so the far end can size its buffer; the sum LAST, because it is computed
+                   from what was actually read rather than from a second pass over the file. */
+                iotdata_node_console_reply("content: download %06" PRIx32 " begin, %" PRIu32 " bytes%s\n", id, held, (held == total) ? "" : " (INCOMPLETE)");
+            }
+        }
     }
-    if (s->up || s->down || iotdata_node_console_sink_active()) {
-        iotdata_node_console_reply("content: download refused, the console is already busy\n");
-        return;
-    }
-    const uint32_t id = (uint32_t)(strtoul(argv[2], NULL, 16) & 0xFFFFFFuL);
-    uint32_t total = 0u, held = 0u;
-    if (!iotdata_node_content_stat(s->store, id, &total, &held)) {
-        iotdata_node_console_reply("content: download %06" PRIx32 " refused, %s\n", id, iotdata_node_content_status_name(IOTDATA_NODE_CONTENT_ERR_ABSENT));
-        return;
-    }
-    s->down = true;
-    s->down_id = id;
-    s->down_off = 0u;
-    s->down_size = held;
-    s->down_crc = _IOTDATA_CRC64_INIT;
-    /* The length first so the far end can size its buffer; the sum LAST, because it is computed
-       from what was actually read rather than from a second pass over the file. */
-    iotdata_node_console_reply("content: download %06" PRIx32 " begin, %" PRIu32 " bytes%s\n", id, held, (held == total) ? "" : " (INCOMPLETE)");
 }
 
 static inline void _iotdata_node_console_content_status(__attribute__((unused)) const uint32_t now_ms) {
     const iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
     if (s->store == NULL) {
         iotdata_node_console_reply("content: no store\n");
-        return;
-    }
-    uint32_t id = 0u, have = 0u, want = 0u;
-    if (iotdata_node_content_insert_active(s->store)) {
-        iotdata_node_content_insert_progress(s->store, &id, &have, &want);
-        iotdata_node_console_reply("content: insert %06" PRIx32 " in flight, %" PRIu32 " of %" PRIu32 " bytes, %" PRIu32 " lines, %" PRIu32 " refused\n", id, have, want, s->up_lines, s->up_bad);
-    } else if (s->down) {
-        iotdata_node_console_reply("content: download %06" PRIx32 " running, %" PRIu32 " of %" PRIu32 " bytes\n", s->down_id, s->down_off, s->down_size);
     } else {
-        iotdata_node_console_reply("content: %" PRIu32 " files, %" PRIu32 " bytes free, idle\n", iotdata_node_content_count(s->store), iotdata_node_content_space(s->store));
+        uint32_t id = 0u, have = 0u, want = 0u;
+        if (iotdata_node_content_insert_active(s->store)) {
+            iotdata_node_content_insert_progress(s->store, &id, &have, &want);
+            iotdata_node_console_reply("content: insert %06" PRIx32 " in flight, %" PRIu32 " of %" PRIu32 " bytes, %" PRIu32 " lines, %" PRIu32 " refused\n", id, have, want, s->up_lines, s->up_bad);
+        } else if (s->down) {
+            iotdata_node_console_reply("content: download %06" PRIx32 " running, %" PRIu32 " of %" PRIu32 " bytes\n", s->down_id, s->down_off, s->down_size);
+        } else {
+            iotdata_node_console_reply("content: %" PRIu32 " files, %" PRIu32 " bytes free, idle\n", iotdata_node_content_count(s->store), iotdata_node_content_space(s->store));
+        }
     }
 }
 
@@ -450,16 +450,16 @@ static inline void _iotdata_node_console_content_tick_down(iotdata_node_console_
  * -- and a caller that then has no clock to hand it. */
 static inline void iotdata_node_console_content_tick(__attribute__((unused)) const uint32_t now_ms) {
     iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
-    if (s->store == NULL)
-        return;
-    if (s->up && !iotdata_node_content_insert_active(s->store)) {
-        iotdata_node_console_reply("content: insert %06" PRIx32 " gave up at %" PRIu32 " of %" PRIu32 ", %s\n", s->up_id, s->up_seen, s->up_size, iotdata_node_content_status_name(iotdata_node_content_insert_why(s->store)));
-        _iotdata_node_console_content_up_end(s);
+    if (s->store != NULL) {
+        if (s->up && !iotdata_node_content_insert_active(s->store)) {
+            iotdata_node_console_reply("content: insert %06" PRIx32 " gave up at %" PRIu32 " of %" PRIu32 ", %s\n", s->up_id, s->up_seen, s->up_size, iotdata_node_content_status_name(iotdata_node_content_insert_why(s->store)));
+            _iotdata_node_console_content_up_end(s);
+        }
+        if (!s->up && iotdata_node_console_sink_active())
+            iotdata_node_console_sink_clear(); /* the sink outlived its transfer: the console comes back */
+        if (s->down)
+            _iotdata_node_console_content_tick_down(s);
     }
-    if (!s->up && iotdata_node_console_sink_active())
-        iotdata_node_console_sink_clear(); /* the sink outlived its transfer: the console comes back */
-    if (s->down)
-        _iotdata_node_console_content_tick_down(s);
 }
 
 /* What the store's tick said, in words, for an app that would otherwise write this out itself. */

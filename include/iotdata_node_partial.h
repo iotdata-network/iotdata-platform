@@ -98,23 +98,23 @@ static inline bool iotdata_node_partial_of(const iotdata_decoder_t *const dec, c
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_partial_begin(iotdata_node_partial_t *const p, const uint16_t fallback_id) {
-    if (p == NULL)
-        return;
-    if (p->cursor == 0 && p->index == 0)
-        p->id = fallback_id;
-    p->more = false;
+    if (p != NULL) {
+        if (p->cursor == 0 && p->index == 0)
+            p->id = fallback_id;
+        p->more = false;
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_partial_sent(iotdata_node_partial_t *const p) {
-    if (p == NULL)
-        return;
-    if (p->more) {
-        p->index = (uint8_t)(p->index + p->chunk);
-    } else {
-        p->index = 0;
-        p->cursor = 0;
+    if (p != NULL) {
+        if (p->more) {
+            p->index = (uint8_t)(p->index + p->chunk);
+        } else {
+            p->index = 0;
+            p->cursor = 0;
+        }
     }
 }
 

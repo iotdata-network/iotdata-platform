@@ -145,24 +145,24 @@ void led_start(led_handle_t *const handle, const led_pattern_t pattern, const ui
     case LED_PATTERN_SOLID:
         ESP_ERROR_CHECK(gpio_set_level(handle->config->pins.gpio_led, LED_LEVEL_ON));
         handle->busy = true;
-        return;
+        break;
 
     case LED_PATTERN_BLINK:
         handle->blink_count = arg > 0 ? (int)arg : 1;
         led_timer_init(handle);
         handle->busy = true;
         hw_timer_start_periodic(handle->timer, handle->config->blink_ms * US_PER_MS);
-        return;
+        break;
 
     case LED_PATTERN_PULSE:
         led_timer_init(handle);
         handle->busy = true;
         hw_timer_start_periodic(handle->timer, (arg > 0 ? arg : handle->config->pulse_slow_ms) * US_PER_MS);
-        return;
+        break;
 
     case LED_PATTERN_OFF:
     default:
-        return;
+        break;
     }
 }
 

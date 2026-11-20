@@ -132,17 +132,17 @@ static bool iotdata_node_config_cart_limit_ok(__attribute__((unused)) const iotd
 #ifndef IOTDATA_NODE_CONFIG_NO_APPLY
 
 static inline void iotdata_node_config_cart_apply(cart_config_t *const c, const gpio_num_t pin_power, const gpio_num_t pin_live) {
-    if (c == NULL)
-        return;
-    c->pin_power = pin_power;
-    c->pin_live = pin_live;
-    c->interval_ms = (uint32_t)iotdata_node_config_u16(CART_INTERVAL_MIN) * 60u * 1000u;
-    c->boot_ms = (uint32_t)iotdata_node_config_u16(CART_BOOT_S) * 1000u;
-    c->silent_ms = (uint32_t)iotdata_node_config_u16(CART_SILENT_S) * 1000u;
-    c->settle_ms = (uint32_t)iotdata_node_config_u16(CART_SETTLE_S) * 1000u;
-    c->limit_ms = (uint32_t)iotdata_node_config_u16(CART_LIMIT_MIN) * 60u * 1000u;
-    c->retry_ms = (uint32_t)iotdata_node_config_u16(CART_RETRY_MIN) * 60u * 1000u;
-    c->retry_max = iotdata_node_config_u8(CART_RETRY_MAX);
+    if (c != NULL) {
+        c->pin_power = pin_power;
+        c->pin_live = pin_live;
+        c->interval_ms = (uint32_t)iotdata_node_config_u16(CART_INTERVAL_MIN) * 60u * 1000u;
+        c->boot_ms = (uint32_t)iotdata_node_config_u16(CART_BOOT_S) * 1000u;
+        c->silent_ms = (uint32_t)iotdata_node_config_u16(CART_SILENT_S) * 1000u;
+        c->settle_ms = (uint32_t)iotdata_node_config_u16(CART_SETTLE_S) * 1000u;
+        c->limit_ms = (uint32_t)iotdata_node_config_u16(CART_LIMIT_MIN) * 60u * 1000u;
+        c->retry_ms = (uint32_t)iotdata_node_config_u16(CART_RETRY_MIN) * 60u * 1000u;
+        c->retry_max = iotdata_node_config_u8(CART_RETRY_MAX);
+    }
 }
 
 #endif /* !IOTDATA_NODE_CONFIG_NO_APPLY */

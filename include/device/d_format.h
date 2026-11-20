@@ -37,18 +37,18 @@ __attribute__((format(printf, 3, 4))) static inline char *snprintf_inline(char *
  * than lost or overrun.
  */
 static inline void version_append(char *const dst, const size_t size, size_t *const n, const char *const src) {
-    if (dst == NULL || size == 0)
-        return;
-    for (const char *p = src; p != NULL && *p != '\0' && *n + 1u < size; p++)
-        dst[(*n)++] = (*p == '/' || *p == '+' || *p == ',' || *p == ' ' || *p < 0x20) ? '-' : ((*p >= 'A' && *p <= 'Z') ? (char)(*p + ('a' - 'A')) : *p);
-    dst[*n] = '\0';
+    if (dst != NULL && size > 0) {
+        for (const char *p = src; p != NULL && *p != '\0' && *n + 1u < size; p++)
+            dst[(*n)++] = (*p == '/' || *p == '+' || *p == ',' || *p == ' ' || *p < 0x20) ? '-' : ((*p >= 'A' && *p <= 'Z') ? (char)(*p + ('a' - 'A')) : *p);
+        dst[*n] = '\0';
+    }
 }
 
 static inline void version_sep(char *const dst, const size_t size, size_t *const n, const char ch) {
-    if (dst == NULL || size == 0 || *n + 1u >= size)
-        return;
-    dst[(*n)++] = ch;
-    dst[*n] = '\0';
+    if (dst != NULL && size > 0 && *n + 1u < size) {
+        dst[(*n)++] = ch;
+        dst[*n] = '\0';
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

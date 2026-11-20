@@ -89,17 +89,17 @@ static inline void _iotdata_node_settings_show_report(const iotdata_node_console
     const char *const name = iotdata_node_tlv_name(subject);
     if (r == NULL) { /* only a subject the table has no room for -- seeding gives every other one a record */
         emit("  %-14s (no record: the schedule is full)\n", (name != NULL) ? name : "?");
-        return;
+    } else {
+        /* ON_PERIOD clear prints as "never" rather than as a zero with a caveat beside it: the zero is
+           not a missing number, it is the answer. Two emits rather than a formatted buffer, so this
+           file needs nothing of stdio beyond the callback it was handed. */
+        emit("  %-14s at-startup=%-3s period-s=", (name != NULL) ? name : "?", (r->flags & IOTDATA_NODE_REPORT_AT_STARTUP) ? "on" : "off");
+        if ((r->flags & IOTDATA_NODE_REPORT_ON_PERIOD) != 0u)
+            emit("%-8u", (unsigned)r->period_s);
+        else
+            emit("%-8s", "never");
+        emit(" on-change=%-3s on-event=%s%s\n", (r->flags & IOTDATA_NODE_REPORT_ON_CHANGE) ? "on" : "off", (r->flags & IOTDATA_NODE_REPORT_ON_EVENT) ? "on" : "off", iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "");
     }
-    /* ON_PERIOD clear prints as "never" rather than as a zero with a caveat beside it: the zero is
-       not a missing number, it is the answer. Two emits rather than a formatted buffer, so this
-       file needs nothing of stdio beyond the callback it was handed. */
-    emit("  %-14s at-startup=%-3s period-s=", (name != NULL) ? name : "?", (r->flags & IOTDATA_NODE_REPORT_AT_STARTUP) ? "on" : "off");
-    if ((r->flags & IOTDATA_NODE_REPORT_ON_PERIOD) != 0u)
-        emit("%-8u", (unsigned)r->period_s);
-    else
-        emit("%-8s", "never");
-    emit(" on-change=%-3s on-event=%s%s\n", (r->flags & IOTDATA_NODE_REPORT_ON_CHANGE) ? "on" : "off", (r->flags & IOTDATA_NODE_REPORT_ON_EVENT) ? "on" : "off", iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "");
 }
 
 /* UNUSED IS NOT AN ERROR HERE: including the adapter and registering the command are separate

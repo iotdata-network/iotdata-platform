@@ -182,14 +182,13 @@ esp_err_t hw_i2c_bus_start(const gpio_num_t sda, const gpio_num_t scl, __attribu
 // ------------------------------------------------------------------------------------------------------------------------
 
 void hw_i2c_bus_stop(void) {
-    if (!s_i2c_bus)
-        return;
-    assert(!s_i2c_dev);
-
-    ESP_ERROR_CHECK(i2c_del_master_bus(s_i2c_bus));
-    s_i2c_bus = NULL;
-    _hw_i2c_pins_disable();
-    ESP_LOGD("hw_i2c", "bus stopped: pins released");
+    if (s_i2c_bus) {
+        assert(!s_i2c_dev);
+        ESP_ERROR_CHECK(i2c_del_master_bus(s_i2c_bus));
+        s_i2c_bus = NULL;
+        _hw_i2c_pins_disable();
+        ESP_LOGD("hw_i2c", "bus stopped: pins released");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

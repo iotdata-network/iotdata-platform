@@ -141,26 +141,26 @@ static inline bool iotdata_node_settings_window_is_valid(const uint16_t seconds)
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_settings_defaults(iotdata_node_settings_t *const s, const uint16_t station) {
-    if (!s)
-        return;
-    *s = (iotdata_node_settings_t){
-        .station = station,
-        .window_s = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S,
-        .interval_m = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M,
-        .offset_m = 0,
-    };
-    for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT && s->report_count < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; t++)
-        if (iotdata_node_tlv_is_reportable(t)) {
-            const bool startup = ((IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP >> t) & 1u) != 0u;
-            const uint16_t period_s = (t == IOTDATA_NODE_TLV_STATUS) ? (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S : 0u;
-            s->report[s->report_count++] = (iotdata_node_settings_report_t){
-                .subject = t,
-                .flags = (uint16_t)((startup ? IOTDATA_NODE_REPORT_AT_STARTUP : 0u) | ((period_s > 0u) ? IOTDATA_NODE_REPORT_ON_PERIOD : 0u)),
-                .period_s = period_s,
-                .change_s = 0,
-                .events = 0,
-            };
-        }
+    if (s) {
+        *s = (iotdata_node_settings_t){
+            .station = station,
+            .window_s = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S,
+            .interval_m = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M,
+            .offset_m = 0,
+        };
+        for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT && s->report_count < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; t++)
+            if (iotdata_node_tlv_is_reportable(t)) {
+                const bool startup = ((IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP >> t) & 1u) != 0u;
+                const uint16_t period_s = (t == IOTDATA_NODE_TLV_STATUS) ? (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S : 0u;
+                s->report[s->report_count++] = (iotdata_node_settings_report_t){
+                    .subject = t,
+                    .flags = (uint16_t)((startup ? IOTDATA_NODE_REPORT_AT_STARTUP : 0u) | ((period_s > 0u) ? IOTDATA_NODE_REPORT_ON_PERIOD : 0u)),
+                    .period_s = period_s,
+                    .change_s = 0,
+                    .events = 0,
+                };
+            }
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -586,12 +586,12 @@ _Static_assert(IOTDATA_NODE_SETTINGS_PIN_STATION == (1u << 0) && IOTDATA_NODE_SE
                "the scalar pin bits must match the scalar key indices");
 
 static inline void iotdata_node_settings_key_pin(const int i) {
-    if (i < 0 || i >= IOTDATA_NODE_SETTINGS_KEY_COUNT)
-        return;
-    if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT)
-        iotdata_node_settings_pin((uint8_t)(1u << i)); /* STATION, WINDOW, INTERVAL, OFFSET, in order */
-    else
-        iotdata_node_settings_pin_report(_iotdata_node_settings_key_subject(i));
+    if (i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT) {
+        if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT)
+            iotdata_node_settings_pin((uint8_t)(1u << i)); /* STATION, WINDOW, INTERVAL, OFFSET, in order */
+        else
+            iotdata_node_settings_pin_report(_iotdata_node_settings_key_subject(i));
+    }
 }
 
 static inline bool iotdata_node_settings_key_is_pinned(const int i) {

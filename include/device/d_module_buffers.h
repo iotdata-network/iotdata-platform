@@ -557,16 +557,16 @@ static inline uint16_t buffer_queue_remove_tag(buffer_queue_t *const q, const ui
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void buffer_queue_clear(buffer_queue_t *const q) {
-    if (q->used == 0)
-        return;
-    BUFFER_LOCK_ACQUIRE(&q->lock);
-    for (uint16_t i = 0; i < q->size; i++)
-        if (q->slot[i].valid) {
-            buffer_unref(q->pool, q->slot[i].buf);
-            q->slot[i].valid = false;
-        }
-    q->used = 0;
-    BUFFER_LOCK_RELEASE(&q->lock);
+    if (q->used > 0) {
+        BUFFER_LOCK_ACQUIRE(&q->lock);
+        for (uint16_t i = 0; i < q->size; i++)
+            if (q->slot[i].valid) {
+                buffer_unref(q->pool, q->slot[i].buf);
+                q->slot[i].valid = false;
+            }
+        q->used = 0;
+        BUFFER_LOCK_RELEASE(&q->lock);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

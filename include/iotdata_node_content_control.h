@@ -218,47 +218,47 @@ static inline void _iotdata_node_content_control_inspect_ota(const uint32_t id, 
         return; /* not one, and silence is the right answer: most content is not firmware */
     if (pst != IOTDATA_NODE_OTA_OK) {
         _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota header: %s", id, iotdata_node_ota_status_name(pst));
-        return;
+    } else {
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota app=%s semver=%s stamp=%s", id, h.app, h.semver, h.stamp);
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota form=%s codec=%s flags=0x%02x bootloader>=%" PRIu32, id, iotdata_node_ota_form_name(h.form), iotdata_node_ota_codec_name(h.codec), (unsigned)h.flags, h.bootloader_min);
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota output=%" PRIu32 " payload=%" PRIu32 " at %u hashes=%s%s%s", id, h.output_size, h.payload_size, (unsigned)h.payload_offset, h.has_target_hash ? "target " : "",
+                                          h.has_base_hash ? "base " : "", h.has_payload_hash ? "payload" : "");
+        /* The length check is the one that needs the WHOLE file, and the whole file is what the store
+           says it holds -- so a bundle that arrived short is caught here and not at the far end of a
+           decode, which is the entire argument for PAYLOAD_SIZE existing. */
+        if (_iotdata_node_content_control_device == NULL)
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota check: not judged (this build declares nothing about itself)", id);
+        else {
+            const iotdata_node_ota_status_t cst = iotdata_node_ota_check(&h, _iotdata_node_content_control_device, (size_t)file_len);
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota check: %s", id, iotdata_node_ota_status_name(cst));
+        }
     }
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota app=%s semver=%s stamp=%s", id, h.app, h.semver, h.stamp);
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota form=%s codec=%s flags=0x%02x bootloader>=%" PRIu32, id, iotdata_node_ota_form_name(h.form), iotdata_node_ota_codec_name(h.codec), (unsigned)h.flags, h.bootloader_min);
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota output=%" PRIu32 " payload=%" PRIu32 " at %u hashes=%s%s%s", id, h.output_size, h.payload_size, (unsigned)h.payload_offset, h.has_target_hash ? "target " : "",
-                                      h.has_base_hash ? "base " : "", h.has_payload_hash ? "payload" : "");
-    /* The length check is the one that needs the WHOLE file, and the whole file is what the store
-       says it holds -- so a bundle that arrived short is caught here and not at the far end of a
-       decode, which is the entire argument for PAYLOAD_SIZE existing. */
-    if (_iotdata_node_content_control_device == NULL) {
-        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota check: not judged (this build declares nothing about itself)", id);
-        return;
-    }
-    const iotdata_node_ota_status_t cst = iotdata_node_ota_check(&h, _iotdata_node_content_control_device, (size_t)file_len);
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " ota check: %s", id, iotdata_node_ota_status_name(cst));
 }
 
 static inline void _iotdata_node_content_control_inspect(iotdata_node_content_t *const c, const uint32_t id) {
     uint32_t total = 0u, held = 0u;
     if (!iotdata_node_content_stat(c, id, &total, &held)) {
         _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " %s", id, iotdata_node_content_status_name(IOTDATA_NODE_CONTENT_ERR_ABSENT));
-        return;
-    }
-    /* THREE ANSWERS AND NOT TWO, because describe() returns 0 for two different situations and
-       `orphan` was being printed for both: a file nobody owns, which on a build with no consumer
-       registered is EVERY file and perfectly normal, and a file whose owner declines to say
-       anything, which is an owned file and not an orphan at all. Asking who owns it separates
-       them, and the honest wording for the common case says what is true rather than sounding an
-       alarm about it. */
-    char what[IOTDATA_NODE_CONTENT_DESCRIBE_MAX];
-    const int n = iotdata_node_content_describe(c, id, what, sizeof(what));
-    const char *const owner = iotdata_node_content_owner(c, id);
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " %" PRIu32 " of %" PRIu32 " bytes%s -- %s", id, held, total, iotdata_node_content_id_is_scratch(id) ? ", scratch" : "",
-                                      (n > 0)           ? what
-                                      : (owner != NULL) ? "claimed, and its owner says nothing about it"
-                                                        : "nobody has claimed it");
+    } else {
+        /* THREE ANSWERS AND NOT TWO, because describe() returns 0 for two different situations and
+           `orphan` was being printed for both: a file nobody owns, which on a build with no consumer
+           registered is EVERY file and perfectly normal, and a file whose owner declines to say
+           anything, which is an owned file and not an orphan at all. Asking who owns it separates
+           them, and the honest wording for the common case says what is true rather than sounding an
+           alarm about it. */
+        char what[IOTDATA_NODE_CONTENT_DESCRIBE_MAX];
+        const int n = iotdata_node_content_describe(c, id, what, sizeof(what));
+        const char *const owner = iotdata_node_content_owner(c, id);
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " %" PRIu32 " of %" PRIu32 " bytes%s -- %s", id, held, total, iotdata_node_content_id_is_scratch(id) ? ", scratch" : "",
+                                          (n > 0)           ? what
+                                          : (owner != NULL) ? "claimed, and its owner says nothing about it"
+                                                            : "nobody has claimed it");
 
-    uint8_t peek[IOTDATA_NODE_CONTENT_CONTROL_PEEK_BYTES];
-    const uint32_t want = (held < (uint32_t)sizeof(peek)) ? held : (uint32_t)sizeof(peek);
-    if (want >= (uint32_t)IOTDATA_NODE_OTA_MAGIC_LEN && iotdata_node_content_read(c, id, 0u, peek, want) == (int)want)
-        _iotdata_node_content_control_inspect_ota(id, peek, (size_t)want, held);
+        uint8_t peek[IOTDATA_NODE_CONTENT_CONTROL_PEEK_BYTES];
+        const uint32_t want = (held < (uint32_t)sizeof(peek)) ? held : (uint32_t)sizeof(peek);
+        if (want >= (uint32_t)IOTDATA_NODE_OTA_MAGIC_LEN && iotdata_node_content_read(c, id, 0u, peek, want) == (int)want)
+            _iotdata_node_content_control_inspect_ota(id, peek, (size_t)want, held);
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

@@ -1142,36 +1142,36 @@ __attribute__((unused)) static void iotdata_node_config_console(const iotdata_no
         emit("config: %u entries%s\n", (unsigned)IOTDATA_NODE_CFG_COUNT, iotdata_node_config_persists(_iotdata_node_config_console_ds) ? "" : " (NOT PERSISTED: nowhere to write them)");
         for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
             _iotdata_node_config_show(emit, i, false);
-        return;
+    } else {
+        const int i = iotdata_node_config_index_by_name(argv[1]);
+        if (i < 0)
+            emit("%s: no such entry (try `%s` with no argument)\n", argv[1], argv[0]);
+        else {
+            if (argc < 3)
+                _iotdata_node_config_show(emit, i, true);
+            else {
+                iotdata_node_config_value_t v;
+                if (!_iotdata_node_config_parse(&iotdata_node_config_table[i], argv[2], &v))
+                    emit("%s: '%s' is not a %s\n", iotdata_node_config_table[i].name, argv[2], _iotdata_node_config_type_name(iotdata_node_config_table[i].type));
+                else {
+                    iotdata_node_config_update_t u;
+                    iotdata_node_config_update_begin(&u, false);
+                    bool reboot = false;
+                    if (!iotdata_node_config_update_stage(&u, iotdata_node_config_table[i].id, &v) || !iotdata_node_config_update_commit(&u, _iotdata_node_config_console_ds, &reboot)) {
+                        const char *const why = iotdata_node_config_refusal(iotdata_node_config_table[i].id, false);
+                        emit("%s: refused -- %s\n", iotdata_node_config_table[i].name, (why != NULL) ? why : "out of range, or a cross-entry rule");
+                        _iotdata_node_config_show(emit, i, true); /* the response is the truth: say what it still is, and why */
+                    } else {
+                        _iotdata_node_config_show(emit, i, false);
+                        if (reboot)
+                            emit("  (requires restart)\n");
+                        if (!iotdata_node_config_persists(_iotdata_node_config_console_ds))
+                            emit("  (not persisted: this node has nowhere to write it)\n");
+                    }
+                }
+            }
+        }
     }
-    const int i = iotdata_node_config_index_by_name(argv[1]);
-    if (i < 0) {
-        emit("%s: no such entry (try `%s` with no argument)\n", argv[1], argv[0]);
-        return;
-    }
-    if (argc < 3) {
-        _iotdata_node_config_show(emit, i, true);
-        return;
-    }
-    iotdata_node_config_value_t v;
-    if (!_iotdata_node_config_parse(&iotdata_node_config_table[i], argv[2], &v)) {
-        emit("%s: '%s' is not a %s\n", iotdata_node_config_table[i].name, argv[2], _iotdata_node_config_type_name(iotdata_node_config_table[i].type));
-        return;
-    }
-    iotdata_node_config_update_t u;
-    iotdata_node_config_update_begin(&u, false);
-    bool reboot = false;
-    if (!iotdata_node_config_update_stage(&u, iotdata_node_config_table[i].id, &v) || !iotdata_node_config_update_commit(&u, _iotdata_node_config_console_ds, &reboot)) {
-        const char *const why = iotdata_node_config_refusal(iotdata_node_config_table[i].id, false);
-        emit("%s: refused -- %s\n", iotdata_node_config_table[i].name, (why != NULL) ? why : "out of range, or a cross-entry rule");
-        _iotdata_node_config_show(emit, i, true); /* the response is the truth: say what it still is, and why */
-        return;
-    }
-    _iotdata_node_config_show(emit, i, false);
-    if (reboot)
-        emit("  (requires restart)\n");
-    if (!iotdata_node_config_persists(_iotdata_node_config_console_ds))
-        emit("  (not persisted: this node has nowhere to write it)\n");
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

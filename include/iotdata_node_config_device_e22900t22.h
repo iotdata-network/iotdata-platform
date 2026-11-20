@@ -132,20 +132,20 @@ static inline bool iotdata_node_config_lora_changed(__attribute__((unused)) cons
 #ifndef IOTDATA_NODE_CONFIG_NO_APPLY
 
 static inline void iotdata_node_config_lora_apply(lora_config_t *const c) {
-    if (c == NULL)
-        return;
-    c->module = IOTDATA_NODE_CONFIG_LORA_MODULE;
-    c->rssi_packet = LORA_RSSI_PACKET_DEFAULT;
-    c->rssi_channel = LORA_RSSI_CHANNEL_DEFAULT;
-    c->e22_address = iotdata_node_config_u16(LORA_ADDRESS);
-    c->e22_network = iotdata_node_config_u8(LORA_NETWORK);
-    c->channel = iotdata_node_config_u8(LORA_CHANNEL);
-    c->transmit_power = iotdata_node_config_u8(LORA_TRANSMIT_POWER);
-    c->air_data_rate = iotdata_node_config_u16(LORA_PACKET_RATE);
-    c->packet_size = iotdata_node_config_u8(LORA_PACKET_SIZE);
-    c->listen_before_transmit = iotdata_node_config_bool(LORA_LBT);
-    c->crypt = iotdata_node_config_u16(LORA_CRYPT);
-    c->debug = iotdata_node_config_bool(LORA_DEBUG);
+    if (c != NULL) {
+        c->module = IOTDATA_NODE_CONFIG_LORA_MODULE;
+        c->rssi_packet = LORA_RSSI_PACKET_DEFAULT;
+        c->rssi_channel = LORA_RSSI_CHANNEL_DEFAULT;
+        c->e22_address = iotdata_node_config_u16(LORA_ADDRESS);
+        c->e22_network = iotdata_node_config_u8(LORA_NETWORK);
+        c->channel = iotdata_node_config_u8(LORA_CHANNEL);
+        c->transmit_power = iotdata_node_config_u8(LORA_TRANSMIT_POWER);
+        c->air_data_rate = iotdata_node_config_u16(LORA_PACKET_RATE);
+        c->packet_size = iotdata_node_config_u8(LORA_PACKET_SIZE);
+        c->listen_before_transmit = iotdata_node_config_bool(LORA_LBT);
+        c->crypt = iotdata_node_config_u16(LORA_CRYPT);
+        c->debug = iotdata_node_config_bool(LORA_DEBUG);
+    }
 }
 
 #endif /* !IOTDATA_NODE_CONFIG_NO_APPLY */

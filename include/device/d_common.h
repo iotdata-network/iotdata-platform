@@ -82,21 +82,21 @@ const char *d_bytes_hex_str(char *const buf, const int buf_size, const uint8_t *
 typedef void (*d_bytes_emit_fn)(const char *line);
 
 void d_bytes_hex_log(const d_bytes_emit_fn emit, const uint8_t *const data, const int size) {
-    if (emit == NULL || data == NULL)
-        return;
-    const int bpl = 16;
-    for (int offset = 0; offset < size; offset += bpl) {
-        char line[128];
-        int pos = snprintf(line, sizeof(line), "%04X: ", offset);
-        for (int i = 0; i < bpl; i++)
-            if (offset + i < size)
-                pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%02" PRIX8 " ", i == bpl / 2 ? " " : "", data[offset + i]);
-            else
-                pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s   ", i == bpl / 2 ? " " : "");
-        pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " ");
-        for (int i = 0; i < bpl && offset + i < size; i++)
-            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%c", i == bpl / 2 ? " " : "", isprint(data[offset + i]) ? (char)data[offset + i] : '.');
-        emit(line);
+    if (emit != NULL && data != NULL) {
+        const int bpl = 16;
+        for (int offset = 0; offset < size; offset += bpl) {
+            char line[128];
+            int pos = snprintf(line, sizeof(line), "%04X: ", offset);
+            for (int i = 0; i < bpl; i++)
+                if (offset + i < size)
+                    pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%02" PRIX8 " ", i == bpl / 2 ? " " : "", data[offset + i]);
+                else
+                    pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s   ", i == bpl / 2 ? " " : "");
+            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " ");
+            for (int i = 0; i < bpl && offset + i < size; i++)
+                pos += snprintf(line + pos, sizeof(line) - (size_t)pos, "%s%c", i == bpl / 2 ? " " : "", isprint(data[offset + i]) ? (char)data[offset + i] : '.');
+            emit(line);
+        }
     }
 }
 

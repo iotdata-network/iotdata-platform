@@ -209,17 +209,17 @@ static void iotdata_node_con_cmd_stat(const iotdata_node_console_emit_fn emit, _
 static void iotdata_node_con_cmd_logl(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, int argc, char **argv) {
     if (argc < 2) {
         emit("log level = %s\n", console_log_level_name(platform_log_level_get()));
-        return;
+    } else {
+        platform_log_level_t lvl;
+        if (!console_log_level_parse(argv[1], &lvl)) {
+            emit("logl: unknown level '%s' (none|error|warn|info|debug|verbose | 0..5)\n", argv[1]);
+        } else {
+            /* A CEILING, NOT A FLOOR: a build that compiled a level out stays quiet however high this goes
+               (CONFIG_LOG_MAXIMUM_LEVEL on a device), so the answer is read back rather than assumed. */
+            platform_log_level_set(lvl);
+            emit("log level = %s\n", console_log_level_name(platform_log_level_get()));
+        }
     }
-    platform_log_level_t lvl;
-    if (!console_log_level_parse(argv[1], &lvl)) {
-        emit("logl: unknown level '%s' (none|error|warn|info|debug|verbose | 0..5)\n", argv[1]);
-        return;
-    }
-    /* A CEILING, NOT A FLOOR: a build that compiled a level out stays quiet however high this goes
-       (CONFIG_LOG_MAXIMUM_LEVEL on a device), so the answer is read back rather than assumed. */
-    platform_log_level_set(lvl);
-    emit("log level = %s\n", console_log_level_name(platform_log_level_get()));
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -261,23 +261,23 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *line) {
     int argc = 0;
     for (char *tok = strtok(line, " \t"); tok != NULL && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
         argv[argc++] = tok;
-    if (argc == 0)
-        return; /* blank line */
-    if (strcmp(argv[0], "help") == 0) {
-        iotdata_node_con_cmd_help(iotdata_node_console_reply);
-        return;
+    if (argc > 0) {
+        if (strcmp(argv[0], "help") == 0) {
+            iotdata_node_con_cmd_help(iotdata_node_console_reply);
+        } else {
+            for (size_t i = 0; iotdata_node_con_builtin[i].name != NULL; i++) /* built-ins win a name clash */
+                if (strcmp(argv[0], iotdata_node_con_builtin[i].name) == 0) {
+                    iotdata_node_con_builtin[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
+                    return;
+                }
+            for (size_t i = 0; i < iotdata_node_con_app_n; i++)
+                if (strcmp(argv[0], iotdata_node_con_app[i].name) == 0) {
+                    iotdata_node_con_app[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
+                    return;
+                }
+            iotdata_node_console_reply("unknown command '%s' (try 'help')\n", argv[0]);
+        }
     }
-    for (size_t i = 0; iotdata_node_con_builtin[i].name != NULL; i++) /* built-ins win a name clash */
-        if (strcmp(argv[0], iotdata_node_con_builtin[i].name) == 0) {
-            iotdata_node_con_builtin[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
-            return;
-        }
-    for (size_t i = 0; i < iotdata_node_con_app_n; i++)
-        if (strcmp(argv[0], iotdata_node_con_app[i].name) == 0) {
-            iotdata_node_con_app[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
-            return;
-        }
-    iotdata_node_console_reply("unknown command '%s' (try 'help')\n", argv[0]);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

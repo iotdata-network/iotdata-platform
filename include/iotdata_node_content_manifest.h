@@ -298,11 +298,11 @@ typedef struct {
  * still stands in that case, which is why it is kept rather than replaced.
  */
 static inline void iotdata_node_content_manifests_init(iotdata_node_content_manifests_t *const t, const bool store_is_persistent, const uint16_t station) {
-    if (t == NULL)
-        return;
-    *t = (iotdata_node_content_manifests_t){ 0 };
-    t->persistent = store_is_persistent;
-    t->station = station;
+    if (t != NULL) {
+        *t = (iotdata_node_content_manifests_t){ 0 };
+        t->persistent = store_is_persistent;
+        t->station = station;
+    }
 }
 
 /* True if this id belongs to the station we are. */
@@ -320,26 +320,24 @@ static inline uint8_t iotdata_node_content_manifests_count(const iotdata_node_co
 }
 
 static inline const iotdata_node_content_manifest_t *iotdata_node_content_manifest_find(const iotdata_node_content_manifests_t *const t, const uint32_t id) {
-    if (t == NULL || id == 0u)
-        return NULL;
-    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
-        if (t->m[i].id == id)
-            return &t->m[i];
+    if (t != NULL && id != 0u)
+        for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
+            if (t->m[i].id == id)
+                return &t->m[i];
     return NULL;
 }
 
 /* Walk the occupied rows. *cursor starts at 0 and is the caller's; the row is handed out by
    pointer into the table, so it is valid until the next apply(). */
 static inline bool iotdata_node_content_manifest_iterate(const iotdata_node_content_manifests_t *const t, uint8_t *const cursor, const iotdata_node_content_manifest_t **const out) {
-    if (t == NULL || cursor == NULL || out == NULL)
-        return false;
-    while (*cursor < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX) {
-        const iotdata_node_content_manifest_t *const m = &t->m[(*cursor)++];
-        if (m->id != 0u) {
-            *out = m;
-            return true;
+    if (t != NULL && cursor != NULL && out != NULL)
+        while (*cursor < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX) {
+            const iotdata_node_content_manifest_t *const m = &t->m[(*cursor)++];
+            if (m->id != 0u) {
+                *out = m;
+                return true;
+            }
         }
-    }
     return false;
 }
 
@@ -559,17 +557,17 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
 static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_content_manifest_t *const m, const uint8_t generation, uint8_t *const buf, const size_t size) {
     if (m == NULL || buf == NULL || m->id == 0u)
         return 0u;
-    const iotdata_content_manifest_t w = {
-        .id = m->id,
-        .generation = generation,
-        .size = m->size,
-        .hash = m->hash,
-        .sig_id = m->sig_id,
-        .expiry_m = m->expiry_m,
-        .encoding = m->encoding,
-        .name = m->name,
-    };
-    return iotdata_content_manifest_pack(buf, size, &w);
+    return iotdata_content_manifest_pack(buf, size,
+                                         &(const iotdata_content_manifest_t){
+                                             .id = m->id,
+                                             .generation = generation,
+                                             .size = m->size,
+                                             .hash = m->hash,
+                                             .sig_id = m->sig_id,
+                                             .expiry_m = m->expiry_m,
+                                             .encoding = m->encoding,
+                                             .name = m->name,
+                                         });
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -579,12 +577,12 @@ static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_cont
    compatibility comes free. The size and the hash are re-derived on restore and never trusted
    from here; the NAME and the GENERATION are what only this can carry. */
 static inline void _iotdata_node_content_manifest_save(const iotdata_node_content_t *const c, const iotdata_node_content_manifest_t *const m) {
-    if (c == NULL || c->backend == NULL || c->backend->meta_write == NULL || m == NULL || m->id == 0u)
-        return;
-    uint8_t buf[D_FILESTORE_META_MAX];
-    const size_t n = _iotdata_node_content_manifest_wire(m, m->generation, buf, sizeof(buf));
-    if (n > 0u)
-        (void)c->backend->meta_write(c->backend->ctx, m->id, buf, n);
+    if (c != NULL && c->backend != NULL && c->backend->meta_write != NULL && m != NULL && m->id != 0u) {
+        uint8_t buf[D_FILESTORE_META_MAX];
+        const size_t n = _iotdata_node_content_manifest_wire(m, m->generation, buf, sizeof(buf));
+        if (n > 0u)
+            (void)c->backend->meta_write(c->backend->ctx, m->id, buf, n);
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -595,9 +593,8 @@ static inline void _iotdata_node_content_manifest_save(const iotdata_node_conten
    forever depending on whether anybody power-cycled the node. Withdrawing has to be durable or it
    is not withdrawing. */
 static inline void _iotdata_node_content_manifest_forget(const iotdata_node_content_t *const c, const uint32_t id) {
-    if (c == NULL || c->backend == NULL || c->backend->meta_write == NULL || id == 0u)
-        return;
-    (void)c->backend->meta_write(c->backend->ctx, id, NULL, 0u); /* a zero-length write clears it */
+    if (c != NULL && c->backend != NULL && c->backend->meta_write != NULL && id != 0u)
+        (void)c->backend->meta_write(c->backend->ctx, id, NULL, 0u); /* a zero-length write clears it */
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -703,8 +700,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_manifest_revoke
         t->stat_refused++;
         return IOTDATA_NODE_CONTENT_ERR_ID;
     }
-    const iotdata_node_content_manifest_t in = { .id = id, .size = 0u, .expiry_m = (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED, .local = true };
-    return _iotdata_node_content_manifest_apply(t, c, &in, now_ms);
+    return _iotdata_node_content_manifest_apply(t, c, &(const iotdata_node_content_manifest_t){ .id = id, .size = 0u, .expiry_m = (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED, .local = true }, now_ms);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -819,23 +815,21 @@ static inline int iotdata_node_content_manifests_restore(iotdata_node_content_ma
     for (uint8_t i = 0; i < n; i++) {
         uint8_t buf[D_FILESTORE_META_MAX];
         const int got = c->backend->meta_read(c->backend->ctx, ids[i], buf, sizeof(buf));
-        if (got <= 0)
-            continue; /* no sidecar: content nobody has described, which is the common case */
-        iotdata_content_manifest_t w;
-        if (!iotdata_content_manifest_parse(buf, (size_t)got, &w) || w.id != ids[i])
-            continue; /* not one of ours, or for somebody else's id: leave it alone */
-        /* THE GENERATION CARRIES OVER AND THE REST IS RE-DERIVED. author() re-reads the size and
-           the hash from the store, so passing the stored ones would be pointless -- and passing
-           them would be the bug this is written to avoid. */
-        iotdata_node_content_manifest_t *const slot = _iotdata_node_content_manifest_slot(t, ids[i]);
-        if (slot != NULL)
-            continue; /* already known -- a heard offer arrived first; do not overwrite it */
-        if (iotdata_node_content_manifest_author(t, c, ids[i], w.name, w.encoding, w.expiry_m, w.sig_id, now_ms) != IOTDATA_NODE_CONTENT_OK)
-            continue;
-        iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, ids[i]);
-        if (row != NULL)
-            row->generation = w.generation;
-        back++;
+        if (got > 0) {
+            iotdata_content_manifest_t w;
+            if (iotdata_content_manifest_parse(buf, (size_t)got, &w) && w.id == ids[i]) {
+                /* THE GENERATION CARRIES OVER AND THE REST IS RE-DERIVED. author() re-reads the size and
+                   the hash from the store, so passing the stored ones would be pointless -- and passing
+                   them would be the bug this is written to avoid. */
+                iotdata_node_content_manifest_t *const slot = _iotdata_node_content_manifest_slot(t, ids[i]);
+                if (slot == NULL && iotdata_node_content_manifest_author(t, c, ids[i], w.name, w.encoding, w.expiry_m, w.sig_id, now_ms) == IOTDATA_NODE_CONTENT_OK) {
+                    iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, ids[i]);
+                    if (row != NULL)
+                        row->generation = w.generation;
+                    back++;
+                }
+            }
+        }
     }
     return back;
 }
@@ -861,22 +855,22 @@ static inline uint32_t iotdata_node_content_manifest_due(const iotdata_node_cont
     uint32_t id = 0u, oldest_ms = 0u;
     for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
         const iotdata_node_content_manifest_t *const m = &t->m[i];
-        if (m->id == 0u || !m->local)
-            continue; /* only the advertiser originates (§3), so only our own rows are ever due */
-        if (m->advertised_ms != 0u) {
-            const int32_t since_ms = (int32_t)(now_ms - m->advertised_ms);
-            if (since_ms < 0 || (uint32_t)since_ms < (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u)
-                continue;
-            if (id != 0u && (uint32_t)since_ms <= oldest_ms)
-                continue;
-            oldest_ms = (uint32_t)since_ms;
-        } else {
-            /* never originated: due now, and ahead of anything merely overdue */
-            if (id != 0u && oldest_ms == 0xFFFFFFFFu)
-                continue;
-            oldest_ms = 0xFFFFFFFFu;
+        if (m->id != 0u && m->local) {
+            if (m->advertised_ms != 0u) {
+                const int32_t since_ms = (int32_t)(now_ms - m->advertised_ms);
+                if (since_ms >= 0 && (uint32_t)since_ms >= (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u)
+                    if (id == 0u || (uint32_t)since_ms > oldest_ms) {
+                        oldest_ms = (uint32_t)since_ms;
+                        id = m->id;
+                    }
+            } else {
+                /* never originated: due now, and ahead of anything merely overdue */
+                if (id == 0u || oldest_ms != 0xFFFFFFFFu) {
+                    oldest_ms = 0xFFFFFFFFu;
+                    id = m->id;
+                }
+            }
         }
-        id = m->id;
     }
     return id;
 }

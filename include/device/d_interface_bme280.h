@@ -293,31 +293,31 @@ static const char *_bme280_chip_name(const uint8_t id) {
 
 void bme280_diagnose(void) {
     const uint8_t expect = _BME280_RTC_VALID() ? _BME280_CONFIG(i2c_addr) : (uint8_t)BME280_I2C_ADDR;
-    if (hw_i2c_bus_start(PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL, I2C_FREQ_DEFAULT) != ESP_OK) {
-        ESP_LOGE(__tag_device_bme280, "diag: cannot open the i2c bus on gpio%d/%d", PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL);
-        return;
-    }
-    uint8_t addr[8];
-    const int n = hw_i2c_bus_scan(addr, (int)(sizeof(addr) / sizeof(addr[0])));
-    if (n <= 0) {
-        ESP_LOGE(__tag_device_bme280, "diag: module is unpowered, unconnected or faulty (check VCC at 3V3, and SDA/SCL to gpio%d/%d)", PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL);
-    } else {
-        for (int i = 0; i < n && i < (int)(sizeof(addr) / sizeof(addr[0])); i++) {
-            i2c_master_dev_handle_t dev;
-            if (hw_i2c_dev_add(addr[i], &dev) == ESP_OK) {
-                uint8_t id = 0;
-                if (hw_i2c_dev_reg_read(dev, _BME280_REG_CHIP_ID, &id, 1) != ESP_OK)
-                    ESP_LOGW(__tag_device_bme280, "diag: 0x%02" PRIX8 " answers, but register 0x%02X would not read", addr[i], _BME280_REG_CHIP_ID);
-                else if (_BME280_CHIP_ID_VALID(id) && addr[i] != expect)
-                    ESP_LOGW(__tag_device_bme280, "diag: 0x%02" PRIX8 " chip-id=0x%02" PRIX8 " %s <-- THE SENSOR IS HERE, not at 0x%02" PRIX8 ". Set .i2c_addr = 0x%02" PRIX8 " in this board's bme280_config_t, or strap SDO the other way",
-                             addr[i], id, _bme280_chip_name(id), expect, addr[i]);
-                else
-                    ESP_LOGW(__tag_device_bme280, "diag: 0x%02" PRIX8 " chip-id=0x%02" PRIX8 " %s", addr[i], id, _bme280_chip_name(id));
-                (void)hw_i2c_dev_del(dev);
+    if (hw_i2c_bus_start(PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL, I2C_FREQ_DEFAULT) == ESP_OK) {
+        uint8_t addr[8];
+        const int n = hw_i2c_bus_scan(addr, (int)(sizeof(addr) / sizeof(addr[0])));
+        if (n <= 0) {
+            ESP_LOGE(__tag_device_bme280, "diag: module is unpowered, unconnected or faulty (check VCC at 3V3, and SDA/SCL to gpio%d/%d)", PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL);
+        } else {
+            for (int i = 0; i < n && i < (int)(sizeof(addr) / sizeof(addr[0])); i++) {
+                i2c_master_dev_handle_t dev;
+                if (hw_i2c_dev_add(addr[i], &dev) == ESP_OK) {
+                    uint8_t id = 0;
+                    if (hw_i2c_dev_reg_read(dev, _BME280_REG_CHIP_ID, &id, 1) != ESP_OK)
+                        ESP_LOGW(__tag_device_bme280, "diag: 0x%02" PRIX8 " answers, but register 0x%02X would not read", addr[i], _BME280_REG_CHIP_ID);
+                    else if (_BME280_CHIP_ID_VALID(id) && addr[i] != expect)
+                        ESP_LOGW(__tag_device_bme280,
+                                 "diag: 0x%02" PRIX8 " chip-id=0x%02" PRIX8 " %s <-- THE SENSOR IS HERE, not at 0x%02" PRIX8 ". Set .i2c_addr = 0x%02" PRIX8 " in this board's bme280_config_t, or strap SDO the other way", addr[i], id,
+                                 _bme280_chip_name(id), expect, addr[i]);
+                    else
+                        ESP_LOGW(__tag_device_bme280, "diag: 0x%02" PRIX8 " chip-id=0x%02" PRIX8 " %s", addr[i], id, _bme280_chip_name(id));
+                    (void)hw_i2c_dev_del(dev);
+                }
             }
         }
-    }
-    hw_i2c_bus_stop();
+        hw_i2c_bus_stop();
+    } else
+        ESP_LOGE(__tag_device_bme280, "diag: cannot open the i2c bus on gpio%d/%d", PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

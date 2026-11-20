@@ -1067,29 +1067,29 @@ static inline bool iotdata_node_content_ota_apply_pending(const iotdata_node_ota
  * typed at a console answers the person who typed it while the identical command off the air goes to
  * the log. See WHERE ITS WORDS GO in iotdata_node_content.h. */
 static inline void iotdata_node_content_ota_apply_report(const iotdata_node_ota_apply_t *const a, char *const buf, const size_t size, void (*const say)(const char *line)) {
-    if (a == NULL || buf == NULL || size == 0u || say == NULL)
-        return;
-    const char *phase = "idle";
-    if (a->phase == IOTDATA_NODE_OTA_APPLY_WRITING)
-        phase = "writing";
-    else if (a->phase == IOTDATA_NODE_OTA_APPLY_FAILED)
-        phase = "failed";
+    if (a != NULL && buf != NULL && size != 0u && say != NULL) {
+        const char *phase = "idle";
+        if (a->phase == IOTDATA_NODE_OTA_APPLY_WRITING)
+            phase = "writing";
+        else if (a->phase == IOTDATA_NODE_OTA_APPLY_FAILED)
+            phase = "failed";
 
-    if (a->phase == IOTDATA_NODE_OTA_APPLY_WRITING)
-        (void)snprintf(buf, size, "firmware: %s, updates %s -- %06" PRIx32 " %s %" PRIu32 " of %" PRIu32 " payload, %" PRIu32 " of %" PRIu32 " image", phase, a->enabled ? "on" : "OFF", a->id, iotdata_node_ota_codec_name(a->head.codec),
-                       a->off, a->head.payload_size, a->out, a->head.output_size);
-    else
-        (void)snprintf(buf, size, "firmware: %s, updates %s -- %s", phase, a->enabled ? "on" : "OFF", (a->why == IOTDATA_NODE_OTA_OK) ? "nothing to say" : iotdata_node_ota_status_name(a->why));
-    say(buf);
+        if (a->phase == IOTDATA_NODE_OTA_APPLY_WRITING)
+            (void)snprintf(buf, size, "firmware: %s, updates %s -- %06" PRIx32 " %s %" PRIu32 " of %" PRIu32 " payload, %" PRIu32 " of %" PRIu32 " image", phase, a->enabled ? "on" : "OFF", a->id, iotdata_node_ota_codec_name(a->head.codec),
+                           a->off, a->head.payload_size, a->out, a->head.output_size);
+        else
+            (void)snprintf(buf, size, "firmware: %s, updates %s -- %s", phase, a->enabled ? "on" : "OFF", (a->why == IOTDATA_NODE_OTA_OK) ? "nothing to say" : iotdata_node_ota_status_name(a->why));
+        say(buf);
 
-    if (a->refused != 0u) {
-        (void)snprintf(buf, size, "firmware: %06" PRIx32 " will not be tried again before a restart", a->refused);
+        if (a->refused != 0u) {
+            (void)snprintf(buf, size, "firmware: %06" PRIx32 " will not be tried again before a restart", a->refused);
+            say(buf);
+        }
+        if (iotdata_node_content_ota_apply_pending(a, buf, size))
+            say(buf);
+        (void)snprintf(buf, size, "firmware: claimed=%" PRIu32 " written=%" PRIu32 " applied=%" PRIu32 " rejected=%" PRIu32, a->stat_claimed, a->stat_written, a->stat_applied, a->stat_rejected);
         say(buf);
     }
-    if (iotdata_node_content_ota_apply_pending(a, buf, size))
-        say(buf);
-    (void)snprintf(buf, size, "firmware: claimed=%" PRIu32 " written=%" PRIu32 " applied=%" PRIu32 " rejected=%" PRIu32, a->stat_claimed, a->stat_written, a->stat_applied, a->stat_rejected);
-    say(buf);
 }
 
 /* THE IMAGE IN FLIGHT HAS BEEN ABANDONED ON PURPOSE -- call this immediately before a deliberate
@@ -1107,12 +1107,12 @@ static inline void iotdata_node_content_ota_apply_report(const iotdata_node_ota_
    had used up its three goes. It stays in the store, `content-ota` says why, and
    iotdata_node_content_ota_apply_retry() is how somebody who changes their mind arms it again. */
 static inline void iotdata_node_content_ota_apply_abandon(iotdata_node_ota_apply_t *const a) {
-    if (a == NULL || a->persist.id == 0u)
-        return; /* nothing was ever applied here: there is no bundle to hold responsible */
-    a->persist.attempts = (uint8_t)IOTDATA_NODE_OTA_APPLY_ATTEMPTS_MAX;
-    a->refused = a->persist.id;
-    if (a->record != NULL && a->record->save != NULL)
-        (void)a->record->save(a->record->ctx); /* synchronously: the caller is about to reboot */
+    if (a != NULL && a->persist.id != 0u) {
+        a->persist.attempts = (uint8_t)IOTDATA_NODE_OTA_APPLY_ATTEMPTS_MAX;
+        a->refused = a->persist.id;
+        if (a->record != NULL && a->record->save != NULL)
+            (void)a->record->save(a->record->ctx); /* synchronously: the caller is about to reboot */
+    }
 }
 
 /* TRY THIS ONE NOW, because an operator has decided to. Two things stand between a held bundle and
@@ -1151,19 +1151,19 @@ static inline bool iotdata_node_content_ota_apply_retry(iotdata_node_ota_apply_t
    there. THIS is where an attempt stops being in flight, because this is the first moment the new
    image cannot be taken away again. */
 static inline void iotdata_node_content_ota_apply_confirmed(iotdata_node_ota_apply_t *const a) {
-    if (a == NULL || a->persist.attempts == 0u)
-        return;
-    if (a->stamp == NULL || strcmp(a->persist.stamp, a->stamp) != 0)
-        return; /* confirmed, but not the image that was attempted -- a cable flash, say. Leave it. */
-    /* THE COUNT GOES, THE IDENTITY STAYS. Zeroing the whole record was tidier and lost the one fact
-       a later rollback needs: WHICH bundle produced the image now running. Without it a node rolled
-       back after a successful confirmation had nothing to condemn, so the consumer saw a held bundle
-       newer than what was running, applied it again, and undid the rollback -- observed on a relay,
-       twice in a row. attempts == 0 is what "nothing in flight" means, and is still what silences
-       the boot report; the id and stamp are a memory, not a claim. */
-    a->persist.attempts = 0u;
-    if (a->record != NULL && a->record->save != NULL)
-        (void)a->record->save(a->record->ctx);
+    if (a != NULL && a->persist.attempts != 0u) {
+        if (a->stamp != NULL && strcmp(a->persist.stamp, a->stamp) == 0) {
+            /* THE COUNT GOES, THE IDENTITY STAYS. Zeroing the whole record was tidier and lost the one fact
+               a later rollback needs: WHICH bundle produced the image now running. Without it a node rolled
+               back after a successful confirmation had nothing to condemn, so the consumer saw a held bundle
+               newer than what was running, applied it again, and undid the rollback -- observed on a relay,
+               twice in a row. attempts == 0 is what "nothing in flight" means, and is still what silences
+               the boot report; the id and stamp are a memory, not a claim. */
+            a->persist.attempts = 0u;
+            if (a->record != NULL && a->record->save != NULL)
+                (void)a->record->save(a->record->ctx);
+        }
+    }
 }
 
 /* THE DURABLE BLOCK, for an application to hand to whatever it keeps state in -- which on a device

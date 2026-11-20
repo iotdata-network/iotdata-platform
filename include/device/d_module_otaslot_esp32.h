@@ -181,11 +181,11 @@ static inline bool _ota_slot_esp32_digest(void *const ctx, uint8_t *const out, c
 
 static inline void _ota_slot_esp32_abort(void *const ctx) {
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL || !s->open)
-        return;
-    (void)esp_ota_abort(s->handle);
-    s->open = false;
-    ESP_LOGW(__tag_device_otaslot, "abort: the write was abandoned -- what boots is unchanged");
+    if (s != NULL && s->open) {
+        (void)esp_ota_abort(s->handle);
+        s->open = false;
+        ESP_LOGW(__tag_device_otaslot, "abort: the write was abandoned -- what boots is unchanged");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -286,15 +286,14 @@ static inline void _ota_hash_esp32_final(void *const ctx, uint8_t *const out, co
     uint8_t full[32];
     size_t got = 0u;
     memset(out, 0, outlen);
-    if (!h->open)
-        return;
-    const psa_status_t st = psa_hash_finish(&h->op, full, sizeof(full), &got);
-    h->open = false;
-    if (st != PSA_SUCCESS || got == 0u) {
-        ESP_LOGE(__tag_device_otaslot, "hash: psa_hash_finish failed");
-        return;
+    if (h->open) {
+        const psa_status_t st = psa_hash_finish(&h->op, full, sizeof(full), &got);
+        h->open = false;
+        if (st != PSA_SUCCESS || got == 0u)
+            ESP_LOGE(__tag_device_otaslot, "hash: psa_hash_finish failed");
+        else
+            memcpy(out, full, (outlen < got) ? outlen : got);
     }
-    memcpy(out, full, (outlen < got) ? outlen : got);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

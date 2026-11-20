@@ -188,7 +188,7 @@ typedef struct {
     /* Offered a file. Cheap checks only -- a header read at most; anything expensive belongs in
        work(). Called again on the re-offer cadence while the answer stays a bare MINE. */
     iotdata_node_content_result_t (*claim)(void *ctx, uint32_t id, uint32_t size);
-    /* Ticked while the last answer carried WORK. Must do a BOUNDED piece and return; the loop this
+    /* Ticked while the last answer carried WORK. Must do a BOUNDED piece and return the loop this
        runs in has a radio to service. */
     iotdata_node_content_result_t (*work)(void *ctx, uint32_t id);
     /* For `content inspect`: one line about what this actually is. Optional. */
@@ -380,10 +380,10 @@ static inline iotdata_node_content_result_t iotdata_node_content_announce(iotdat
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_content_init(iotdata_node_content_t *const c, const d_filestore_t *const backend) {
-    if (c == NULL)
-        return;
-    *c = (iotdata_node_content_t){ 0 };
-    c->backend = backend;
+    if (c != NULL) {
+        *c = (iotdata_node_content_t){ 0 };
+        c->backend = backend;
+    }
 }
 
 static inline bool iotdata_node_content_register(iotdata_node_content_t *const c, const iotdata_node_content_consumer_t *const k) {
@@ -436,13 +436,13 @@ static inline int iotdata_node_content_begin(iotdata_node_content_t *const c, co
 /* Stops the module. An insert in flight loses its scratch, and the ownership table is cleared --
    which costs nothing to rebuild, because it was never persisted in the first place. */
 static inline void iotdata_node_content_end(iotdata_node_content_t *const c) {
-    if (c == NULL)
-        return;
-    if (c->rx.active && c->backend != NULL)
-        c->backend->destroy(c->backend->ctx, c->rx.scratch);
-    c->rx = (iotdata_node_content_insert_t){ 0 };
-    c->owns = 0u;
-    c->begun = false;
+    if (c != NULL) {
+        if (c->rx.active && c->backend != NULL)
+            c->backend->destroy(c->backend->ctx, c->rx.scratch);
+        c->rx = (iotdata_node_content_insert_t){ 0 };
+        c->owns = 0u;
+        c->begun = false;
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

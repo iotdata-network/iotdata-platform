@@ -105,10 +105,10 @@ static inline bool _inflate_linux_end(void *const ctx) {
 
 static inline void _inflate_linux_abort(void *const ctx) {
     inflate_linux_t *const s = (inflate_linux_t *)ctx;
-    if (s == NULL || !s->open)
-        return;
-    (void)inflateEnd(&s->z);
-    s->open = false;
+    if (s != NULL && s->open) {
+        (void)inflateEnd(&s->z);
+        s->open = false;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

@@ -195,26 +195,26 @@ static inline void _iotdata_node_status_pack_node(iotdata_kvr_t *const kv, const
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void _iotdata_node_status_pack_mesh(iotdata_kvr_t *const kv, const iotdata_node_status_mesh_t *const m) {
-    if (!m->present)
-        return;
-    iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_STATE, m->state);
-    iotdata_kvr_add_u16(kv, IOTDATA_NODE_STATUS_MESH_PARENT, m->parent);
-    iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_COST, m->cost);
-    iotdata_kvr_add_u16(kv, IOTDATA_NODE_STATUS_MESH_GENERATION, m->generation);
-    iotdata_kvr_add_i8(kv, IOTDATA_NODE_STATUS_MESH_PARENT_RSSI_DBM, m->parent_rssi_dbm);
-    iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_ACCEPTING, m->accepting ? 1u : 0u);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_BEACON_RX, m->beacon_rx);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_BEACON_TX, m->beacon_tx);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_PEER_NEW, m->peer_new);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_REPARENT, m->reparent);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_FAILOVER, m->failover);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_ORPHAN, m->orphan);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_RERR_RX, m->rerr_rx);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_RERR_TX, m->rerr_tx);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_FORWARDS, m->forwards);
-    iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_DUPLICATES, m->duplicates);
-    /* a scalar like the others, for the same reason the node's table sizes are */
-    iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_PEERS_COUNT, m->peers);
+    if (m->present) {
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_STATE, m->state);
+        iotdata_kvr_add_u16(kv, IOTDATA_NODE_STATUS_MESH_PARENT, m->parent);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_COST, m->cost);
+        iotdata_kvr_add_u16(kv, IOTDATA_NODE_STATUS_MESH_GENERATION, m->generation);
+        iotdata_kvr_add_i8(kv, IOTDATA_NODE_STATUS_MESH_PARENT_RSSI_DBM, m->parent_rssi_dbm);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_ACCEPTING, m->accepting ? 1u : 0u);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_BEACON_RX, m->beacon_rx);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_BEACON_TX, m->beacon_tx);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_PEER_NEW, m->peer_new);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_REPARENT, m->reparent);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_FAILOVER, m->failover);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_ORPHAN, m->orphan);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_RERR_RX, m->rerr_rx);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_RERR_TX, m->rerr_tx);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_FORWARDS, m->forwards);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_MESH_DUPLICATES, m->duplicates);
+        /* a scalar like the others, for the same reason the node's table sizes are */
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_MESH_PEERS_COUNT, m->peers);
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
