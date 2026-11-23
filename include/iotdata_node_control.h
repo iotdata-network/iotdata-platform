@@ -229,6 +229,11 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "conf", _REQ(IOTDATA_NODE_TLV_CONFIG), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "diag", _REQ(IOTDATA_NODE_TLV_DIAGNOSTICS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "cont", _REQ(IOTDATA_NODE_TLV_CONTENT), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    /* SETTINGS WAS MISSING FROM HERE, which meant the one TLV that configures the protocol could not
+       be ASKED for -- a manager could only see a node's schedule as a side effect of `reports`, and
+       could not see it at all on a node whose other builders were refusing. Half of H6; the other
+       half is `sett-set`, which is a WRITE and therefore not a verb (see ctrl_settings_build). */
+    { "sett", _REQ(IOTDATA_NODE_TLV_SETTINGS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "reports", 0, 0, 0, IOTDATA_NODE_CONTROL_ARG_REPORTS, 0 }, /* every report, in type order */
 
     /* --- node control ------------------------------------------------------------------------ */

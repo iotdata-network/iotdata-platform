@@ -37,9 +37,6 @@
 #ifndef STARTUP_REPORT_GAP_MS
 #define STARTUP_REPORT_GAP_MS 300
 #endif
-#ifndef STARTUP_REPORT_TRIES
-#define STARTUP_REPORT_TRIES 3
-#endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // HARDWARE
@@ -220,8 +217,11 @@ typedef struct {
     int16_t battery_mv;        /* last reading, for the charging trend bit        */
     bool battery_present;      /* a divider answered the probe at restart         */
     bool lora_present;         /* E22 NVM configuration verified this power cycle */
-    uint16_t startup_owed;     /* bit N = system TLV N still to report since the cold boot */
-    uint8_t startup_tries;     /* cycles spent trying to send them                       */
+    /* WHEN ANYTHING IS REPORTED is not kept here any more: the schedule lives in the settings
+       block and is driven by iotdata_node_schedule_* over the node, which is in this same RTC
+       struct and so survives deep sleep with its stamps intact. This held a startup bitmap and a
+       retry count -- the third copy of a mechanism the gateway and the relay each had one of. */
+    bool schedule_begun;
     uint64_t cycle_due_rtc_us; /* RTC time the NEXT deep-sleep cycle is due; 0 = unanchored */
     app_operating_t app;
 } iapp_operating_t;
@@ -364,8 +364,13 @@ static bool _iapp_node_config_apply(const uint8_t *const buf, const size_t len, 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static void iapp_cycle_elapsed(iapp_state_t *const as, const uint32_t cycle_ms) {
-    (void)iotdata_node_window_advance(&as->operating->node, cycle_ms);
+/* TOLD BEFORE THE SLEEP, NOT AFTER IT, because after a deep sleep there is no "after": the chip
+ * reboots. `awake_ms + sleep_ms` is the whole cycle, which is what the receive window has always
+ * been told; the SCHEDULE is told only the sleep, because the ticks during the wake already
+ * accounted for the awake part and counting it twice would drift the cadence by the duty ratio. */
+static void iapp_cycle_elapsed(iapp_state_t *const as, const uint32_t awake_ms, const uint32_t sleep_ms) {
+    (void)iotdata_node_window_advance(&as->operating->node, awake_ms + sleep_ms);
+    iotdata_node_schedule_elapsed(&as->operating->node, sleep_ms);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -541,7 +546,10 @@ static bool iapp_init(iapp_state_t *const as) {
         if (!iotdata_node_bind(&as->operating->node, &as->running->node, IAPP_STATE_TAG))
             ESP_LOGW(__tag_iapp, "state: persistence binding failed");
         const bool restored = iotdata_node_state_load(&as->running->node);
-        ESP_LOGI(__tag_iapp, "state: persistence %s %u block(s)", restored ? "restored" : "defaulted", (unsigned)as->running->node.count);
+        char sbuf[IOTDATA_NODE_STATE_STR_MAX + 1];
+        ESP_LOGI(__tag_iapp, "state: persistence %s, %s", restored ? "restored" : "defaulted", iotdata_node_state_str(&as->running->node, sbuf, sizeof(sbuf)));
+        if (!iotdata_node_state_fits(&as->running->node))
+            ESP_LOGE(__tag_iapp, "state: the registered blocks do not fit -- NOTHING will persist");
         if (iotdata_node_station_restore(&as->operating->node, &as->running->node_settings))
             ESP_LOGI(__tag_iapp, "node: station=%" PRIu16 " restored from persisted settings", iotdata_node_station(&as->operating->node));
         if (!iotdata_node_config_load(&as->running->datastore))
@@ -557,10 +565,18 @@ static bool iapp_init(iapp_state_t *const as) {
 
     if (cold_boot) {
         for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
-            if (iotdata_node_tlv_is_reportable(t) && iotdata_node_settings_at_startup(&as->running->node_settings, t))
-                as->operating->startup_owed |= (uint16_t)(1u << t);
-        as->operating->startup_tries = 0;
-        ESP_LOGI(__tag_iapp, "startup: reports owed 0x%04" PRIX16 " (%s boot)", as->operating->startup_owed, reset_reason == ESP_RST_USB ? "usb" : "cold");
+            (void)t;
+        /* ARMED ON THE COLD BOOT ONLY, which is what AT_STARTUP means on a node that deep-sleeps:
+           this struct is RTC memory, so a wake is not a boot and must not re-announce. Entropy from
+           the station and the clock, so a fleet that lost power together does not come back in one
+           second -- see iotdata_node_schedule_begin(). */
+        as->operating->schedule_begun = true;
+        /* whatever the config rows and the restore wrote is already in what is being armed, and
+           begin() resets all of its timing: taken and discarded, or the arm undoes itself */
+        (void)iotdata_node_settings_dirty_take();
+        iotdata_node_schedule_begin(&as->operating->node, (uint32_t)hw_time_ms(), (uint32_t)esp_random());
+        ESP_LOGI(__tag_iapp, "startup: schedule armed, this node's place in the window is %ums (%s boot)",
+                 (unsigned)iotdata_node_schedule_jitter_ms(&as->operating->node), reset_reason == ESP_RST_USB ? "usb" : "cold");
     }
 
     // record power state
@@ -610,7 +626,7 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
     if (!deep) {
         if (ad->func_sleep && ad->func_sleep(&app_state, node, &sleep_ms, start_ms, awake_ms, false) != IAPP_EV_OK)
             return false;
-        iapp_cycle_elapsed(as, awake_ms + sleep_ms);
+        iapp_cycle_elapsed(as, awake_ms, sleep_ms);
         iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_SLEEP, iotdata_node_diagnostics_reason(sleep_ms / 1000));
         iotdata_node_diagnostics_flush();
         ESP_LOGI(__tag_iapp, "sleep light %" PRIu32 "ms (awake %" PRIu32 "ms) -- cycle %" PRIu32 ", tx=%" PRIu32 " errors=%" PRIu32, sleep_ms, awake_ms, as->operating->tx_cycles, as->operating->tx_count, as->operating->tx_errors);
@@ -619,7 +635,7 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
     } else {
         if (ad->func_sleep && ad->func_sleep(&app_state, node, &sleep_ms, start_ms, awake_ms, true) != IAPP_EV_OK)
             return false;
-        iapp_cycle_elapsed(as, awake_ms + sleep_ms);
+        iapp_cycle_elapsed(as, awake_ms, sleep_ms);
         iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_SLEEP, iotdata_node_diagnostics_reason(sleep_ms / 1000));
         iotdata_node_diagnostics_flush();
         lora_hold();
@@ -636,23 +652,40 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE SCHEDULE, ONCE PER WAKE, and only while the radio is up: a report built for a radio that
+ * will not take it is a refusal, which the schedule handles -- but on a battery there is no reason
+ * to build one at all.
+ *
+ * SEVERAL PER WAKE, which the always-on nodes do not do. The scheduler emits ONE report per tick by
+ * design, because at 2.4kbps a loop is a node colliding with itself, and a gateway or a relay has
+ * its own main loop to spread them over. A sensor has no main loop: it wakes, does its business and
+ * goes back to sleep for twenty minutes, so a startup burst of two would take forty. The inter-frame
+ * gap this already had is what makes it safe, and it is now the spacing between ticks rather than
+ * between the frames of one tick.
+ *
+ * MODULE NOTIFICATIONS FIRST, so a settings write that arrived in the last wake's receive window is
+ * reported in this one rather than the next. */
 static void iapp_startup_reports(iapp_state_t *const as, const bool lora_started) {
     iapp_operating_t *const o = as->operating;
-    if (o->startup_owed) {
-        if (lora_started)
-            for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT && o->startup_owed != 0u; t++)
-                if ((o->startup_owed & (uint16_t)(1u << t)) != 0u) {
-                    hw_delay_ms_yieldable(STARTUP_REPORT_GAP_MS);
-                    if (iotdata_node_report(&o->node, t)) {
-                        o->startup_owed &= (uint16_t)~(1u << t);
-                        ESP_LOGI(__tag_iapp, "startup: reported %s", iotdata_node_tlv_name(t));
-                    } else
-                        ESP_LOGW(__tag_iapp, "startup: report %s failed, will retry", iotdata_node_tlv_name(t));
-                }
-        if (o->startup_owed != 0u && ++o->startup_tries >= STARTUP_REPORT_TRIES) {
-            ESP_LOGW(__tag_iapp, "startup: giving up on reports 0x%04" PRIX16 " after %u cycle(s)", o->startup_owed, (unsigned)o->startup_tries);
-            o->startup_owed = 0u;
-        }
+    if (!lora_started)
+        return;
+    const uint32_t now_ms = (uint32_t)hw_time_ms();
+    const uint32_t moved = iotdata_node_settings_dirty_take();
+    if (moved != 0u) {
+        /* the subjects a write touched start their timing again: see schedule_rules_changed */
+        iotdata_node_schedule_rules_changed(&o->node, moved, now_ms);
+        iotdata_node_schedule_changed(&o->node, IOTDATA_NODE_TLV_SETTINGS, 0, now_ms);
+    }
+    iotdata_node_status_persist_tick(&o->node, &as->running->node, now_ms);
+    for (int i = 0; i < IOTDATA_NODE_SETTINGS_REPORT_MAX; i++) {
+        /* WHAT WENT, SAID OUT LOUD, because on this device class the log is the only instrument
+           there is: a sensor has no console to ask. The loop this replaced logged every report and
+           every failure, and dropping that would have made a schedule nobody can observe. */
+        const uint16_t before = iotdata_node_sequence(&o->node);
+        if (!iotdata_node_schedule_tick(&o->node, (uint32_t)hw_time_ms()))
+            break;
+        ESP_LOGI(__tag_iapp, "schedule: reported (sequence %" PRIu16 " -> %" PRIu16 ")", before, iotdata_node_sequence(&o->node));
+        hw_delay_ms_yieldable(STARTUP_REPORT_GAP_MS);
     }
 }
 
@@ -687,7 +720,11 @@ static bool iapp_exec(iapp_state_t *const as) {
             return false;
         as->operating->tx_cycles++;
 
-        const bool announce = as->operating->startup_owed != 0u;
+        /* IS ANYTHING DUE -- asked of the schedule rather than of a bitmap, so a periodic rule is
+           as good a reason to power the radio as a startup one. Which it was not before: the old
+           bitmap only ever held the startup burst, so a sensor could not have had a periodic node
+           report at all, whatever its settings said. */
+        const bool announce = iotdata_node_schedule_due(node, (uint32_t)hw_time_ms());
         if (transmit || receive || announce) {
             if (!as->operating->lora_present) {
                 lora_config_t lora_cfg;
@@ -725,7 +762,10 @@ static bool iapp_exec(iapp_state_t *const as) {
             if (!iapp_sleep(as, start_ms, ev == IAPP_EV_SLEEP_DEEP))
                 return false;
         } else
-            iapp_cycle_elapsed(as, hw_time_ms() - start_ms); /* a cycle that did not sleep still took time */
+            /* A CYCLE THAT DID NOT SLEEP still took time -- and the SCHEDULE already has it, because
+               the platform clock ran through all of it and the ticks picked it up. Only the window
+               needs telling, which is why the sleep span here is zero. */
+            iapp_cycle_elapsed(as, hw_time_ms() - start_ms, 0u);
 
         esp_task_wdt_reset();
 

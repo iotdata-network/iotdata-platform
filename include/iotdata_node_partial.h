@@ -42,7 +42,7 @@ typedef struct {
    in one frame is complete and says so by carrying no marker. Only a chunk that is missing
    something -- before it, after it, or both -- is partial. */
 static inline bool iotdata_node_partial_needed(const iotdata_node_partial_t *const p) {
-    return p != NULL && (p->more || p->index > 0);
+    return p && (p->more || p->index > 0);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -52,25 +52,27 @@ static inline bool iotdata_node_partial_needed(const iotdata_node_partial_t *con
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline int iotdata_node_partial_pack(uint8_t *const buf, const size_t size, const iotdata_node_partial_t *const p) {
-    if (buf == NULL || p == NULL || size < IOTDATA_NODE_PARTIAL_SIZE)
-        return -1;
-    buf[0] = (uint8_t)(p->id >> 8);
-    buf[1] = (uint8_t)(p->id & 0xFFu);
-    buf[2] = p->total;
-    buf[3] = p->index;
-    return IOTDATA_NODE_PARTIAL_SIZE;
+    if (buf && size >= IOTDATA_NODE_PARTIAL_SIZE && p) {
+        buf[0] = (uint8_t)(p->id >> 8);
+        buf[1] = (uint8_t)(p->id & 0xFFu);
+        buf[2] = p->total;
+        buf[3] = p->index;
+        return IOTDATA_NODE_PARTIAL_SIZE;
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_partial_unpack(const uint8_t *const val, const size_t vlen, iotdata_node_partial_t *const out) {
-    if (val == NULL || out == NULL || vlen < IOTDATA_NODE_PARTIAL_SIZE)
-        return false;
-    *out = (iotdata_node_partial_t){ 0 };
-    out->id = (uint16_t)(((uint16_t)val[0] << 8) | (uint16_t)val[1]);
-    out->total = val[2];
-    out->index = val[3];
-    return true;
+    if (val && vlen >= IOTDATA_NODE_PARTIAL_SIZE && out) {
+        *out = (iotdata_node_partial_t){ 0 };
+        out->id = (uint16_t)(((uint16_t)val[0] << 8) | (uint16_t)val[1]);
+        out->total = val[2];
+        out->index = val[3];
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -83,22 +85,23 @@ static inline bool iotdata_node_partial_emit(iotdata_encoder_t *const enc, const
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_partial_is(const iotdata_decoder_tlv_t *const t) {
-    return t != NULL && t->type == IOTDATA_TLV_TYPE_PARTIAL && t->format == IOTDATA_TLV_FMT_RAW && t->length >= IOTDATA_NODE_PARTIAL_SIZE;
+    return t && t->type == IOTDATA_TLV_TYPE_PARTIAL && t->format == IOTDATA_TLV_FMT_RAW && t->length >= IOTDATA_NODE_PARTIAL_SIZE;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_partial_of(const iotdata_decoder_t *const dec, const uint8_t idx, iotdata_node_partial_t *const out) {
-    if (dec == NULL || idx == 0 || idx >= dec->tlv_count)
-        return false;
-    const iotdata_decoder_tlv_t *const prev = &dec->tlv[idx - 1];
-    return iotdata_node_partial_is(prev) && iotdata_node_partial_unpack(prev->raw, prev->length, out);
+    if (dec && idx > 0 && idx < dec->tlv_count) {
+        const iotdata_decoder_tlv_t *const prev = &dec->tlv[idx - 1];
+        return iotdata_node_partial_is(prev) && iotdata_node_partial_unpack(prev->raw, prev->length, out);
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_partial_begin(iotdata_node_partial_t *const p, const uint16_t fallback_id) {
-    if (p != NULL) {
+    if (p) {
         if (p->cursor == 0 && p->index == 0)
             p->id = fallback_id;
         p->more = false;
@@ -108,10 +111,10 @@ static inline void iotdata_node_partial_begin(iotdata_node_partial_t *const p, c
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_partial_sent(iotdata_node_partial_t *const p) {
-    if (p != NULL) {
-        if (p->more) {
+    if (p) {
+        if (p->more)
             p->index = (uint8_t)(p->index + p->chunk);
-        } else {
+        else {
             p->index = 0;
             p->cursor = 0;
         }

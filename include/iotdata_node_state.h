@@ -35,7 +35,14 @@
 #define IOTDATA_NODE_STATE_BLOCKS_MAX 8
 #endif
 #ifndef IOTDATA_NODE_STATE_BYTES_MAX
-#define IOTDATA_NODE_STATE_BYTES_MAX 512 /* the serialised image: every block plus its record headers */
+/* The serialised image: every block plus its record headers.
+   RAISED FROM 512 when the settings block went from 150 bytes to 292 -- a report table of RULES
+   rather than of rows. One settings block plus a sequence plus a node's content and OTA records
+   was close to 512 and two settings blocks did not fit at all, which a host test discovered by
+   failing rather than by being told. A 1KB static buffer is nothing on either platform this runs
+   on, and the alternative is a store that silently refuses every write. Ask
+   iotdata_node_state_fits() once at startup and the question stops being silent either way. */
+#define IOTDATA_NODE_STATE_BYTES_MAX 1024
 #endif
 #ifndef IOTDATA_NODE_STATE_SAVE_MS
 #define IOTDATA_NODE_STATE_SAVE_MS 60000u /* how often the tick may write, when anything is dirty */
@@ -214,6 +221,58 @@ static inline bool iotdata_node_state_tick(iotdata_node_state_t *const s, const 
     s->save_last_ms = now_ms;
     return iotdata_node_state_flush(s);
 }
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// WILL THIS NODE EVER PERSIST? -- and the point is that it can be asked BEFORE the answer is no.
+//
+// A store whose registered blocks do not fit IOTDATA_NODE_STATE_BYTES_MAX is not a store at all:
+// flush() refuses to write a partial image, which is right, counts it in stat_failed and returns
+// false. But tick()'s false means "nothing dirty", "too soon" and "refused" alike, so a caller
+// cannot tell, and nothing in this tree read stat_failed. A simulator spent its life not persisting
+// anything -- eight stations' settings against a 512-byte ceiling -- and the only symptom was
+// settings and sequence numbers that did not survive a restart.
+//
+// So: the size is a FACT available as soon as the last block has registered, and nothing may
+// register after the load (see iotdata_node_state_load). Ask fits() there and a silent runtime
+// failure becomes a startup complaint -- which is the whole difference, since the counter only
+// moves once something has already been lost.
+//
+// NO LOGGING HERE, as in every node header: the facts and a formatter, and the caller picks the
+// level. See iotdata_node_firmware_str() and iotdata_node_version_str() for the same shape.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* The serialised image this store would write: the header, plus each block and its record header.
+   The same arithmetic flush() walks, which is why it is written once and used by both. */
+static inline size_t iotdata_node_state_bytes(const iotdata_node_state_t *const s) {
+    if (s == NULL)
+        return 0u;
+    size_t at = 8u;
+    for (uint8_t i = 0; i < s->count; i++)
+        at += 8u + (size_t)s->block[i].size;
+    return at;
+}
+
+static inline bool iotdata_node_state_fits(const iotdata_node_state_t *const s) {
+    return iotdata_node_state_bytes(s) <= (size_t)IOTDATA_NODE_STATE_BYTES_MAX;
+}
+
+/* One line, for wherever the application already reports what it is. `failed` is the count of
+   refused writes and says the image did not fit; it is called out in words because a number nobody
+   reads is how this went unnoticed in the first place. */
+static inline const char *iotdata_node_state_str(const iotdata_node_state_t *const s, char *const buf, const size_t size) {
+    if (buf == NULL || size == 0u)
+        return "";
+    if (s == NULL) {
+        buf[0] = '\0';
+        return buf;
+    }
+    (void)snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
+                   (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
+                   iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
+    return buf;
+}
+
+#define IOTDATA_NODE_STATE_STR_MAX 128
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------

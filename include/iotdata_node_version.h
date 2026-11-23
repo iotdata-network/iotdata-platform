@@ -101,6 +101,7 @@
 /* 0x7 unassigned; 0x8..0xF proprietary (bit 3) */
 #define IOTDATA_NODE_VERSION_CAPS_PROPRIETARY    0x8
 #define IOTDATA_NODE_VERSION_CAPS_COUNT          16
+#define IOTDATA_NODE_VERSION_CAPS_MASK_BITS      12
 #define IOTDATA_NODE_VERSION_CAPS_MASK_MAX       0x0FFFu
 
 #define IOTDATA_NODE_VERSION_RADIO_E22_DIP       0x001
@@ -151,7 +152,7 @@ static inline const char *iotdata_node_version_caps_name(const uint8_t key) {
     case IOTDATA_NODE_VERSION_CAPS_FEATURES:
         return "features";
     default:
-        return (key & IOTDATA_NODE_VERSION_CAPS_PROPRIETARY) != 0 ? "proprietary" : "reserved";
+        return (key & IOTDATA_NODE_VERSION_CAPS_PROPRIETARY) ? "proprietary" : "reserved";
     }
 }
 
@@ -180,7 +181,7 @@ static inline const char *iotdata_node_version_caps_bit_name(const uint8_t key, 
             return NULL;
         }
     case IOTDATA_NODE_VERSION_CAPS_MODEM:
-        return bit == IOTDATA_NODE_VERSION_MODEM_USB_CDC ? "usb-cdc" : NULL;
+        return (bit == IOTDATA_NODE_VERSION_MODEM_USB_CDC) ? "usb-cdc" : NULL;
     case IOTDATA_NODE_VERSION_CAPS_SENSOR:
         switch (bit) {
         case IOTDATA_NODE_VERSION_SENSOR_BME280:
@@ -244,35 +245,36 @@ static inline void iotdata_node_version_caps_init(iotdata_node_version_caps_t *c
 #if defined(IOTDATA_NODE_VERSION_HAS_OTA)
     f |= IOTDATA_NODE_VERSION_FEATURE_OTA;
 #endif
-    if (f != 0) {
-        c->entry[0] = (uint16_t)((IOTDATA_NODE_VERSION_CAPS_FEATURES << 12) | f);
+    if (f) {
+        c->entry[0] = (uint16_t)((IOTDATA_NODE_VERSION_CAPS_FEATURES << IOTDATA_NODE_VERSION_CAPS_MASK_BITS) | f);
         c->count = 1;
     }
 }
 
 static inline bool iotdata_node_version_caps_add(iotdata_node_version_caps_t *const c, const uint8_t key, const uint16_t mask) {
-    if (key >= IOTDATA_NODE_VERSION_CAPS_COUNT || (mask & ~IOTDATA_NODE_VERSION_CAPS_MASK_MAX) != 0 || mask == 0)
-        return false;
-    for (uint8_t i = 0; i < c->count; i++)
-        if ((uint8_t)(c->entry[i] >> 12) == key) {
-            c->entry[i] |= (uint16_t)(mask & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);
+    if (key < IOTDATA_NODE_VERSION_CAPS_COUNT && mask && !(mask & ~IOTDATA_NODE_VERSION_CAPS_MASK_MAX)) {
+        for (uint8_t i = 0; i < c->count; i++)
+            if ((uint8_t)(c->entry[i] >> IOTDATA_NODE_VERSION_CAPS_MASK_BITS) == key) {
+                c->entry[i] |= (uint16_t)(mask & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);
+                return true;
+            }
+        if (c->count < IOTDATA_NODE_VERSION_CAPS_COUNT) {
+            c->entry[c->count++] = (uint16_t)(((uint16_t)key << IOTDATA_NODE_VERSION_CAPS_MASK_BITS) | (mask & IOTDATA_NODE_VERSION_CAPS_MASK_MAX));
             return true;
         }
-    if (c->count >= IOTDATA_NODE_VERSION_CAPS_COUNT)
-        return false;
-    c->entry[c->count++] = (uint16_t)(((uint16_t)key << 12) | (mask & IOTDATA_NODE_VERSION_CAPS_MASK_MAX));
-    return true;
+    }
+    return false;
 }
 
 static inline uint16_t iotdata_node_version_caps_get(const iotdata_node_version_caps_t *const c, const uint8_t key) {
     for (uint8_t i = 0; i < c->count; i++)
-        if ((uint8_t)(c->entry[i] >> 12) == key)
+        if ((uint8_t)(c->entry[i] >> IOTDATA_NODE_VERSION_CAPS_MASK_BITS) == key)
             return (uint16_t)(c->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);
     return 0;
 }
 
 static inline int iotdata_node_version_caps_pack(const iotdata_node_version_caps_t *const c, uint8_t *const buf, const size_t size) {
-    if (buf == NULL || size < (size_t)c->count * 2u)
+    if (!buf || size < (size_t)c->count * 2u)
         return -1;
     for (uint8_t i = 0; i < c->count; i++) { /* big-endian, as everything else on this wire is */
         buf[i * 2u] = (uint8_t)(c->entry[i] >> 8);
@@ -283,37 +285,37 @@ static inline int iotdata_node_version_caps_pack(const iotdata_node_version_caps
 
 static inline bool iotdata_node_version_caps_parse(const uint8_t *const buf, const size_t len, iotdata_node_version_caps_t *const c) {
     *c = (iotdata_node_version_caps_t){ 0 };
-    if (buf == NULL || (len % 2u) != 0)
+    if (!buf || (len % 2u))
         return false;
     for (size_t i = 0; i + 1u < len; i += 2u) {
         const uint16_t e = (uint16_t)(((uint16_t)buf[i] << 8) | buf[i + 1u]);
-        if (!iotdata_node_version_caps_add(c, (uint8_t)(e >> 12), (uint16_t)(e & IOTDATA_NODE_VERSION_CAPS_MASK_MAX)))
+        if (!iotdata_node_version_caps_add(c, (uint8_t)(e >> IOTDATA_NODE_VERSION_CAPS_MASK_BITS), (uint16_t)(e & IOTDATA_NODE_VERSION_CAPS_MASK_MAX)))
             return false;
     }
     return true;
 }
 
 static inline const char *iotdata_node_version_caps_str(const iotdata_node_version_caps_t *const c, char *const buf, const size_t size) {
-    if (buf == NULL || size == 0)
-        return buf;
-    size_t n = 0;
-    buf[0] = '\0';
-    for (uint8_t i = 0; i < c->count; i++) {
-        const uint8_t key = (uint8_t)(c->entry[i] >> 12);
-        const uint16_t mask = (uint16_t)(c->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);
-        const bool bare = (key == IOTDATA_NODE_VERSION_CAPS_FEATURES);
-        for (uint16_t bit = 1; bit <= IOTDATA_NODE_VERSION_CAPS_MASK_MAX; bit = (uint16_t)(bit << 1))
-            if ((mask & bit) != 0) {
-                const char *const name = iotdata_node_version_caps_bit_name(key, bit);
-                int w;
-                if (name != NULL)
-                    w = snprintf(buf + n, size - n, "%s%s%s%s", n > 0 ? "," : "", bare ? "" : iotdata_node_version_caps_name(key), bare ? "" : "/", name);
-                else /* unnamed, including a proprietary category: say which bit, not a guess */
-                    w = snprintf(buf + n, size - n, "%s%s/0x%03x", n > 0 ? "," : "", iotdata_node_version_caps_name(key), (unsigned)bit);
-                if (w <= 0 || (size_t)w >= size - n)
-                    return buf; /* out of room: what is there stays a valid string */
-                n += (size_t)w;
-            }
+    if (buf && size > 0) {
+        size_t n = 0;
+        buf[0] = '\0';
+        for (uint8_t i = 0; i < c->count; i++) {
+            const uint8_t key = (uint8_t)(c->entry[i] >> IOTDATA_NODE_VERSION_CAPS_MASK_BITS);
+            const uint16_t mask = (uint16_t)(c->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);
+            const bool bare = (key == IOTDATA_NODE_VERSION_CAPS_FEATURES);
+            for (uint16_t bit = 1; bit <= IOTDATA_NODE_VERSION_CAPS_MASK_MAX; bit = (uint16_t)(bit << 1))
+                if ((mask & bit)) {
+                    const char *const name = iotdata_node_version_caps_bit_name(key, bit);
+                    int w;
+                    if (name)
+                        w = snprintf(buf + n, size - n, "%s%s%s%s", n > 0 ? "," : "", bare ? "" : iotdata_node_version_caps_name(key), bare ? "" : "/", name);
+                    else /* unnamed, including a proprietary category: say which bit, not a guess */
+                        w = snprintf(buf + n, size - n, "%s%s/0x%03x", n > 0 ? "," : "", iotdata_node_version_caps_name(key), (unsigned)bit);
+                    if (w <= 0 || (size_t)w >= size - n)
+                        return buf; /* out of room: what is there stays a valid string */
+                    n += (size_t)w;
+                }
+        }
     }
     return buf;
 }
@@ -321,20 +323,6 @@ static inline const char *iotdata_node_version_caps_str(const iotdata_node_versi
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-/*
- * THE FOUR DETECTED ANSWERS COME FROM THE PLATFORM, and this header only asks.
- *
- * Each is a one-line hand-off to device/d_module_version_<platform>.h, which the application
- * includes beside its other d_ modules. Nothing here knows what a platform IS -- not even by an
- * #ifdef -- so a third platform is a new file in that directory and no change in this one.
- *
- * A build that includes no module still compiles and answers "unknown", because an unanswerable
- * question still has an answer: a node that cannot say what board it is says exactly that. BUT A
- * FORGOTTEN INCLUDE LOOKS IDENTICAL, and is the likelier cause -- a node reporting unknown/unknown
- * on hardware it plainly has is missing the module, not missing a capability.
- */
 #if defined(D_MODULE_VERSION_PROVIDED)
 
 static inline const char *iotdata_node_version_hardware(char *const buf, const size_t size) {
@@ -346,8 +334,6 @@ static inline const char *iotdata_node_version_firmware(char *const buf, const s
 static inline const char *iotdata_node_version_serial(char *const buf, const size_t size) {
     return version_serial(buf, size);
 }
-/* IOTDATA_NODE_VERSION_IMAGE_BYTES is the protocol's length and stays the protocol's: the module is
-   handed a size and fills that much of its digest. */
 static inline bool iotdata_node_version_image(uint8_t *const out, const size_t size) {
     return version_image(out, size);
 }
@@ -370,7 +356,6 @@ static inline bool iotdata_node_version_image(__attribute__((unused)) uint8_t *c
 #endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 /* The stamp, from whoever can actually say. A build-supplied define wins; failing that a platform
@@ -381,7 +366,7 @@ static inline bool iotdata_node_version_image(__attribute__((unused)) uint8_t *c
    would render as `app/1.0.0/` with nothing after the slash; a truncated or mis-formatted one
    would sort wrongly forever, and sorting is the only thing the stamp is for. */
 static inline bool _iotdata_node_version_stamp_valid(const char *const st) {
-    if (st == NULL || strlen(st) != IOTDATA_NODE_VERSION_STAMP_LEN)
+    if (!st || strlen(st) != IOTDATA_NODE_VERSION_STAMP_LEN)
         return false;
     for (const char *p = st; *p != '\0'; p++)
         if (*p < '0' || *p > '9')
@@ -393,14 +378,10 @@ static inline bool _iotdata_node_version_stamp_valid(const char *const st) {
 
 static inline const char *_iotdata_node_version_stamp(char *const buf, const size_t size) {
 #if defined(IOTDATA_NODE_VERSION_STAMP)
-    if (!_iotdata_node_version_stamp_valid(snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP)))
-        return snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP_NONE);
-    else
+    if (_iotdata_node_version_stamp_valid(snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP)))
         return buf;
+    return snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP_NONE);
 #else
-    /* Failing a build-supplied one, the PLATFORM may know -- an ESP-IDF app descriptor is stamped at
-       link, so when a module answers it is always THIS build. Validated like the declared one: the
-       two paths produce the same twelve digits or the same visible nothing. */
 #if defined(D_MODULE_VERSION_PROVIDED)
     if (version_stamp(buf, size) && _iotdata_node_version_stamp_valid(buf))
         return buf;
@@ -420,9 +401,9 @@ static inline bool iotdata_node_version_stamp_is_real(void) {
 
 static inline const char *iotdata_node_version_software(char *const buf, const size_t size) {
     char st[IOTDATA_NODE_VERSION_STAMP_LEN + 1];
-    size_t n = 0;
-    if (size > 0)
+    if (buf && size > 0)
         buf[0] = '\0';
+    size_t n = 0;
     version_append(buf, size, &n, IOTDATA_NODE_VERSION_APP);
     version_sep(buf, size, &n, '/');
     version_append(buf, size, &n, IOTDATA_NODE_VERSION_SEMVER);
@@ -435,25 +416,23 @@ static inline const char *iotdata_node_version_software(char *const buf, const s
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline const char *iotdata_node_version_image_hex(const uint8_t *const hash, const size_t len, char *const buf, const size_t size) {
-    if (buf == NULL || size == 0)
-        return "";
-    buf[0] = '\0';
-    if (hash == NULL || len != IOTDATA_NODE_VERSION_IMAGE_BYTES || size < (2u * len) + 1u)
+    if (buf && size > 0) {
+        buf[0] = '\0';
+        if (hash && len == IOTDATA_NODE_VERSION_IMAGE_BYTES && size >= (2u * len) + 1u)
+            for (size_t i = 0, n = 0; i < len; i++)
+                n += (size_t)snprintf(buf + n, size - n, "%02x", hash[i]);
         return buf;
-    size_t n = 0;
-    for (size_t i = 0; i < len; i++)
-        n += (size_t)snprintf(buf + n, size - n, "%02x", hash[i]);
-    return buf;
+    }
+    return "";
 }
 
 static inline const char *iotdata_node_version_image_str(char *const buf, const size_t size) {
     uint8_t hash[IOTDATA_NODE_VERSION_IMAGE_BYTES];
-    if (!iotdata_node_version_image(hash, sizeof(hash))) {
-        if (buf != NULL && size > 0)
-            buf[0] = '\0';
-        return buf;
-    }
-    return iotdata_node_version_image_hex(hash, sizeof(hash), buf, size);
+    if (iotdata_node_version_image(hash, sizeof(hash)))
+        return iotdata_node_version_image_hex(hash, sizeof(hash), buf, size);
+    if (buf && size > 0)
+        buf[0] = '\0';
+    return buf;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -468,13 +447,13 @@ typedef struct {
 static inline const char *iotdata_node_version_str(char *const buf, const size_t size, const iotdata_node_version_t *const v) {
     char hw[IOTDATA_NODE_VERSION_HARDWARE_MAX + 1], fw[IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1], sw[IOTDATA_NODE_VERSION_SOFTWARE_MAX + 1], sn[IOTDATA_NODE_VERSION_SERIAL_MAX + 1], cp[IOTDATA_NODE_VERSION_CAPS_STR_MAX + 1],
         im[IOTDATA_NODE_VERSION_IMAGE_MAX + 1];
-    const iotdata_node_version_caps_t *const caps = (v != NULL) ? v->caps : NULL;
+    const iotdata_node_version_caps_t *const caps = v ? v->caps : NULL;
     cp[0] = '\0';
-    if (caps != NULL)
+    if (caps)
         (void)iotdata_node_version_caps_str(caps, cp, sizeof(cp));
     (void)iotdata_node_version_image_str(im, sizeof(im));
     return snprintf_inline(buf, size, "%s on %s [%s] sn=%s%s%s%s%s", iotdata_node_version_software(sw, sizeof(sw)), iotdata_node_version_hardware(hw, sizeof(hw)), iotdata_node_version_firmware(fw, sizeof(fw)),
-                           iotdata_node_version_serial(sn, sizeof(sn)), im[0] != '\0' ? " img=" : "", im, cp[0] != '\0' ? " caps=" : "", cp);
+                           iotdata_node_version_serial(sn, sizeof(sn)), im[0] ? " img=" : "", im, cp[0] ? " caps=" : "", cp);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -484,28 +463,29 @@ static inline const char *iotdata_node_version_str(char *const buf, const size_t
    no such part. A part longer than the buffer is truncated rather than refused: these are values
    off a wire, and a reader wanting the first field should not be defeated by a malformed third. */
 static inline int iotdata_node_version_part(const char *const s, const char sep, const int idx, char *const out, const size_t size) {
-    if (out == NULL || size == 0)
-        return -1;
-    out[0] = '\0';
-    if (s == NULL)
-        return -1;
-    int at = 0;
-    const char *start = s;
-    for (const char *p = s;; p++)
-        if (*p == sep || *p == '\0') {
-            if (at == idx) {
-                size_t n = (size_t)(p - start);
-                if (n > size - 1u)
-                    n = size - 1u;
-                memcpy(out, start, n);
-                out[n] = '\0';
-                return (int)n;
-            }
-            if (*p == '\0')
-                return -1;
-            at++;
-            start = p + 1;
+    if (out && size > 0) {
+        out[0] = '\0';
+        if (s) {
+            int at = 0;
+            const char *start = s;
+            for (const char *p = s;; p++)
+                if (*p == sep || *p == '\0') {
+                    if (at == idx) {
+                        size_t n = (size_t)(p - start);
+                        if (n > size - 1u)
+                            n = size - 1u;
+                        memcpy(out, start, n);
+                        out[n] = '\0';
+                        return (int)n;
+                    }
+                    if (*p == '\0')
+                        break;
+                    at++;
+                    start = p + 1;
+                }
         }
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -523,7 +503,7 @@ static inline bool iotdata_node_version_software_split(const char *const sw, cha
 static inline bool iotdata_node_version_hardware_split(const char *const hw, char *const board, const size_t board_sz, char *const arch, const size_t arch_sz) {
     if (iotdata_node_version_part(hw, '/', 1, arch, arch_sz) > 0)
         return iotdata_node_version_part(hw, '/', 0, board, board_sz) > 0;
-    if (board != NULL && board_sz > 0)
+    if (board && board_sz > 0)
         board[0] = '\0';
     return iotdata_node_version_part(hw, '/', 0, arch, arch_sz) > 0;
 }
@@ -532,16 +512,17 @@ static inline bool iotdata_node_version_hardware_split(const char *const hw, cha
 
 /* "stack/version[+low]" -- the low half is the bootloader or equivalent, and is absent more often
    than not (a platform whose module cannot see one reports none). */
-static inline bool iotdata_node_version_firmware_split(const char *const fw, char *const stack, const size_t stack_sz, char *const version, const size_t version_sz, char *const low, const size_t low_sz) {
-    if (low != NULL && low_sz > 0)
+static inline bool iotdata_node_version_firmware_split(const char *const fw, char *const stack, const size_t stack_sz, char *const ver, const size_t ver_sz, char *const low, const size_t low_sz) {
+    if (low && low_sz > 0)
         low[0] = '\0';
-    if (iotdata_node_version_part(fw, '/', 0, stack, stack_sz) <= 0)
-        return false;
-    char rest[IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1];
-    if (iotdata_node_version_part(fw, '/', 1, rest, sizeof(rest)) <= 0)
-        return false;
-    (void)iotdata_node_version_part(rest, '+', 1, low, low_sz); /* absent is normal, not a failure */
-    return iotdata_node_version_part(rest, '+', 0, version, version_sz) > 0;
+    if (iotdata_node_version_part(fw, '/', 0, stack, stack_sz) > 0) {
+        char rest[IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1];
+        if (iotdata_node_version_part(fw, '/', 1, rest, sizeof(rest)) > 0) {
+            (void)iotdata_node_version_part(rest, '+', 1, low, low_sz); /* absent is normal, not a failure */
+            return iotdata_node_version_part(rest, '+', 0, ver, ver_sz) > 0;
+        }
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -552,9 +533,9 @@ static inline bool iotdata_node_version_firmware_split(const char *const fw, cha
 #include <cjson/cJSON.h>
 
 static inline int iotdata_node_version_caps_key(const char *const name) {
-    if (name != NULL)
+    if (name)
         for (uint8_t k = 0; k < IOTDATA_NODE_VERSION_CAPS_COUNT; k++)
-            if (strcmp(iotdata_node_version_caps_name(k), name) == 0)
+            if (!strcmp(iotdata_node_version_caps_name(k), name))
                 return (int)k;
     return -1;
 }
@@ -563,18 +544,18 @@ static inline int iotdata_node_version_caps_key(const char *const name) {
 
 static inline cJSON *iotdata_node_version_caps_to_json(const iotdata_node_version_caps_t *const caps) {
     cJSON *const o = cJSON_CreateObject();
-    if (o == NULL || caps == NULL)
-        return o;
-    char names[IOTDATA_NODE_VERSION_CAPS_STR_MAX + 1];
-    cJSON_AddStringToObject(o, "names", iotdata_node_version_caps_str(caps, names, sizeof(names)));
-    cJSON *const arr = cJSON_CreateArray();
-    for (uint8_t i = 0; i < caps->count; i++) {
-        cJSON *const e = cJSON_CreateObject();
-        cJSON_AddStringToObject(e, "category", iotdata_node_version_caps_name((uint8_t)(caps->entry[i] >> 12)));
-        cJSON_AddNumberToObject(e, "mask", (double)(caps->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX));
-        cJSON_AddItemToArray(arr, e);
+    if (o && caps) {
+        char names[IOTDATA_NODE_VERSION_CAPS_STR_MAX + 1];
+        cJSON_AddStringToObject(o, "names", iotdata_node_version_caps_str(caps, names, sizeof(names)));
+        cJSON *const arr = cJSON_CreateArray();
+        for (uint8_t i = 0; i < caps->count; i++) {
+            cJSON *const e = cJSON_CreateObject();
+            cJSON_AddStringToObject(e, "category", iotdata_node_version_caps_name((uint8_t)(caps->entry[i] >> 12)));
+            cJSON_AddNumberToObject(e, "mask", (double)(caps->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX));
+            cJSON_AddItemToArray(arr, e);
+        }
+        cJSON_AddItemToObject(o, "entries", arr);
     }
-    cJSON_AddItemToObject(o, "entries", arr);
     return o;
 }
 
@@ -582,22 +563,23 @@ static inline cJSON *iotdata_node_version_caps_to_json(const iotdata_node_versio
 
 static inline bool iotdata_node_version_caps_from_json(const cJSON *const obj, iotdata_node_version_caps_t *const caps) {
     *caps = (iotdata_node_version_caps_t){ 0 };
-    if (obj == NULL)
-        return false;
-    const cJSON *const arr = cJSON_GetObjectItemCaseSensitive(obj, "entries");
-    if (!cJSON_IsArray(arr))
-        return false;
-    const cJSON *e = NULL;
-    cJSON_ArrayForEach(e, arr) {
-        const cJSON *const cat = cJSON_GetObjectItemCaseSensitive(e, "category");
-        const cJSON *const mask = cJSON_GetObjectItemCaseSensitive(e, "mask");
-        if (cJSON_IsString(cat) && cJSON_IsNumber(mask)) {
-            const int key = iotdata_node_version_caps_key(cat->valuestring);
-            if (key >= 0)
-                (void)iotdata_node_version_caps_add(caps, (uint8_t)key, (uint16_t)mask->valuedouble);
+    if (obj) {
+        const cJSON *const arr = cJSON_GetObjectItemCaseSensitive(obj, "entries");
+        if (cJSON_IsArray(arr)) {
+            const cJSON *e = NULL;
+            cJSON_ArrayForEach(e, arr) {
+                const cJSON *const cat = cJSON_GetObjectItemCaseSensitive(e, "category");
+                const cJSON *const mask = cJSON_GetObjectItemCaseSensitive(e, "mask");
+                if (cJSON_IsString(cat) && cJSON_IsNumber(mask)) {
+                    const int key = iotdata_node_version_caps_key(cat->valuestring);
+                    if (key >= 0)
+                        (void)iotdata_node_version_caps_add(caps, (uint8_t)key, (uint16_t)mask->valuedouble);
+                }
+            }
+            return true;
         }
     }
-    return true;
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -605,20 +587,20 @@ static inline bool iotdata_node_version_caps_from_json(const cJSON *const obj, i
 static inline bool iotdata_node_version_json_key(cJSON *const obj, const char *const name, const uint8_t key, const uint8_t *const val, const uint8_t vlen) {
     if (key == IOTDATA_NODE_VERSION_IMAGE) {
         char hex[IOTDATA_NODE_VERSION_IMAGE_MAX + 1];
-        if (vlen != IOTDATA_NODE_VERSION_IMAGE_BYTES)
-            cJSON_AddStringToObject(obj, name, "malformed"); /* the wrong width is not a short hash */
-        else
+        if (vlen == IOTDATA_NODE_VERSION_IMAGE_BYTES)
             cJSON_AddStringToObject(obj, name, iotdata_node_version_image_hex(val, vlen, hex, sizeof(hex)));
+        else
+            cJSON_AddStringToObject(obj, name, "malformed"); /* the wrong width is not a short hash */
         return true;
-    }
-    if (key != IOTDATA_NODE_VERSION_CAPABILITIES)
+    } else if (key == IOTDATA_NODE_VERSION_CAPABILITIES) {
+        iotdata_node_version_caps_t caps;
+        if (iotdata_node_version_caps_parse(val, vlen, &caps))
+            cJSON_AddItemToObject(obj, name, iotdata_node_version_caps_to_json(&caps));
+        else /* an odd length is malformed, and saying so beats rendering a guess */
+            cJSON_AddStringToObject(obj, name, "malformed");
+        return true;
+    } else
         return false;
-    iotdata_node_version_caps_t caps;
-    if (iotdata_node_version_caps_parse(val, vlen, &caps))
-        cJSON_AddItemToObject(obj, name, iotdata_node_version_caps_to_json(&caps));
-    else /* an odd length is malformed, and saying so beats rendering a guess */
-        cJSON_AddStringToObject(obj, name, "malformed");
-    return true;
 }
 
 #endif /* !IOTDATA_NO_JSON */
@@ -628,12 +610,12 @@ static inline bool iotdata_node_version_json_key(cJSON *const obj, const char *c
 static inline int iotdata_node_version_pack(iotdata_kvr_t *const kv, const iotdata_node_version_t *const v) {
     char hw[IOTDATA_NODE_VERSION_HARDWARE_MAX + 1], fw[IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1], sw[IOTDATA_NODE_VERSION_SOFTWARE_MAX + 1], sn[IOTDATA_NODE_VERSION_SERIAL_MAX + 1];
     uint8_t im[IOTDATA_NODE_VERSION_IMAGE_BYTES];
-    const iotdata_node_version_caps_t *const caps = (v != NULL) ? v->caps : NULL;
+    const iotdata_node_version_caps_t *const caps = v ? v->caps : NULL;
     iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_HARDWARE, iotdata_node_version_hardware(hw, sizeof(hw)));
     iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_FIRMWARE, iotdata_node_version_firmware(fw, sizeof(fw)));
     iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_SOFTWARE, iotdata_node_version_software(sw, sizeof(sw)));
     iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_SERIAL, iotdata_node_version_serial(sn, sizeof(sn)));
-    if (caps != NULL && caps->count > 0) {
+    if (caps && caps->count > 0) {
         uint8_t packed[IOTDATA_NODE_VERSION_CAPS_COUNT * 2];
         const int n = iotdata_node_version_caps_pack(caps, packed, sizeof(packed));
         if (n > 0)

@@ -79,8 +79,9 @@ typedef struct {
     uint8_t reason;                     /* IOTDATA_NODE_REASON_* */
     uint8_t stations, filters, content; /* table sizes -- SCALARS, so they survive a lost tail */
     uint8_t image;                      /* [slot:4][state:4] -- iotdata_node_firmware_image_status() */
+    uint8_t persist;                    /* IOTDATA_NODE_STATUS_PERSIST_* -- iotdata_node_state_persist_status() */
     bool has_stations, has_filters, has_content;
-    bool has_lifetime, has_active, has_heap, has_restarts, has_supply, has_temperature, has_image;
+    bool has_lifetime, has_active, has_heap, has_restarts, has_supply, has_temperature, has_image, has_persist;
     iotdata_node_status_mesh_t mesh;
 } iotdata_node_status_t;
 
@@ -96,7 +97,7 @@ typedef struct {
    a periodic report -- which asks for nothing -- must not carry three of them, and a mistyped
    request must not cost twenty frames of airtime. A caller that wants a table says which. */
 static inline bool iotdata_node_status_scope_wants(const uint8_t scope, const uint8_t group) {
-    return (((scope == 0) ? (uint8_t)IOTDATA_NODE_STATUS_SCOPE_DEFAULT : scope) & group) != 0;
+    return (bool)((scope ? scope : (uint8_t)IOTDATA_NODE_STATUS_SCOPE_DEFAULT) & group);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -106,23 +107,23 @@ static inline bool iotdata_node_status_scope_wants(const uint8_t scope, const ui
    Order matters: "peers" is tested before "mesh" only in that both may appear, and "stations"
    must not be swallowed by a substring of another word. */
 static inline uint8_t iotdata_node_status_scope_from_name(const char *const s) {
-    if (s == NULL)
-        return 0;
-    if (strcmp(s, "all") == 0)
-        return (uint8_t)(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH | IOTDATA_NODE_STATUS_SCOPE_PEERS | IOTDATA_NODE_STATUS_SCOPE_FILTERS | IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS | IOTDATA_NODE_STATUS_SCOPE_CONTENT);
     uint8_t bits = 0;
-    if (strstr(s, "node") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_NODE;
-    if (strstr(s, "mesh") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_MESH;
-    if (strstr(s, "stations") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_PEERS;
-    if (strstr(s, "filters") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_FILTERS;
-    if (strstr(s, "peers") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS;
-    if (strstr(s, "content") != NULL)
-        bits |= IOTDATA_NODE_STATUS_SCOPE_CONTENT;
+    if (s) {
+        if (!strcmp(s, "all"))
+            return (uint8_t)(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH | IOTDATA_NODE_STATUS_SCOPE_PEERS | IOTDATA_NODE_STATUS_SCOPE_FILTERS | IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS | IOTDATA_NODE_STATUS_SCOPE_CONTENT);
+        if (strstr(s, "node"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_NODE;
+        if (strstr(s, "mesh"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_MESH;
+        if (strstr(s, "stations"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_PEERS;
+        if (strstr(s, "filters"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_FILTERS;
+        if (strstr(s, "peers"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS;
+        if (strstr(s, "content"))
+            bits |= IOTDATA_NODE_STATUS_SCOPE_CONTENT;
+    }
     return bits;
 }
 
@@ -133,30 +134,31 @@ static inline uint8_t iotdata_node_status_scope_from_name(const char *const s) {
    for, and wrong on a console, where an unrecognised trailing word is far likelier a mistyped
    command than a scope. */
 static inline bool iotdata_node_status_scope_is_name(const char *const s) {
-    return s != NULL && iotdata_node_status_scope_from_name(s) != 0;
+    return s && iotdata_node_status_scope_from_name(s);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline const char *iotdata_node_status_scope_name(const uint8_t scope, char *const out, const size_t size) {
-    if (out == NULL || size == 0)
-        return "";
-    static const struct {
-        uint8_t bit;
-        const char *name;
-    } names[] = {
-        { IOTDATA_NODE_STATUS_SCOPE_NODE, "node" },       { IOTDATA_NODE_STATUS_SCOPE_MESH, "mesh" },        { IOTDATA_NODE_STATUS_SCOPE_PEERS, "stations" },
-        { IOTDATA_NODE_STATUS_SCOPE_FILTERS, "filters" }, { IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "peers" }, { IOTDATA_NODE_STATUS_SCOPE_CONTENT, "content" },
-    };
-    const uint8_t want = (scope == 0) ? (uint8_t)IOTDATA_NODE_STATUS_SCOPE_DEFAULT : scope;
-    size_t n = 0;
-    out[0] = '\0';
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-        if ((want & names[i].bit) != 0)
-            n += (size_t)snprintf(out + n, n < size ? size - n : 0, "%s%s", n > 0 ? "," : "", names[i].name);
-    if (n == 0)
-        (void)snprintf(out, size, "none");
-    return out;
+    if (out && size > 0) {
+        static const struct {
+            uint8_t bit;
+            const char *name;
+        } names[] = {
+            { IOTDATA_NODE_STATUS_SCOPE_NODE, "node" },       { IOTDATA_NODE_STATUS_SCOPE_MESH, "mesh" },        { IOTDATA_NODE_STATUS_SCOPE_PEERS, "stations" },
+            { IOTDATA_NODE_STATUS_SCOPE_FILTERS, "filters" }, { IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "peers" }, { IOTDATA_NODE_STATUS_SCOPE_CONTENT, "content" },
+        };
+        const uint8_t want = scope ? scope : (uint8_t)IOTDATA_NODE_STATUS_SCOPE_DEFAULT;
+        size_t n = 0;
+        out[0] = '\0';
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+            if ((want & names[i].bit))
+                n += (size_t)snprintf(out + n, n < size ? size - n : 0, "%s%s", n > 0 ? "," : "", names[i].name);
+        if (n == 0)
+            (void)snprintf(out, size, "none");
+        return out;
+    }
+    return "";
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -190,6 +192,8 @@ static inline void _iotdata_node_status_pack_node(iotdata_kvr_t *const kv, const
         iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_COUNT, s->content);
     if (s->has_image)
         iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_IMAGE, s->image);
+    if (s->has_persist)
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_PERSIST, s->persist);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -220,13 +224,15 @@ static inline void _iotdata_node_status_pack_mesh(iotdata_kvr_t *const kv, const
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline int iotdata_node_status_pack(iotdata_kvr_t *const kv, const iotdata_node_status_t *const s, const uint8_t scope) {
-    if (kv == NULL || s == NULL)
-        return -1;
-    if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_NODE))
-        _iotdata_node_status_pack_node(kv, s);
-    if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_MESH))
-        _iotdata_node_status_pack_mesh(kv, &s->mesh);
-    return kv->overflow ? -1 : (int)kv->len;
+    if (kv && s) {
+        if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_NODE))
+            _iotdata_node_status_pack_node(kv, s);
+        if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_MESH))
+            _iotdata_node_status_pack_mesh(kv, &s->mesh);
+        if (!kv->overflow)
+            return (int)kv->len;
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -236,46 +242,50 @@ static inline int iotdata_node_status_pack(iotdata_kvr_t *const kv, const iotdat
 #define IOTDATA_NODE_STATUS_STR_MAX 200
 
 static inline const char *iotdata_node_status_str(const iotdata_node_status_t *const s, char *const out, const size_t size) {
-    if (out == NULL || size == 0)
-        return "";
-    if (s == NULL) {
-        out[0] = '\0';
-        return out;
-    }
-    int n = snprintf(out, size, "up=%us reason=%s", (unsigned)s->uptime_s, iotdata_node_tlv_status_reason_str(s->reason));
-    if (n < 0)
-        n = 0;
-    size_t at = ((size_t)n < size) ? (size_t)n : size;
+    if (out && size > 0) {
+        if (s) {
+            int n = snprintf(out, size, "up=%us reason=%s", (unsigned)s->uptime_s, iotdata_node_tlv_status_reason_str(s->reason));
+            if (n < 0)
+                n = 0;
+            size_t at = ((size_t)n < size) ? (size_t)n : size;
 #define _STATUS_APPEND(...) \
     do { \
         const int _w = snprintf(out + at, size - at, __VA_ARGS__); \
         if (_w > 0) \
             at += ((size_t)_w < size - at) ? (size_t)_w : size - at - 1u; \
     } while (0)
-    if (s->has_restarts)
-        _STATUS_APPEND(" restarts=%u", (unsigned)s->restarts);
-    if (s->has_lifetime)
-        _STATUS_APPEND(" lifetime=%us", (unsigned)s->lifetime_s);
-    if (s->has_active)
-        _STATUS_APPEND(" active=%us", (unsigned)s->active_s);
-    if (s->has_supply)
-        _STATUS_APPEND(" supply=%umV", (unsigned)s->supply_mv);
-    if (s->has_temperature)
-        _STATUS_APPEND(" temp=%dC", (int)s->temperature_c);
-    if (s->has_heap)
-        _STATUS_APPEND(" heap=%u/%u", (unsigned)s->heap_free_bytes, (unsigned)s->heap_min_bytes);
-    if (s->has_image)
-        _STATUS_APPEND(" image=%u/%s", (unsigned)IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(s->image), iotdata_node_tlv_status_image_state_str(IOTDATA_NODE_STATUS_IMAGE_STATE_OF(s->image)));
-    if (s->mesh.present) {
-        _STATUS_APPEND(" mesh=%s", iotdata_node_tlv_status_mesh_state_str(s->mesh.state));
-        if (s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_JOINED)
-            _STATUS_APPEND(" parent=%04X@%ddBm", (unsigned)s->mesh.parent, (int)s->mesh.parent_rssi_dbm);
-        if (s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_JOINED || s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_GATEWAY)
-            _STATUS_APPEND(" cost=%u", (unsigned)s->mesh.cost);
-        _STATUS_APPEND(" peers=%u", (unsigned)s->mesh.peers);
-    }
+            if (s->has_restarts)
+                _STATUS_APPEND(" restarts=%u", (unsigned)s->restarts);
+            if (s->has_lifetime)
+                _STATUS_APPEND(" lifetime=%us", (unsigned)s->lifetime_s);
+            if (s->has_active)
+                _STATUS_APPEND(" active=%us", (unsigned)s->active_s);
+            if (s->has_supply)
+                _STATUS_APPEND(" supply=%umV", (unsigned)s->supply_mv);
+            if (s->has_temperature)
+                _STATUS_APPEND(" temp=%dC", (int)s->temperature_c);
+            if (s->has_heap)
+                _STATUS_APPEND(" heap=%u/%u", (unsigned)s->heap_free_bytes, (unsigned)s->heap_min_bytes);
+            if (s->has_image)
+                _STATUS_APPEND(" image=%u/%s", (unsigned)IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(s->image), iotdata_node_tlv_status_image_state_str(IOTDATA_NODE_STATUS_IMAGE_STATE_OF(s->image)));
+            /* printed only when it is NOT ok: a healthy store is the expected case and says nothing
+               a reader needs, where "oversize" is the whole message. */
+            if (s->has_persist && s->persist != IOTDATA_NODE_STATUS_PERSIST_OK)
+                _STATUS_APPEND(" persist=%s", iotdata_node_tlv_status_persist_str(s->persist));
+            if (s->mesh.present) {
+                _STATUS_APPEND(" mesh=%s", iotdata_node_tlv_status_mesh_state_str(s->mesh.state));
+                if (s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_JOINED)
+                    _STATUS_APPEND(" parent=%04X@%ddBm", (unsigned)s->mesh.parent, (int)s->mesh.parent_rssi_dbm);
+                if (s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_JOINED || s->mesh.state == IOTDATA_NODE_STATUS_MESH_STATE_GATEWAY)
+                    _STATUS_APPEND(" cost=%u", (unsigned)s->mesh.cost);
+                _STATUS_APPEND(" peers=%u", (unsigned)s->mesh.peers);
+            }
 #undef _STATUS_APPEND
-    return out;
+        } else
+            out[0] = '\0';
+        return out;
+    }
+    return "";
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -287,35 +297,37 @@ static inline const char *iotdata_node_status_str(const iotdata_node_status_t *c
 #include <cjson/cJSON.h>
 
 static inline bool iotdata_node_status_json_key(cJSON *const obj, const char *const name, const uint8_t key, const uint8_t *const val, const uint8_t vlen) {
-    if (vlen != 1)
-        return false; /* both are u8; anything else is malformed, and the generic path can say so */
-    switch (key) {
-    case IOTDATA_NODE_STATUS_REASON:
-        cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_reason_str(val[0]));
-        return true;
-    case IOTDATA_NODE_STATUS_MESH_STATE:
-        cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_mesh_state_str(val[0]));
-        return true;
-    case IOTDATA_NODE_STATUS_MESH_ACCEPTING:
-        cJSON_AddBoolToObject(obj, name, val[0] != 0);
-        return true;
-    case IOTDATA_NODE_STATUS_IMAGE: {
-        cJSON *const o = cJSON_AddObjectToObject(obj, name);
-        if (o != NULL) {
-            const uint8_t slot = IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(val[0]);
-            if (slot == IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY)
-                cJSON_AddStringToObject(o, "slot", "factory");
-            else if (slot == IOTDATA_NODE_STATUS_IMAGE_SLOT_UNKNOWN)
-                cJSON_AddStringToObject(o, "slot", "unknown");
-            else
-                cJSON_AddNumberToObject(o, "slot", (double)slot);
-            cJSON_AddStringToObject(o, "state", iotdata_node_tlv_status_image_state_str(IOTDATA_NODE_STATUS_IMAGE_STATE_OF(val[0])));
+    if (vlen == 1) { /* both are u8; anything else is malformed, and the generic path can say so */
+        switch (key) {
+        case IOTDATA_NODE_STATUS_REASON:
+            cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_reason_str(val[0]));
+            return true;
+        case IOTDATA_NODE_STATUS_MESH_STATE:
+            cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_mesh_state_str(val[0]));
+            return true;
+        case IOTDATA_NODE_STATUS_MESH_ACCEPTING:
+            cJSON_AddBoolToObject(obj, name, val[0] != 0);
+            return true;
+        case IOTDATA_NODE_STATUS_PERSIST:
+            cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_persist_str(val[0]));
+            return true;
+        case IOTDATA_NODE_STATUS_IMAGE: {
+            cJSON *const o = cJSON_AddObjectToObject(obj, name);
+            if (o != NULL) {
+                const uint8_t slot = IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(val[0]);
+                if (slot == IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY || slot == IOTDATA_NODE_STATUS_IMAGE_SLOT_UNKNOWN)
+                    cJSON_AddStringToObject(o, "slot", slot == IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY ? "factory" : "unknown");
+                else
+                    cJSON_AddNumberToObject(o, "slot", (double)slot);
+                cJSON_AddStringToObject(o, "state", iotdata_node_tlv_status_image_state_str(IOTDATA_NODE_STATUS_IMAGE_STATE_OF(val[0])));
+            }
+            return true;
         }
-        return true;
+        default:
+            break;
+        }
     }
-    default:
-        return false;
-    }
+    return false;
 }
 
 #endif /* !IOTDATA_NO_JSON */

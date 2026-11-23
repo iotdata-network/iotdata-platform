@@ -27,9 +27,16 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE CONSOLE
 //
-// `node`, the twin of `conf`: same shape, same place, appearing by itself when a console exists.
+// `sett`, the twin of `conf`: same shape, same place, appearing by itself when a console exists.
 // CONFIG is what the device can be set to; SETTINGS is what the PROTOCOL can be set to, and the two
 // stay apart here for the same reason they stay apart on the wire.
+//
+// IT WAS `node`, AND THAT MADE IT UNREACHABLE. The relay registers its own `node` verb for the
+// control vocabulary -- the stations and filters tables -- and the console resolves a verb by the
+// FIRST match, so this command existed, compiled, and could not be typed on the one device that has
+// a console. Found on the bench, not in review, by typing `node` and getting the tables. The names
+// now match the control tool's, which abbreviates every TLV to four letters: vers, vari, ctrl,
+// stat, conf, diag, cont -- and sett.
 //
 // IT SAYS WHAT THE DEFAULT WAS, which is the whole reason to have it. Every value here is stated --
 // there is no "unset" to put a field back with -- so getting back to a default means knowing what
@@ -40,11 +47,21 @@
 // THE UNIT IS PART OF THE NAME, here exactly as in the file and on the command line: one
 // vocabulary, and a change of unit breaks the spelling rather than passing silently.
 //
-//     node                          everything, with defaults where they differ
-//     node station [<id>]
-//     node window-s [<s>]           how long the receiver stays on
-//     node interval-m [<m>]         how often it opens
-//     node report [<type> [...]]    at-startup on|off, period-s <s>|off
+//     sett                                            everything, with defaults where they differ
+//     sett station [<id>]
+//     sett report [<subject>]                         show one subject's rules, or every subject's
+//     sett report <subject> <list>                    ASSIGN the whole list -- see the grammar in
+//                                                     iotdata_node_settings.h; `never` is a value
+//     sett report <subject> <trigger> <field> <val>   edit ONE field of ONE rule: period-m, scope
+//                                                     or specific
+//
+// TWO WRITE FORMS AND NOT THREE. The list form is the one the wire and the config file use, and a
+// read prints exactly what the list form takes, so a listing pastes back. The field form exists
+// because an operator at a bench wants to move a window without retyping a schedule -- and it is
+// GENERIC, over any rule of any subject, rather than the two hand-named `window-s` and `interval-m`
+// shortcuts it replaces. Those were RECEIVE's rule under two other names, which is one vocabulary
+// too many: `sett report receive on-period scope 30` says it, and the listing labels it window-s so
+// the word is still there to find.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static iotdata_node_settings_t *_iotdata_node_settings_console = NULL;
@@ -59,22 +76,6 @@ static inline void iotdata_node_settings_console_attach(iotdata_node_settings_t 
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* A TLV type by name, for the subject of a report. Generated from the type table rather than a list
-   of its own, so a type added there is addressable here without anyone remembering to say so. */
-static inline int _iotdata_node_settings_subject(const char *const want) {
-    for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
-        const char *const n = iotdata_node_tlv_name(t);
-        if (n != NULL && iotdata_node_tlv_is_reportable(t)) {
-            const char *a = n, *b = want;
-            while (*a != '\0' && *b != '\0' && ((*a | 0x20) == (*b | 0x20)))
-                a++, b++;
-            if (*a == '\0' && *b == '\0')
-                return (int)t;
-        }
-    }
-    return -1;
-}
-
 static inline void _iotdata_node_settings_show_field(const iotdata_node_console_emit_fn emit, const char *const name, const unsigned value, const unsigned dflt, const char *const unit, const bool pinned) {
     if (pinned)
         emit("  %-14s %u%s PINNED on the command line%s\n", name, value, unit, (value == dflt) ? "" : " (default differs)");
@@ -84,22 +85,84 @@ static inline void _iotdata_node_settings_show_field(const iotdata_node_console_
         emit("  %-14s %u%s (default %u%s)\n", name, value, unit, dflt, unit);
 }
 
+/* ONE EMIT IS ONE LINE, and that is the console's contract rather than a style: every call to the
+ * reply function prefixes a pseudo-log tag, so a line assembled out of four emits comes out of a
+ * device as "receive  on-period  C (20228)  period-m=360  C (20228)  window-s=5". Which is exactly
+ * what it did, on the bench, having looked perfect in a host harness whose emit has no prefix --
+ * the difference between the two is the prefix, so the harness could not have caught it.
+ *
+ * ONE RULE PER LINE, with the subject's name on the first only, so a multi-rule subject reads as
+ * one thing. Built into a buffer and emitted whole. */
 static inline void _iotdata_node_settings_show_report(const iotdata_node_console_emit_fn emit, const iotdata_node_settings_t *const s, const uint8_t subject) {
-    const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
     const char *const name = iotdata_node_tlv_name(subject);
+    const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
     if (r == NULL) { /* only a subject the table has no room for -- seeding gives every other one a record */
         emit("  %-14s (no record: the schedule is full)\n", (name != NULL) ? name : "?");
-    } else {
-        /* ON_PERIOD clear prints as "never" rather than as a zero with a caveat beside it: the zero is
-           not a missing number, it is the answer. Two emits rather than a formatted buffer, so this
-           file needs nothing of stdio beyond the callback it was handed. */
-        emit("  %-14s at-startup=%-3s period-s=", (name != NULL) ? name : "?", (r->flags & IOTDATA_NODE_REPORT_AT_STARTUP) ? "on" : "off");
-        if ((r->flags & IOTDATA_NODE_REPORT_ON_PERIOD) != 0u)
-            emit("%-8u", (unsigned)r->period_s);
-        else
-            emit("%-8s", "never");
-        emit(" on-change=%-3s on-event=%s%s\n", (r->flags & IOTDATA_NODE_REPORT_ON_CHANGE) ? "on" : "off", (r->flags & IOTDATA_NODE_REPORT_ON_EVENT) ? "on" : "off", iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "");
+        return;
     }
+    const uint8_t n = iotdata_node_settings_rule_count(s, subject);
+    const char *const pinned = iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "";
+    /* NO RULES READS AS "never", which is an answer: the subject has a record and the record says
+       it is not reported. An absent record would be the other thing, and the line above says so. */
+    if (n == 0u) {
+        emit("  %-14s never%s\n", (name != NULL) ? name : "?", pinned);
+        return;
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        const iotdata_node_settings_rule_t *const rule = iotdata_node_settings_rule_at(s, subject, i);
+        if (rule == NULL)
+            break; /* cannot happen below rule_count, and the compiler is right to want it said */
+        char line[96];
+        size_t at = 0;
+        line[0] = '\0';
+        at += (size_t)snprintf(line + at, sizeof(line) - at, "%-11s", iotdata_node_trigger_str(rule->trigger));
+        /* A FLOOR OF ZERO IS NOT A PERIOD and is left off: on an ON_CHANGE rule it means "as soon as
+           it happens", which `period-m=0` states less clearly than silence does. */
+        if (rule->period_m != 0u && at < sizeof(line))
+            at += (size_t)snprintf(line + at, sizeof(line) - at, " period-m=%-6u", (unsigned)rule->period_m);
+        /* scope and specific mean whatever the SUBJECT says they mean, so they are printed as the
+           numbers they are -- naming them here would be this file inventing a vocabulary it does
+           not own. The exception earns its words: RECEIVE's scope is a window in seconds. */
+        if (at < sizeof(line)) {
+            if (subject == IOTDATA_NODE_TLV_RECEIVE)
+                at += (size_t)snprintf(line + at, sizeof(line) - at, " window-s=%u", (unsigned)rule->scope);
+            else if (rule->scope != 0u || rule->specific != 0u)
+                at += (size_t)snprintf(line + at, sizeof(line) - at, " scope=0x%04X specific=0x%04X", (unsigned)rule->scope, (unsigned)rule->specific);
+        }
+        emit("  %-14s %s%s\n", (i == 0u) ? ((name != NULL) ? name : "?") : "", line, (i == 0u) ? pinned : "");
+    }
+}
+
+/* THE FIELD OF A RULE BY NAME. The three a console may edit; the trigger is not one of them,
+   because changing a rule's trigger makes it a different rule and the list form says that. */
+#define _IOTDATA_NODE_SETTINGS_FIELD_PERIOD   0
+#define _IOTDATA_NODE_SETTINGS_FIELD_SCOPE    1
+#define _IOTDATA_NODE_SETTINGS_FIELD_SPECIFIC 2
+
+static inline int _iotdata_node_settings_field(const char *const want) {
+    if (_iotdata_node_settings_same(want, "period-m", false))
+        return _IOTDATA_NODE_SETTINGS_FIELD_PERIOD;
+    if (_iotdata_node_settings_same(want, "scope", false))
+        return _IOTDATA_NODE_SETTINGS_FIELD_SCOPE;
+    if (_iotdata_node_settings_same(want, "specific", false))
+        return _IOTDATA_NODE_SETTINGS_FIELD_SPECIFIC;
+    return -1;
+}
+
+/* argv[from..argc) joined back into one value. The shell split `on-period:360m, on-change:1m` on
+   the space after the comma, and the grammar is one value rather than a word list, so it is put
+   back together before the one parser there is sees it. The parser ignores spaces, so the join does
+   not have to be exact -- but it does have to be bounded. */
+static inline bool _iotdata_node_settings_join(char *const out, const size_t size, const int argc, char **const argv, const int from) {
+    size_t n = 0;
+    out[0] = '\0';
+    for (int i = from; i < argc; i++) {
+        if (i > from && !_iotdata_node_settings_cat(out, size, &n, " "))
+            return false;
+        if (!_iotdata_node_settings_cat(out, size, &n, argv[i]))
+            return false;
+    }
+    return n > 0;
 }
 
 /* UNUSED IS NOT AN ERROR HERE: including the adapter and registering the command are separate
@@ -108,19 +171,17 @@ static inline void _iotdata_node_settings_show_report(const iotdata_node_console
 __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_node_console_emit_fn emit, const uint32_t now_ms, const int argc, char **const argv) {
     iotdata_node_settings_t *const s = _iotdata_node_settings_console;
     if (s == NULL) {
-        emit("node: this node keeps no protocol settings\n");
+        emit("sett: this node keeps no protocol settings\n");
         return;
     }
     const bool persists = iotdata_node_settings_persists(_iotdata_node_settings_console_state);
 
     if (argc < 2) {
-        emit("node: protocol settings%s\n", persists ? "" : " (NOT PERSISTED: nowhere to write them)");
+        emit("sett: protocol settings%s\n", persists ? "" : " (NOT PERSISTED: nowhere to write them)");
         _iotdata_node_settings_show_field(emit, iotdata_node_settings_scalar_name(0), (unsigned)iotdata_node_settings_station(s), (unsigned)_iotdata_node_settings_default.station, "",
                                           iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION));
-        _iotdata_node_settings_show_field(emit, iotdata_node_settings_scalar_name(1), (unsigned)iotdata_node_settings_window_s(s), (unsigned)_iotdata_node_settings_default.window_s, "s",
-                                          iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_WINDOW));
-        _iotdata_node_settings_show_field(emit, iotdata_node_settings_scalar_name(2), (unsigned)(iotdata_node_settings_interval_s(s) / 60u), (unsigned)_iotdata_node_settings_default.interval_m, "m",
-                                          iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_INTERVAL));
+        /* THE WINDOW AND THE INTERVAL ARE NOT SCALARS ANY MORE: they are RECEIVE's own rule, and it
+           is listed below with every other subject's. Saying them twice is what let them disagree. */
         emit("  reports:\n");
         for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
             if (iotdata_node_tlv_is_reportable(t))
@@ -128,62 +189,42 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
         return;
     }
 
-    uint32_t v = 0;
     bool wrote = false;
-    /* OFFSET (index 3) is deliberately not offered: it is declared and not yet consumed, and a knob
-       that does nothing reads as one that does. */
-    const int si = iotdata_node_settings_scalar_index(argv[1]);
-    if (si >= 0 && si < 3) {
-        uint16_t *const field = (si == 0) ? &s->station : (si == 1) ? &s->window_s : &s->interval_m;
-        const uint16_t d = (si == 0) ? _iotdata_node_settings_default.station : (si == 1) ? _iotdata_node_settings_default.window_s : _iotdata_node_settings_default.interval_m;
-        const uint8_t pin = (uint8_t)(1u << si); /* STATION, WINDOW, INTERVAL in order -- asserted in iotdata_node_settings.h */
+    /* STATION IS THE ONLY SCALAR, and it is written through the key bridge like everything else, so
+       the range check and the pin check live in one place rather than in two that can part. */
+    if (iotdata_node_settings_scalar_index(argv[1]) == 0) {
         if (argc < 3) {
-            _iotdata_node_settings_show_field(emit, argv[1], (unsigned)*field, (unsigned)d, "", iotdata_node_settings_is_pinned(pin));
+            _iotdata_node_settings_show_field(emit, argv[1], (unsigned)iotdata_node_settings_station(s), (unsigned)_iotdata_node_settings_default.station, "",
+                                              iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION));
             return;
         }
         /* the console is refused too, not only the radio: the argument was somebody's decision about
            this box, and "unless you are sitting at it" is a weaker claim than the one they made */
-        if (iotdata_node_settings_is_pinned(pin)) {
-            emit("%s: PINNED on the command line -- restart without that argument to change it\n", argv[1]);
+        if (iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION)) {
+            emit("station: PINNED on the command line -- restart without that argument to change it\n");
             return;
         }
-        if (!_iotdata_node_settings_a2u(argv[2], &v) || (v > 0xFFFFu)) {
-            emit("%s: '%s' is not a number\n", argv[1], argv[2]);
+        const int ki = iotdata_node_settings_key_index("node-station");
+        if (ki < 0 || !iotdata_node_settings_key_write(s, ki, argv[2])) {
+            /* A station is checked against the protocol's own rule, not just the field's width: 0 is
+               not a station and the broadcast id would make this node answer every broadcast. */
+            emit("station: '%s' is not an assignable station (1..%u)\n", argv[2], (unsigned)IOTDATA_STATION_ASSIGNABLE_MAX);
             return;
         }
-        /* A station is checked against the protocol's own rule, not just the field's width: 0 is not
-           a station and the broadcast id would make this node answer every broadcast as its own. */
-        if (si == 0 && !iotdata_station_is_assignable((uint16_t)v)) {
-            emit("station: %u is not assignable (1..%u)\n", (unsigned)v, (unsigned)IOTDATA_STATION_ASSIGNABLE_MAX);
-            return;
-        }
-        /* Same reasoning one field over: the cap is what stops a slip parking this node out of
-           reach, and the console can make that slip as easily as the radio. */
-        if (si == 2 && !iotdata_node_settings_interval_is_valid((uint16_t)v)) {
-            emit("%s: %u minutes is past the cap (0..%u, one week)\n", argv[1], (unsigned)v, (unsigned)IOTDATA_NODE_SETTINGS_INTERVAL_M_MAX);
-            return;
-        }
-        /* And the other end of it: too long a window is a flat battery rather than an unreachable
-           node, which is the slower of the two failures and the harder one to see coming. */
-        if (si == 1 && !iotdata_node_settings_window_is_valid((uint16_t)v)) {
-            emit("%s: %u is not a window (1..%u seconds)\n", argv[1], (unsigned)v, (unsigned)IOTDATA_NODE_SETTINGS_WINDOW_S_MAX);
-            return;
-        }
-        *field = (uint16_t)v;
         wrote = true;
-    } else if (strcmp(argv[1], "report") == 0) {
+    } else if (_iotdata_node_settings_same(argv[1], "report", false)) {
         if (argc < 3) {
             for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
                 if (iotdata_node_tlv_is_reportable(t))
                     _iotdata_node_settings_show_report(emit, s, t);
             return;
         }
-        const int subject = _iotdata_node_settings_subject(argv[2]);
+        const int subject = iotdata_node_tlv_from_name(argv[2]);
         if (subject < 0) {
             emit("report: '%s' is not a reportable type\n", argv[2]);
             return;
         }
-        if (argc < 5) {
+        if (argc < 4) {
             _iotdata_node_settings_show_report(emit, s, (uint8_t)subject);
             return;
         }
@@ -191,32 +232,68 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
             emit("report %s: PINNED on the command line -- restart without that argument to change it\n", argv[2]);
             return;
         }
-        /* Stated whole: a report record that exists says everything about that subject, so a change
-           to one part starts from what is already stated rather than from nothing. */
-        const iotdata_node_settings_report_t *const cur = iotdata_node_settings_report_find(s, (uint8_t)subject);
-        iotdata_node_settings_report_t r = (cur != NULL) ? *cur : (iotdata_node_settings_report_t){ .subject = (uint8_t)subject, .flags = 0, .period_s = 0, .change_s = 0, .events = 0 };
-        r.subject = (uint8_t)subject;
-        bool on = false;
-        if (_iotdata_node_settings_same(argv[3], "at-startup", false) && _iotdata_node_settings_a2b(argv[4], &on))
-            r.flags = (uint16_t)(on ? (r.flags | IOTDATA_NODE_REPORT_AT_STARTUP) : (r.flags & (uint16_t)~IOTDATA_NODE_REPORT_AT_STARTUP));
-        else if (_iotdata_node_settings_same(argv[3], "period-s", false) && (strcmp(argv[4], "off") == 0 || (_iotdata_node_settings_a2u(argv[4], &v) && v <= 0xFFFFu))) {
-            if (strcmp(argv[4], "off") == 0)
-                v = 0u; /* "off" and "0" are the same answer, and it is NEVER rather than "no opinion" */
-            /* "off" is period 0: a stated entry with ON_PERIOD clear says NEVER, which is a real
-               answer and not the same as having no opinion. */
-            r.period_s = (uint16_t)v;
-            r.flags = (uint16_t)((r.period_s > 0u) ? (r.flags | IOTDATA_NODE_REPORT_ON_PERIOD) : (r.flags & (uint16_t)~IOTDATA_NODE_REPORT_ON_PERIOD));
+
+        /* THE FIELD FORM, recognised by its shape and not by a flag: exactly three words after the
+           subject, the first a bare trigger name and the second a field name. `on-period:360m` is
+           not a bare trigger name -- it carries a colon -- so a list can never be read as this. */
+        const int field = (argc == 6) ? _iotdata_node_settings_field(argv[4]) : -1;
+        const uint8_t trigger = (argc == 6) ? iotdata_node_trigger_from_str(argv[3]) : (uint8_t)IOTDATA_NODE_TRIGGER_NONE;
+        if (field >= 0 && trigger != IOTDATA_NODE_TRIGGER_NONE) {
+            iotdata_node_settings_rule_t rules[IOTDATA_NODE_SETTINGS_RULES_MAX];
+            const uint8_t n = iotdata_node_settings_rule_count(s, (uint8_t)subject);
+            int at = -1;
+            for (uint8_t j = 0; j < n; j++) {
+                const iotdata_node_settings_rule_t *const have = iotdata_node_settings_rule_at(s, (uint8_t)subject, j);
+                if (have == NULL)
+                    break;
+                rules[j] = *have;
+                if (have->trigger == trigger)
+                    at = (int)j;
+            }
+            if (at < 0) {
+                emit("report %s: there is no %s rule to edit -- assign a list to make one\n", argv[2], iotdata_node_trigger_str(trigger));
+                return;
+            }
+            uint32_t v = 0;
+            if (!_iotdata_node_settings_a2u(argv[5], &v) || v > 0xFFFFu) {
+                emit("report %s %s %s: '%s' is not a number\n", argv[2], argv[3], argv[4], argv[5]);
+                return;
+            }
+            if (field == _IOTDATA_NODE_SETTINGS_FIELD_PERIOD)
+                rules[at].period_m = (uint16_t)v;
+            else if (field == _IOTDATA_NODE_SETTINGS_FIELD_SCOPE)
+                rules[at].scope = (uint16_t)v;
+            else
+                rules[at].specific = (uint16_t)v;
+            if (!iotdata_node_settings_rules_set(s, (uint8_t)subject, rules, n)) {
+                emit("report %s %s %s: %s was refused\n", argv[2], argv[3], argv[4], argv[5]);
+                return;
+            }
+            wrote = true;
         } else {
-            emit("report: expected 'at-startup on|off' or 'period-s <seconds>|off'\n");
-            return;
+            /* THE LIST FORM, through the key bridge, so the console, the config file and the command
+               line cannot disagree about what a list means or what it refuses. */
+            char value[IOTDATA_NODE_SETTINGS_RULES_STR_MAX];
+            char key[IOTDATA_NODE_SETTINGS_KEY_MAX];
+            size_t kn = 0;
+            key[0] = '\0';
+            const char *const sname = iotdata_node_tlv_name((uint8_t)subject);
+            if (!_iotdata_node_settings_join(value, sizeof(value), argc, argv, 3) || !_iotdata_node_settings_cat(key, sizeof(key), &kn, IOTDATA_NODE_SETTINGS_KEY_PREFIX) ||
+                !_iotdata_node_settings_cat(key, sizeof(key), &kn, "report-") || !_iotdata_node_settings_cat(key, sizeof(key), &kn, sname)) {
+                emit("report %s: that is too long to be a schedule\n", argv[2]);
+                return;
+            }
+            const int ki = iotdata_node_settings_key_index(key);
+            if (ki < 0 || !iotdata_node_settings_key_write(s, ki, value)) {
+                emit("report %s: '%s' was refused\n", argv[2], value);
+                emit("  a rule is <trigger>[:<n>m][/<scope>[/<specific>]], several are comma-separated, and `never` is a value\n");
+                emit("  triggers: at-startup, on-period, on-change, on-event%s\n", (subject == IOTDATA_NODE_TLV_RECEIVE) ? "; RECEIVE's scope is its window in seconds and may not be 0" : "");
+                return;
+            }
+            wrote = true;
         }
-        if (!iotdata_node_settings_report_set(s, &r)) {
-            emit("report: no room for another subject\n");
-            return;
-        }
-        wrote = true;
     } else {
-        emit("node: '%s'? try `node` for what there is\n", argv[1]);
+        emit("sett: '%s'? try `sett` for what there is\n", argv[1]);
         return;
     }
 
@@ -227,7 +304,7 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
         /* the answer is what is now true, and ONLY about what was asked: re-entering with the same
            subject and no value is the read that pairs with the write just made */
         char *nargv[3] = { argv[0], argv[1], (argc > 2) ? argv[2] : NULL };
-        iotdata_node_settings_console(emit, now_ms, (strcmp(argv[1], "report") == 0) ? 3 : 2, nargv);
+        iotdata_node_settings_console(emit, now_ms, _iotdata_node_settings_same(argv[1], "report", false) ? 3 : 2, nargv);
         if (!ok)
             emit("  (not persisted: this node has nowhere to write it)\n");
     }
@@ -259,7 +336,7 @@ static inline void iotdata_node_settings_help(const iotdata_node_console_emit_fn
 }
 
 /* Drop this into the application's iotdata_node_console_t array, beside IOTDATA_NODE_CONFIG_CONSOLE_COMMAND. */
-#define IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND { "node", iotdata_node_settings_console, "show or set protocol settings: node [station|window|interval|report] ..." }
+#define IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND { "sett", iotdata_node_settings_console, "show or set protocol settings: sett [station|report] ..." }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------

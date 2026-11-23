@@ -1,7 +1,7 @@
 # target-linux.mk — shared native (gcc) build rules for the linux example / tool projects.
 #
 # A project Makefile sets the variables below, then includes this file (after config.mk):
-#   TARGET          output binary                                   [required]
+#   TARGET          the project's logical name; the binary is $(TARGET)-$(MACHINE)   [required]
 #   MAIN            the single translation unit to compile          [required]
 #   SOURCES         prerequisites (rebuild on change)               [required]
 #   SOURCES_EXTRA   vendored .c files to compile and link in        [default: empty]
@@ -10,11 +10,12 @@
 #   FORMAT          clang-format binary                   [default: clang-format-19, from config.mk]
 #   SOURCES_TARGET  the project's OWN sources, for `format`         [default: empty -> deps not reformatted]
 #   SOURCES_ALL     files `format` rewrites            [default: $(MAIN) [$(TEST_MAIN)] $(SOURCES_TARGET)]
-#   TARGETS_ALL     files `clean` removes             [default: $(TARGET) [$(TEST_TARGET)]]
+#   TARGETS_ALL     files `clean` removes       [default: every machine's $(TARGET)-* binaries]
 #
 # Optional unit test (only when TEST_MAIN is set):
 #   TEST_MAIN       the test translation unit
-#   TEST_TARGET     test binary                                     [default: $(TARGET)_test]
+#   TEST_TARGET     test binary                      [default: $(TARGET)_test-$(MACHINE)]
+#   MACHINE         the architecture the artefacts are named for       [default: uname -m]
 #   TEST_LIBS       test link libs                                  [default: $(LIBS)]
 #
 # Optional apt dev-deps (only when PACKAGES_DEV is set):
@@ -33,6 +34,18 @@ CC     ?= gcc
 # distinct from TARGET, the binary name. VERSION is the release line, hand-set at a release point.
 # The stamp is regenerated on EVERY invocation, so a build cannot inherit an earlier one's; pass a
 # fixed IOTDATA_NODE_VERSION_STAMP for a reproducible binary.
+# ONE TREE, MORE THAN ONE MACHINE. /opt/iotdata is mounted on the target boxes as well as on the
+# build host, so one source tree is built by several machines -- and it has to be, because the
+# gateway is aarch64 and the build host is not, so that binary must be built on its own box.
+# Make compares timestamps and nothing else. Into ONE output path, a binary built here and then
+# "built" over there is simply left alone, and then INSTALLED: an x86-64 executable as the aarch64
+# gateway, which fails at exec, after a live service has been restarted.
+# So the ARTEFACT CARRIES THE MACHINE and the two coexist. TARGET stays the project's logical name
+# -- it is what the .cfg, the .service and the reported NAME are called -- and TARGET_BIN is the
+# file. The installed name does not change: install picks the one this machine built.
+MACHINE        ?= $(shell uname -m)
+TARGET_BIN     ?= $(TARGET)-$(MACHINE)
+
 NAME           ?= $(TARGET)
 VERSION        ?= 0.0.0
 VERSION_STAMP  ?= $(shell date -u +%Y%m%d%H%M)
@@ -56,10 +69,13 @@ _STAGE_FORCE    = $(if $(filter-out 0 no false,$(STAGE_FORCE)),--force)
 # slots in without the format gaining a platform-conditional.
 BOOTLOADER_MIN ?= 1
 
-TEST_TARGET    ?= $(TARGET)_test
+TEST_TARGET    ?= $(TARGET)_test-$(MACHINE)
 TEST_LIBS      ?= $(LIBS)
 SOURCES_ALL    ?= $(MAIN) $(if $(TEST_MAIN),$(TEST_MAIN)) $(SOURCES_TARGET)
-TARGETS_ALL    ?= $(TARGET) $(TARGET).buildinfo $(if $(TEST_MAIN),$(TEST_TARGET)) $(TARGET).d $(if $(TEST_MAIN),$(TEST_TARGET).d) \
+# EVERY MACHINE'S, not just this one's: `clean` means clean, and a stale artefact for an
+# architecture nobody is building here any more is exactly the thing this naming exists to stop
+# being mistaken for a current one.
+TARGETS_ALL    ?= $(TARGET)-* $(if $(TEST_MAIN),$(TARGET)_test-*) \
                   $(SOURCES_EXTRA_OBJS) $(SOURCES_EXTRA_OBJS:.o=.d)
 
 # WHAT WAS ACTUALLY INCLUDED, asked of the compiler rather than listed by hand.
@@ -73,7 +89,7 @@ TARGETS_ALL    ?= $(TARGET) $(TARGET).buildinfo $(if $(TEST_MAIN),$(TEST_TARGET)
 # that DELETING or renaming one is not a hard error the next time round. SOURCES stays as the
 # first-build prerequisite and for `format`; from the second build on, the .d file is the truth.
 CFLAGS_DEPEND  ?= -MMD -MP
--include $(TARGET).d
+-include $(TARGET_BIN).d
 $(if $(TEST_MAIN),$(eval -include $(TEST_TARGET).d))
 
 # --- SOURCES_EXTRA: vendored C that has to be COMPILED, not just included -----------------------
@@ -116,29 +132,30 @@ $(foreach _s,$(SOURCES_EXTRA),$(eval $(call _TARGET_LINUX_EXTRA_RULE,$(_s))))
 .DEFAULT_GOAL := all
 .PHONY: all clean format stage
 
-all: $(TARGET)
+all: $(TARGET_BIN)
+
 
 ## ---- stage: into the deployment's release tree, as <name>-<version> --------
 ## The platform subtree is derived from the binary's own ELF header, so a cross-built aarch64
 ## artefact cannot be staged into the x86_64 tree by a forgotten variable.
-stage: $(TARGET)
+stage: $(TARGET_BIN)
 	@$(IOTDATA_DEPLOYMENT_ASSERT)
 	@test "$(VERSION)" != "0.0.0" || { echo "stage: VERSION is still the 0.0.0 default -- set it at the release point" >&2; exit 1; }
 	@test -d "$(STAGE_ROOT)" || { echo "stage: $(STAGE_ROOT) not found -- deployment '$(IOTDATA_DEPLOYMENT)' has no release tree yet; mkdir it (and give each platform subtree the one-line Makefile that includes iotdata-platform/make/release.mk)" >&2; exit 1; }
 	@test -z "$(FORCE)" || echo "stage: FORCE=$(FORCE) is not the restage switch -- you want STAGE_FORCE=1" >&2
 	@test -z "$(_STAGE_FORCE)" || echo "stage: FORCING over $(NAME)-$(VERSION) -- re-cut anything in ota/ that came from it" >&2
-	$(OTA_STAGE) -d $(STAGE_ROOT) -n $(NAME) --version $(VERSION) --app $(TARGET) --bootloader-min $(BOOTLOADER_MIN) $(STAGE_ARGS) $(_STAGE_FORCE)
+	$(OTA_STAGE) -d $(STAGE_ROOT) -n $(NAME) --version $(VERSION) --app $(TARGET_BIN) --bootloader-min $(BOOTLOADER_MIN) $(STAGE_ARGS) $(_STAGE_FORCE)
 
 # MAKEFILE_LIST is a prerequisite because the makefiles carry the compile flags -- NAME, VERSION and
 # the rest -- and make has no other way to notice that one of them changed. Without it, bumping
 # VERSION at a release point would leave the binary reporting the old one, which is exactly the
 # kind of quiet lie the version report exists to prevent.
-$(TARGET): $(MAIN) $(SOURCES) $(SOURCES_EXTRA_OBJS) $(MAKEFILE_LIST)
-	$(CC) $(CFLAGS) $(CFLAGS_DEPEND) -MF $(TARGET).d -o $(TARGET) $(MAIN) $(SOURCES_EXTRA_OBJS) $(LDFLAGS) $(LIBS)
+$(TARGET_BIN): $(MAIN) $(SOURCES) $(SOURCES_EXTRA_OBJS) $(MAKEFILE_LIST)
+	$(CC) $(CFLAGS) $(CFLAGS_DEPEND) -MF $(TARGET_BIN).d -o $(TARGET_BIN) $(MAIN) $(SOURCES_EXTRA_OBJS) $(LDFLAGS) $(LIBS)
 	@# THE STAMP MUST SURVIVE THE BUILD. VERSION_STAMP is a fresh `date -u` every invocation, so by
 	@# the time anything stages this binary the value compiled into it is unrecoverable -- unless the
 	@# build writes it down here. esp32 gets this free from CMakeCache.txt; linux has to say it.
-	@printf 'name=%s\nversion=%s\nstamp=%s\n' '$(NAME)' '$(VERSION)' '$(VERSION_STAMP)' > $(TARGET).buildinfo
+	@printf 'name=%s\nversion=%s\nstamp=%s\nmachine=%s\n' '$(NAME)' '$(VERSION)' '$(VERSION_STAMP)' '$(shell uname -m)' > $(TARGET_BIN).buildinfo
 
 clean:
 	rm -f $(TARGETS_ALL)
@@ -188,8 +205,8 @@ define install_service_systemd
 	systemctl start $(2) || echo "Warning: Failed to start $(2)"
 endef
 .PHONY: install install_target install_default install_service restart
-install_target: $(TARGET)
-	install -m 755 $(TARGET) $(INSTALL_DIR_BIN)/$(INSTALL)
+install_target: $(TARGET_BIN)
+	install -m 755 $(TARGET_BIN) $(INSTALL_DIR_BIN)/$(INSTALL)
 install_default: $(CFG_SRC)
 	@echo "installing config from $(CFG_SRC)"
 	install -m 644 $(CFG_SRC) $(INSTALL_DIR_CFG)/$(INSTALL)

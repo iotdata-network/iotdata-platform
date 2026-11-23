@@ -32,6 +32,13 @@ test:
 	@mkdir -p $(TEST_DIR)
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_runtime.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_runtime -lm
 	@$(TEST_DIR)/test_node_runtime
+# the scheduler: the OFFERED half, against a test double, so every branch is reachable before any
+# real module is plumbed in. Needs the library, because it decodes the frames it caused.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_schedule.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule -lm
+	@$(TEST_DIR)/test_node_schedule
+# again with a tighter rule list, which is the only way "no room for another rule" is reachable
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_SETTINGS_RULES_MAX=1 test_node_schedule.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule_tight -lm
+	@$(TEST_DIR)/test_node_schedule_tight
 # JSON ON for this one: -UIOTDATA_NO_JSON and cJSON, because the version header's encoders are
 # only compiled when a project has JSON, and a test that skips them tests nothing.
 	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON -DPLATFORM_LINUX $(TEST_VERSION_DEFS) test_version.c -o $(TEST_DIR)/test_version -lm -lcjson

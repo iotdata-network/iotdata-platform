@@ -117,6 +117,19 @@ typedef size_t (*iotdata_node_diag_fn)(size_t *cursor, char *out, size_t outsize
 typedef int (*iotdata_node_config_build_fn)(uint8_t *buf, size_t size, iotdata_node_partial_t *partial);
 typedef bool (*iotdata_node_config_apply_fn)(const uint8_t *buf, size_t len, bool *reboot_out);
 
+/* HOW A DUE REPORT GOES OUT, and the one seam the scheduler needs. The scheduler's job is WHEN; WHAT
+   is the node layer's answer, and there are three node layers -- this header's own dispatch, the
+   gateway's and the relay's -- each over its own state. A scheduler that named one of them could
+   only ever schedule for one role, so it names none and is told.
+   Returns whether a frame ACTUALLY WENT, because a refused frame must consume nothing. NULL means
+   this header's own path, which is what an end device wants and costs it no call.
+   (X1 makes the three dispatches one SHAPE. It does not make them one FUNCTION -- the state behind
+   each stays its own layer's -- so this seam survives it.) */
+/* NOW_MS IS THE PASS'S AND THE EMITTER MUST NOT READ ONE OF ITS OWN -- the same rule, for the same
+   reason, as every other handler in this header. The relay's report path stamps its air pacing from
+   it; the gateway's ignores it. */
+typedef bool (*iotdata_node_schedule_report_fn)(void *ctx, uint8_t subject, uint8_t scope, uint32_t now_ms);
+
 typedef struct {
     /* What this instance HAS -- the rest of VERSION (chip, IDF, stamp, eFuse serial) is detected
        by iotdata_node_version.h and needs nothing from the app. May be NULL. */
@@ -203,6 +216,54 @@ typedef struct {
        pointers and at the running state, so iotdata_node_attach() re-sets it on every boot and it is
        never trusted across one. */
     const iotdata_node_params_t *cfg;
+    /* THE SCHEDULE'S RUNNING STATE, and it is VOLATILE on purpose. The rules themselves are policy
+       and persist in the settings block; these stamps do not, because a reboot should restart the
+       schedule and fire AT_STARTUP, which is what AT_STARTUP is for. One u32 per rule plus a
+       pending bit, which at 16 subjects and 2 rules is 132 bytes against this struct's 3.6KB.
+       Parallel to the report table rather than inside it, so the persisted image stays policy. */
+    uint32_t sched_last_ms[IOTDATA_NODE_SETTINGS_REPORT_MAX][IOTDATA_NODE_SETTINGS_RULES_MAX];
+    uint32_t sched_pending[(IOTDATA_NODE_SETTINGS_REPORT_MAX * IOTDATA_NODE_SETTINGS_RULES_MAX + 31u) / 32u];
+    /* DOES sched_last_ms HOLD A REAL INSTANT FOR THIS RULE, which the stamp itself cannot say: a
+       tick of 0 is a real time, so the sentinel is its own flag -- the rule
+       iotdata_gateway_node.h kept its `period_primed` for. Read by ON_PERIOD, which owes its first
+       report a phase, and by the change floor, which has nothing to serve a floor from until the
+       rule has been serviced at all. */
+    uint32_t sched_stamped[(IOTDATA_NODE_SETTINGS_REPORT_MAX * IOTDATA_NODE_SETTINGS_RULES_MAX + 31u) / 32u];
+    uint32_t sched_next_ms;  /* the ONE deadline a tick compares against */
+    uint32_t sched_begin_ms; /* when the schedule started, for the startup backoff */
+    /* THE SCHEDULER'S OWN CLOCK, and it is not the platform's. A sleepy node is the reason: this
+       struct lives in RTC memory and survives deep sleep, while esp_timer -- what hw_time_ms()
+       reads -- RESTARTS at zero on every wake. Stamps taken against that clock would read as being
+       in the far future after the first sleep, every span would underflow, and the node would
+       re-run its entire schedule on every wake for ever.
+       So the clock below only ever moves FORWARD: a tick adds however much the platform clock has
+       advanced since it was last shown one, and a span the platform clock will NOT show -- a deep
+       sleep -- is added by iotdata_node_schedule_elapsed(). A clock going backwards is read as the
+       platform's having restarted and adds nothing, because the sleep that caused it was already
+       accounted for before the node went down. */
+    uint32_t sched_clock_ms;
+    uint32_t sched_seen_ms;
+    bool sched_clock_begun;
+    bool sched_idle;         /* nothing is scheduled at all: do not wake for it */
+    bool sched_begun;
+    /* CONSECUTIVE REFUSALS, PER RULE. Per rule and not per node, because one subject's refusals must
+       not abandon another subject's owed report -- and because an unbuildable subject would
+       otherwise ask its builder on every pass for ever. See THE GIVE-UP in the tick. */
+    uint8_t sched_tries[IOTDATA_NODE_SETTINGS_REPORT_MAX][IOTDATA_NODE_SETTINGS_RULES_MAX];
+    /* THE STATUS MODULE'S OWN STORAGE, and it is here because `build_status` has nowhere else: the
+       last persistence health this node reported, so a CHANGE in it can be noticed. The module
+       contract's first obligation -- store WHAT changed -- for the one status fact that is a
+       threshold rather than a running number. See iotdata_node_status_persist_tick(). */
+    uint8_t status_persist_last;
+    bool status_persist_known;
+    uint32_t sched_jitter_ms; /* THIS node's offset within the startup window: see schedule_begin */
+    /* WHOSE RULES, AND WHOSE EMITTER. Both NULL on an end device, which then schedules its own
+       settings through its own dispatch and needs no call to say so. A node layer that keeps its
+       settings and its builders elsewhere -- the gateway does both -- says so once with
+       iotdata_node_schedule_attach(). */
+    const iotdata_node_settings_t *sched_settings;
+    iotdata_node_schedule_report_fn sched_report;
+    void *sched_ctx;
     iotdata_encoder_t _encoder;
     iotdata_decoder_t _decoder;
     uint8_t _packet[IOTDATA_MAX_PACKET_SIZE];
@@ -447,6 +508,26 @@ static inline int iotdata_node_build_variant(uint8_t *const buf, const size_t si
  * reporting two zeroes forever. `content` IS claimed whenever the node has the table at all, count
  * zero included -- a manager asking whether an offer landed wants "no" rather than silence.
  */
+/* THE STORE'S HEALTH AS THE PROTOCOL STATES IT, and it lives here rather than in
+   iotdata_node_state.h on that header's own instruction: state is "read and written by the firmware
+   ONLY ... no names, no validators, no adapters and no wire format -- it is native bytes", so a
+   mapping onto a STATUS enum is exactly what does not belong in it. (It was written there first and
+   the build said so: several translation units include the state module without the protocol.) This
+   header already holds both halves, which makes it the seam.
+
+   FILLED HERE AND NOT BY THE APPLICATION, for the same reason the image is: this layer holds the
+   store pointer and an app would only be copying a fact out of it. A node with no store answers
+   NONE, which is an answer rather than a silence. */
+static inline bool _iotdata_node_persist_status(const iotdata_node_state_t *const st, uint8_t *const out) {
+    if (out == NULL)
+        return false;
+    *out = (st == NULL || st->ds == NULL) ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_NONE
+           : !iotdata_node_state_fits(st) ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OVERSIZE
+           : (st->stat_failed > 0u)       ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_FAILING
+                                          : (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OK;
+    return true;
+}
+
 static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t scope, iotdata_node_partial_t *const p) {
     const iotdata_node_params_t *const cfg = n->cfg;
     iotdata_kvr_t kv;
@@ -464,6 +545,7 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
         if (cfg->status)
             cfg->status(n->station, &s); /* the app knows its own uptime, battery, heap */
         s.has_image = iotdata_node_firmware_image_status(&s.image);
+        s.has_persist = _iotdata_node_persist_status(cfg->state, &s.persist);
         if (iotdata_node_status_pack(&kv, &s, scope) < 0)
             return -1;
     }
@@ -508,7 +590,7 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
 
 /* CONFIG's scope, as STATUS has one: 0 is the whole table -- what a request is answered with -- and
    WRITTEN is the rows a write named, which is what the write is answered with. */
-#define IOTDATA_NODE_CONFIG_SCOPE_WRITTEN 1u
+/* the scope constants are the PROTOCOL's: see IOTDATA_NODE_CONFIG_SCOPE_* in iotdata_node.h */
 
 static inline int iotdata_node_build_config(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t scope, iotdata_node_partial_t *const partial) {
     const iotdata_node_params_t *const cfg = n->cfg;
@@ -722,6 +804,403 @@ static inline void iotdata_node_process_settings(iotdata_node_t *const n, const 
         (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(cfg->settings));
     }
     (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE SCHEDULER -- the OFFERED half of the node protocol, in one place
+//
+// WHAT IT IS FOR. Every node emits reports nobody asked for: an identity at boot, a heartbeat on a
+// period, a notification when something changed. Until now each application carried its own loop for
+// that -- four applications and two node modules, each walking the reportable types itself, two of
+// them with a comment explaining that the cadence must not differ by accident, which is the comment a
+// duplicated rule grows. This is that loop, once.
+//
+// SIBLINGS, NOT A HIERARCHY. The scheduler drives AT_STARTUP and ON_PERIOD, because it holds the
+// clock and the rules. The MODULES drive ON_CHANGE and ON_EVENT, because they are the only ones who
+// know something happened at all. And the state splits the same way:
+//
+//   the MODULE stores WHAT changed      a dirty flag per item, at whatever granularity it chooses.
+//                                       Module-shaped, module-sized, and only it can size it.
+//   the SCHEDULER stores WHEN to emit   per rule, a stamp and a pending bit. Uniform, bounded by
+//                                       the rule table, and nothing to do with meaning.
+//
+// DIRTY FLAGS ARE WHAT MAKE COALESCING WORK, and that is the argument for the split rather than a
+// consequence of it. Three config rows changing inside a one-minute floor must give ONE report
+// naming three rows -- not three reports, and not one naming only the last change. Flags accumulate
+// for free and the subject's BUILDER packs whatever is set when this fires. Module storage gives
+// coalescing; the stamp here gives rate limiting; neither does both.
+//
+// SO NOTHING READS ACROSS THE BOUNDARY. This code never looks at a dirty flag and a module never
+// looks at the clock. Its whole job on firing is: call the builder, and if the frame went, stamp the
+// rule and clear its pending bit.
+//
+// IT KNOWS NUMBERS, NOT MEANINGS. A rule's `specific` is compared and never interpreted. The one
+// case that cannot be is a `specific` that is a THRESHOLD or a LEVEL, and the answer is that the
+// MODULE compares it -- it can read its own rule through iotdata_node_settings_rule_at() -- and
+// reports a plain bit. The comparison that needs meaning happens where the meaning is.
+//
+// ONE EMISSION PER TICK. If three rules fall due together the other two wait for the next tick,
+// which is the same doctrine iotdata_node_report_paged states for paging: at 2.4kbps against a
+// 180ms inter-frame floor, a loop in here is a node colliding with itself. The application's own
+// cadence is the spacing, and this inherits it rather than owning a delay. It is also how the
+// startup burst keeps the gap the applications used to put between its frames by hand.
+//
+// AND A REFUSED FRAME CONSUMES NOTHING, which this file already says about the sequence number: a
+// failed transmit leaves the stamp alone and the pending bit set, or a dropped frame silently
+// becomes a skipped report.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* HOW MANY CONSECUTIVE REFUSALS A RULE IS WORTH. A frame the radio would not take is worth
+   retrying, because a radio that has not finished starting refuses the first attempt and an
+   identity nobody ever hears is worse than a late one. A subject this node cannot BUILD is worth
+   retrying exactly as often, because the two are indistinguishable from here -- and then it has to
+   stop, or an unbuildable rule asks its builder on every pass of the application's loop for ever.
+   Today every node has one: the default settings give RECEIVE a period and nothing anywhere builds
+   a RECEIVE report, because a window is advertised inside an outbound frame rather than reported. */
+#ifndef IOTDATA_NODE_SCHEDULE_TRIES
+#define IOTDATA_NODE_SCHEDULE_TRIES 8
+#endif
+
+/* THE CONTINUOUS CLOCK, derived from whatever the caller's platform clock says. Mutating on
+   purpose: every entry point passes its now_ms through here first, and a second call in the same
+   pass adds nothing, so the conversion costs one subtraction wherever it happens. */
+static inline uint32_t _iotdata_node_sched_now(iotdata_node_t *const n, const uint32_t now_ms) {
+    if (!n->sched_clock_begun) {
+        n->sched_clock_begun = true;
+        n->sched_seen_ms = now_ms;
+        return n->sched_clock_ms;
+    }
+    const uint32_t d = now_ms - n->sched_seen_ms; /* unsigned, so a 49-day wrap is still a span */
+    n->sched_seen_ms = now_ms;
+    if (d <= 0x7FFFFFFFu)
+        n->sched_clock_ms += d;
+    /* else: backwards. The platform clock restarted under us -- which on an ESP32 is what a deep
+       sleep does to esp_timer -- and the sleep itself was added before we went down. */
+    return n->sched_clock_ms;
+}
+
+/* A SPAN THE PLATFORM CLOCK WILL NOT SHOW: a deep sleep, told to the schedule before it happens,
+   exactly as iotdata_node_window_advance() is told the same cycle. An always-on node never calls
+   this and its clock is simply the platform's, offset. */
+static inline void iotdata_node_schedule_elapsed(iotdata_node_t *const n, const uint32_t ms) {
+    if (n != NULL)
+        n->sched_clock_ms += ms;
+}
+
+/* WHOSE RULES. The attached set if there is one, else the node's own through its params -- live, not
+   latched at begin(), so a settings block that is restored from flash after the node is built is
+   still the one the schedule walks. */
+static inline const iotdata_node_settings_t *_iotdata_node_sched_settings(const iotdata_node_t *const n) {
+    return n->sched_settings ? n->sched_settings : (n->cfg ? n->cfg->settings : NULL);
+}
+
+/* WHOSE EMITTER. See iotdata_node_schedule_report_fn. */
+static inline bool _iotdata_node_sched_emit(iotdata_node_t *const n, const uint8_t subject, const uint8_t scope, const uint32_t now_ms) {
+    return n->sched_report ? n->sched_report(n->sched_ctx, subject, scope, now_ms) : iotdata_node_report_scoped(n, subject, scope);
+}
+
+/* Say whose rules and whose emitter, for a node layer that is not this header's. Call it before
+   iotdata_node_schedule_begin(); an end device calls it never. */
+static inline void iotdata_node_schedule_attach(iotdata_node_t *const n, const iotdata_node_settings_t *const settings, const iotdata_node_schedule_report_fn report, void *const ctx) {
+    n->sched_settings = settings;
+    n->sched_report = report;
+    n->sched_ctx = ctx;
+}
+
+static inline uint8_t _iotdata_node_sched_slot(const uint8_t ri, const uint8_t j) {
+    return (uint8_t)(ri * (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX + j);
+}
+static inline bool _iotdata_node_sched_pending(const iotdata_node_t *const n, const uint8_t slot) {
+    return ((n->sched_pending[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
+}
+static inline void _iotdata_node_sched_pend(iotdata_node_t *const n, const uint8_t slot, const bool on) {
+    if (on)
+        n->sched_pending[slot / 32u] |= (uint32_t)1u << (slot % 32u);
+    else
+        n->sched_pending[slot / 32u] &= ~((uint32_t)1u << (slot % 32u));
+}
+static inline bool _iotdata_node_sched_stamped(const iotdata_node_t *const n, const uint8_t slot) {
+    return ((n->sched_stamped[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
+}
+
+/* WHEN THIS RULE IS NEXT DUE, as a delay from now. 0 means now; UINT32_MAX means never, which is a
+   real answer -- a rule with no pending notification is not waiting for anything. */
+static inline uint32_t _iotdata_node_sched_due_in(const iotdata_node_t *const n, const uint8_t ri, const uint8_t j, const iotdata_node_settings_rule_t *const r, const uint32_t now_ms) {
+    const uint8_t slot = _iotdata_node_sched_slot(ri, j);
+    const uint32_t since = now_ms - n->sched_last_ms[ri][j]; /* unsigned, so a tick wrap is still a span */
+    switch (r->trigger) {
+    case IOTDATA_NODE_TRIGGER_AT_STARTUP: {
+        if (!_iotdata_node_sched_pending(n, slot))
+            return UINT32_MAX; /* sent, and it is once */
+        const uint32_t waited = now_ms - n->sched_begin_ms;
+        return (waited >= n->sched_jitter_ms) ? 0u : (n->sched_jitter_ms - waited);
+    }
+    case IOTDATA_NODE_TRIGGER_ON_PERIOD: {
+        if (r->period_m == 0u)
+            return UINT32_MAX; /* a rule with no cadence says never, and never is a value */
+        /* THE FIRST ONE CARRIES THE PHASE, and every one after it inherits it for free, because a
+           firing stamps the instant it actually went. */
+        const uint32_t every = (uint32_t)r->period_m * 60000u + (_iotdata_node_sched_stamped(n, slot) ? 0u : n->sched_jitter_ms);
+        return (since >= every) ? 0u : (every - since);
+    }
+    case IOTDATA_NODE_TRIGGER_ON_CHANGE:
+    case IOTDATA_NODE_TRIGGER_ON_EVENT: {
+        if (!_iotdata_node_sched_pending(n, slot))
+            return UINT32_MAX; /* nothing has happened: not waiting, not late */
+        if (!_iotdata_node_sched_stamped(n, slot))
+            return 0u; /* never emitted, so there is no floor to serve */
+        const uint32_t floor_ms = (uint32_t)r->period_m * 60000u;
+        return (since >= floor_ms) ? 0u : (floor_ms - since);
+    }
+    default:
+        return UINT32_MAX; /* a trigger from a newer manager: not ours to schedule */
+    }
+}
+
+/* The ONE deadline, recomputed after anything that could move it. This is what makes a tick a single
+   comparison instead of a walk of every rule on every pass -- which is nothing on an ESP32 and
+   measurable on the AVR target this library still builds for. */
+static inline void _iotdata_node_sched_rearm(iotdata_node_t *const n, const uint32_t now_ms) {
+    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
+    uint32_t soonest = UINT32_MAX;
+    if (set != NULL)
+        for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++)
+            for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
+                const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
+                if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
+                    break;
+                const uint32_t in = _iotdata_node_sched_due_in(n, ri, j, r, now_ms);
+                if (in < soonest)
+                    soonest = in;
+            }
+    n->sched_idle = (soonest == UINT32_MAX);
+    n->sched_next_ms = n->sched_idle ? now_ms : (now_ms + soonest);
+}
+
+/* Arm the schedule. AT_STARTUP rules become OWED here and stay owed until a frame actually goes --
+   the applications did this with a bitmap and a retry count, and the retry mattered: a radio that
+   has not finished starting refuses the first attempt, and an identity nobody ever hears is worse
+   than a late one.
+ *
+ * AND EVERY NODE TAKES ITS OWN PLACE IN THE WINDOW. A fleet that lost power together comes back
+ * together, so a fixed settle delay would have them all announce in the same second 30 seconds
+ * later rather than in the same second immediately -- which is not a fix, it is the same collision
+ * moved. STARTUP_BACKOFF_MS is therefore a WINDOW and this is an offset into it, which is what
+ * relay_node.h has always done with it by hand. The offset applies to the PERIODIC rules too, as a
+ * phase: stamping them all from a common `now` spreads the burst and then re-collides the fleet on
+ * every period for ever after. A rule's first period lands a phase late and keeps that phase,
+ * because each firing stamps the instant it actually went.
+ *
+ * `entropy` is the application's -- a MAC word, an esp_random(), whatever it has. The station is
+ * mixed in so that a caller with none still spreads a fleet, since adjacent station ids must not
+ * give adjacent offsets. */
+/* WHERE A STATION SITS in the startup window. Pure, so a caller can ask before it begins and a test
+   can ask without a clock. The station is MIXED rather than used: adjacent station ids must not give
+   adjacent offsets, or a bench of three consecutive nodes is spread by three milliseconds. */
+static inline uint32_t iotdata_node_schedule_offset_ms(const uint16_t station, const uint32_t entropy) {
+    const uint32_t window = (uint32_t)IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP_BACKOFF_MS;
+    return (window != 0u) ? ((entropy ^ ((uint32_t)station * 2654435761u)) % window) : 0u;
+}
+
+static inline void iotdata_node_schedule_begin(iotdata_node_t *const n, const uint32_t platform_now_ms, const uint32_t entropy) {
+    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
+    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
+    n->sched_begin_ms = now_ms;
+    n->sched_begun = true;
+    n->sched_jitter_ms = iotdata_node_schedule_offset_ms(n->station, entropy);
+    for (size_t i = 0; i < sizeof(n->sched_pending) / sizeof(n->sched_pending[0]); i++)
+        n->sched_pending[i] = n->sched_stamped[i] = 0u;
+    if (set != NULL)
+        for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++)
+            for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
+                n->sched_last_ms[ri][j] = now_ms;
+                n->sched_tries[ri][j] = 0;
+                if (set->report[ri].rule[j].trigger == IOTDATA_NODE_TRIGGER_AT_STARTUP)
+                    _iotdata_node_sched_pend(n, _iotdata_node_sched_slot(ri, j), true);
+            }
+    _iotdata_node_sched_rearm(n, now_ms);
+}
+
+/* WOULD A TICK DO ANYTHING? Asked by a SLEEPY node before it powers a radio, which is the one
+   caller for whom the answer is worth more than the tick: an always-on node simply ticks and gets
+   false. Advances the clock, like every other entry point, so asking is never free but is never
+   more than a subtraction either. */
+static inline bool iotdata_node_schedule_due(iotdata_node_t *const n, const uint32_t platform_now_ms) {
+    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
+    if (_iotdata_node_sched_settings(n) == NULL || !n->sched_begun || n->sched_idle)
+        return false;
+    return (uint32_t)(now_ms - n->sched_next_ms) <= 0x7FFFFFFFu;
+}
+
+/* WHERE THIS NODE SITS in the startup window, for a test that must know and a console that wants to
+   say why nothing has gone out yet. */
+static inline uint32_t iotdata_node_schedule_jitter_ms(const iotdata_node_t *const n) {
+    return n->sched_jitter_ms;
+}
+
+/* WOULD ANY RULE USE A CLASSIFICATION? Asked by a module before it pays to derive one -- which on a
+   sleepy node can mean reading a filename off flash. A module that does not care simply notifies
+   with 0, which matches every rule. */
+static inline bool iotdata_node_schedule_wants(const iotdata_node_t *const n, const uint8_t subject, const uint8_t trigger) {
+    return iotdata_node_settings_rule_of(_iotdata_node_sched_settings(n), subject, trigger) != NULL;
+}
+
+/* A WRITE REASSIGNED THESE SUBJECTS' RULES, so their timing starts again.
+ *
+ * WHY THIS IS NECESSARY AND NOT HYGIENE: the timing state is a parallel array indexed by a
+ * subject's POSITION in the report table, because that is what keeps the persisted image pure
+ * policy. A write replaces the rules at those positions -- so without this, a brand-new rule
+ * inherits the stamp, the pending bit and the spent retry budget of whatever rule used to sit
+ * there. It was seen on a bench: a STATUS period written down from six hours to two fired
+ * immediately, because the slot still held a stamp from boot and "more than two minutes have
+ * passed" was true of a rule that did not exist when that stamp was taken. Worse is available --
+ * an added ON_CHANGE rule inheriting a pending bit fires for an event that happened to a different
+ * rule.
+ *
+ * STAMPED FROM NOW AND NOT PENDING, which is what "new instruction" means: a period runs from the
+ * write (with this node's phase, as at boot), a floor has nothing to serve yet, and an AT_STARTUP
+ * rule added long after the node came up does NOT fire -- the node did not just start.
+ *
+ * `mask` is iotdata_node_settings_dirty_take()'s: bit N is subject N. The station's bit is ignored
+ * here, since a station id is not a schedule. */
+static inline void iotdata_node_schedule_rules_changed(iotdata_node_t *const n, const uint32_t mask, const uint32_t platform_now_ms) {
+    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
+    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
+    if (set == NULL || mask == 0u)
+        return;
+    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++) {
+        const uint8_t subject = set->report[ri].subject;
+        if (subject >= 31u || ((mask >> subject) & 1u) == 0u)
+            continue;
+        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
+            const uint8_t slot = _iotdata_node_sched_slot(ri, j);
+            n->sched_last_ms[ri][j] = now_ms;
+            n->sched_tries[ri][j] = 0;
+            n->sched_stamped[slot / 32u] &= ~((uint32_t)1u << (slot % 32u));
+            _iotdata_node_sched_pend(n, slot, false);
+        }
+    }
+    _iotdata_node_sched_rearm(n, now_ms);
+}
+
+/* THE MODULE'S ONE CALL. `specific` is what the occurrence was, as a number this layer never
+   interprets: 0 in a RULE means "any", so a module with nothing to classify passes 0 and matches.
+   Takes the PASS's clock and must not read one of its own -- every `now - then` here is an unsigned
+   subtraction, and two milliseconds of the wrong sign is 4.29 billion the right one. */
+static inline void _iotdata_node_sched_notify(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t platform_now_ms, const uint8_t trigger) {
+    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
+    if (set == NULL)
+        return;
+    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
+    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++) {
+        if (set->report[ri].subject != subject)
+            continue;
+        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
+            const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
+            if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
+                break;
+            /* THE WHOLE MATCH, and it knows nothing: 0 is any, otherwise the bits have to overlap */
+            if (r->trigger == trigger && (r->specific == 0u || (r->specific & specific) != 0u))
+                _iotdata_node_sched_pend(n, _iotdata_node_sched_slot(ri, j), true);
+        }
+        break;
+    }
+    _iotdata_node_sched_rearm(n, now_ms);
+}
+
+static inline void iotdata_node_schedule_changed(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t now_ms) {
+    _iotdata_node_sched_notify(n, subject, specific, now_ms, IOTDATA_NODE_TRIGGER_ON_CHANGE);
+}
+
+static inline void iotdata_node_schedule_event(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t now_ms) {
+    _iotdata_node_sched_notify(n, subject, specific, now_ms, IOTDATA_NODE_TRIGGER_ON_EVENT);
+}
+
+/* THE ONE STATUS FACT THAT IS A THRESHOLD, sampled once a pass and notified only when it MOVES.
+ *
+ * WHY A SAMPLE AND NOT A CALLBACK: the fact is derived -- it is a comparison between what the state
+ * layer holds and what the store will take -- so there is no moment anybody could call us at. It is
+ * four possible values and the comparison is two loads, which is cheaper than any mechanism that
+ * would avoid it.
+ *
+ * THE FIRST SAMPLE IS NOT A CHANGE. A node that comes up unable to persist has not just become
+ * unable to; the startup report says so if a rule asked for one, and a boot is not an event.
+ *
+ * CALLED BY EVERY NODE LAYER'S TICK, and it takes the store rather than reading n->cfg->state,
+ * because the gateway and the relay keep theirs in their own struct and do not attach params at
+ * all. Takes the PASS's clock, like every other notifier. */
+static inline void iotdata_node_status_persist_tick(iotdata_node_t *const n, const iotdata_node_state_t *const state, const uint32_t now_ms) {
+    uint8_t now = 0;
+    if (n == NULL || !_iotdata_node_persist_status(state, &now))
+        return;
+    if (!n->status_persist_known) {
+        n->status_persist_known = true;
+        n->status_persist_last = now;
+        return;
+    }
+    if (now == n->status_persist_last)
+        return;
+    n->status_persist_last = now;
+    /* SCOPED TO THE GROUP THE FACT LIVES IN, so the report that follows is the node's scalars and
+       not every table it keeps -- which on a gateway is a great deal of frame for one byte that
+       moved. The rule's own scope wins when it fires; this is what the notification is ABOUT. */
+    iotdata_node_schedule_changed(n, IOTDATA_NODE_TLV_STATUS, (uint16_t)IOTDATA_NODE_STATUS_SPECIFIC_PERSIST, now_ms);
+}
+
+/* ONE DUE REPORT, OR NONE. Returns true if a frame went. Call it every pass: the common case is one
+   unsigned comparison and a return. */
+static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uint32_t platform_now_ms) {
+    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
+    /* CONVERTED EVEN WHEN THERE IS NOTHING TO DO, so the clock keeps up with the platform's on a
+       node whose schedule is empty and then is not -- a rule written over the air must not find a
+       clock that stopped advancing an hour ago. */
+    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
+    if (set == NULL || !n->sched_begun || n->sched_idle)
+        return false;
+    if ((uint32_t)(now_ms - n->sched_next_ms) > 0x7FFFFFFFu)
+        return false; /* not yet. An unsigned compare that survives the tick wrap. */
+
+    bool sent = false;
+    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX && !sent; ri++)
+        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
+            const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
+            if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
+                break;
+            if (_iotdata_node_sched_due_in(n, ri, j, r, now_ms) != 0u)
+                continue;
+            const uint8_t slot = _iotdata_node_sched_slot(ri, j);
+            /* THE BUILDER DOES THE REST, and it is the subject's own -- this layer hands over a
+               scope and asks. `specific` reaches it once the dispatch carries it (X1); until then a
+               rule that narrows by category still schedules correctly and reports in full. */
+            if (_iotdata_node_sched_emit(n, set->report[ri].subject, (uint8_t)r->scope, now_ms)) {
+                n->sched_last_ms[ri][j] = now_ms;
+                n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
+                n->sched_tries[ri][j] = 0;
+                _iotdata_node_sched_pend(n, slot, false);
+                sent = true;
+                break;
+            }
+            /* REFUSED, so the stamp and the pending bit are both left alone and this is still owed.
+             *
+             * THE GIVE-UP. A refusal is cheap to retry and ruinous to retry for ever, and the two
+             * reasons for one cannot be told apart from here: a radio that would not take the frame
+             * is transient, a subject with no builder never will be. So a rule gets a fixed budget
+             * of consecutive refusals and then its stamp is spent -- which is a NEXT PERIOD for a
+             * periodic rule and an abandonment for a startup one, each of which is the right answer
+             * for its trigger without this code having to know which it is looking at. */
+            if (++n->sched_tries[ri][j] >= (uint8_t)IOTDATA_NODE_SCHEDULE_TRIES) {
+                n->sched_tries[ri][j] = 0;
+                n->sched_last_ms[ri][j] = now_ms;
+                n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
+                _iotdata_node_sched_pend(n, slot, false);
+            }
+        }
+
+    _iotdata_node_sched_rearm(n, now_ms);
+    return sent;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

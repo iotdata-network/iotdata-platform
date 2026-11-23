@@ -281,30 +281,81 @@ int main(void) {
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), 0, NULL);
     CHECK(len > 0, "a settings block reports");
     cur = 0;
-    bool saw_station = false, saw_receive = false;
+    bool saw_station = false, saw_total = false, saw_receive_rule = false;
+    uint8_t nrec = 0;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl)) {
         if (k == IOTDATA_NODE_SETTINGS_STATION && vl == 2 && iotdata_node_settings_get_u16(v, 0) == 0x0111)
             saw_station = true;
-        if (k == IOTDATA_NODE_SETTINGS_RECEIVE && vl == IOTDATA_NODE_SETTINGS_RECEIVE_SIZE)
-            saw_receive = true;
+        if (k == IOTDATA_NODE_SETTINGS_TOTAL && vl == 1)
+            saw_total = true;
+        if (k == IOTDATA_NODE_SETTINGS_REPORT) {
+            nrec++;
+            /* RECEIVE's own rule carries the cadence and the window that used to be scalars */
+            if (vl == IOTDATA_NODE_SETTINGS_REPORT_HEAD + IOTDATA_NODE_SETTINGS_RULE_SIZE && v[0] == IOTDATA_NODE_TLV_RECEIVE && v[1] == IOTDATA_NODE_TRIGGER_ON_PERIOD &&
+                iotdata_node_settings_get_u16(v, 2) == (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M && iotdata_node_settings_get_u16(v, 4) == (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S)
+                saw_receive_rule = true;
+        }
     }
     CHECK(saw_station, "an unwritten station reads as the one the hardware derived, not as a sentinel");
-    CHECK(saw_receive, "and the receive triple is always the triple");
+    CHECK(saw_receive_rule, "the receive cadence and window are RECEIVE's own rule, not scalars beside the table");
+    /* TOTAL is a completeness marker, so it has to describe the WHOLE answer and be in every TLV */
+    CHECK(saw_total, "the answer states its total");
+    cur = 0;
+    while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
+        if (k == IOTDATA_NODE_SETTINGS_TOTAL)
+            CHECK(v[0] == nrec, "and the total matches the records actually sent");
+    /* a subject with no rules is NOT sent on a read: the default seeds nine subjects and six of
+       them have something scheduled -- VERSION and VARIANT at startup, STATUS on its heartbeat AND
+       on a change of its persistence health, RECEIVE's own cadence rule, CONFIG on change, and
+       SETTINGS on change (which is the schedule reporting its own) */
+    CHECK(nrec == 6, "only subjects with rules are sent");
 
     /* a write assigns, and the answer is what is NOW TRUE -- which is the whole error channel */
     uint8_t wbuf[64];
     iotdata_kvr_t wk;
     iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
     iotdata_kvr_add_u16(&wk, IOTDATA_NODE_SETTINGS_STATION, 0x0537);
-    uint8_t rep[IOTDATA_NODE_SETTINGS_REPORT_SIZE] = { IOTDATA_NODE_TLV_STATUS };
-    iotdata_node_settings_put_u16(rep, 1, IOTDATA_NODE_REPORT_ON_PERIOD);
-    iotdata_node_settings_put_u16(rep, 3, 600);
+    /* [subject][rule], and a rule is [trigger][period:u16 MINUTES][scope:u16][specific:u16] */
+    uint8_t rep[IOTDATA_NODE_SETTINGS_REPORT_HEAD + IOTDATA_NODE_SETTINGS_RULE_SIZE] = { IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD };
+    iotdata_node_settings_put_u16(rep, 2, 10); /* ten minutes */
     iotdata_kvr_add(&wk, IOTDATA_NODE_SETTINGS_REPORT, rep, (uint8_t)sizeof(rep));
     CHECK(iotdata_node_settings_apply(&settings, wbuf, wk.len), "the write took");
     CHECK(settings.station == 0x0537, "station assigned");
-    const iotdata_node_settings_report_t *const got = iotdata_node_settings_report_find(&settings, IOTDATA_NODE_TLV_STATUS);
-    CHECK(got != NULL && got->period_s == 600 && (got->flags & IOTDATA_NODE_REPORT_ON_PERIOD) != 0, "and the schedule with it");
+    const iotdata_node_settings_rule_t *const got = iotdata_node_settings_rule_of(&settings, IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD);
+    CHECK(got != NULL && got->period_m == 10, "and the rule with it");
+    CHECK(iotdata_node_settings_rule_count(&settings, IOTDATA_NODE_TLV_STATUS) == 1, "one rule, replacing whatever was there");
     CHECK(!iotdata_node_settings_apply(&settings, wbuf, wk.len), "the same write again changes nothing");
+
+    /* A RULE LIST IS ASSIGNED WHOLE, and an EMPTY list is the assignment that says "never". It is
+       the only way to say it: a subject left out of a write means "do not touch this one". */
+    uint8_t none[IOTDATA_NODE_SETTINGS_REPORT_HEAD] = { IOTDATA_NODE_TLV_STATUS };
+    iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
+    iotdata_kvr_add(&wk, IOTDATA_NODE_SETTINGS_REPORT, none, (uint8_t)sizeof(none));
+    CHECK(iotdata_node_settings_apply(&settings, wbuf, wk.len), "an empty rule list is a write");
+    CHECK(iotdata_node_settings_rule_count(&settings, IOTDATA_NODE_TLV_STATUS) == 0, "and it erases the subject's rules");
+    /* put it back, for what follows */
+    iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
+    iotdata_kvr_add(&wk, IOTDATA_NODE_SETTINGS_REPORT, rep, (uint8_t)sizeof(rep));
+    CHECK(iotdata_node_settings_apply(&settings, wbuf, wk.len), "restored");
+
+    /* A NONE RULE IS ONE BYTE, and a reader steps over one wherever it appears -- which is what
+       lets a sender skip compacting an array that has a hole in it. */
+    /* DIAGNOSTICS, which the default seeds with no rules at all -- so this write genuinely changes
+       something. (VARIANT would not: it already carries exactly this rule, which makes the same
+       write idempotent and proves the wrong thing.) */
+    uint8_t hole[IOTDATA_NODE_SETTINGS_REPORT_HEAD + 1u + IOTDATA_NODE_SETTINGS_RULE_SIZE] = { IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_TRIGGER_NONE, IOTDATA_NODE_TRIGGER_AT_STARTUP };
+    iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
+    iotdata_kvr_add(&wk, IOTDATA_NODE_SETTINGS_REPORT, hole, (uint8_t)sizeof(hole));
+    CHECK(iotdata_node_settings_apply(&settings, wbuf, wk.len), "a record with an interior NONE applies");
+    CHECK(iotdata_node_settings_rule_count(&settings, IOTDATA_NODE_TLV_DIAGNOSTICS) == 1 && iotdata_node_settings_at_startup(&settings, IOTDATA_NODE_TLV_DIAGNOSTICS), "and the rule after it was read");
+
+    /* a truncated rule is malformed and takes NOTHING, rather than half a rule */
+    uint8_t cut[IOTDATA_NODE_SETTINGS_REPORT_HEAD + 4u] = { IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_TRIGGER_ON_PERIOD, 0, 5, 0 };
+    iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
+    iotdata_kvr_add(&wk, IOTDATA_NODE_SETTINGS_REPORT, cut, (uint8_t)sizeof(cut));
+    CHECK(!iotdata_node_settings_apply(&settings, wbuf, wk.len), "a truncated rule is refused");
+    CHECK(iotdata_node_settings_rule_count(&settings, IOTDATA_NODE_TLV_CONFIG) == 1 && iotdata_node_settings_rule_of(&settings, IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_TRIGGER_ON_CHANGE) != NULL,
+          "and nothing of it landed: the subject still holds exactly the rule it was seeded with");
 
     /* a station outside the usable range does NOT take: 0 is unassignable and MAX is broadcast */
     iotdata_kvr_init(&wk, wbuf, sizeof(wbuf));
@@ -313,20 +364,24 @@ int main(void) {
     CHECK(settings.station == 0x0537, "and the old value stands, which the read-back reports");
 
     /* a subject that cannot be reported cannot be scheduled either */
-    iotdata_node_settings_report_t bad = { .subject = IOTDATA_NODE_TLV_DISCRIMINATOR, .flags = IOTDATA_NODE_REPORT_ON_PERIOD };
+    iotdata_node_settings_report_t bad = { .subject = IOTDATA_NODE_TLV_DISCRIMINATOR, .rule = { { .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD } } };
     CHECK(!iotdata_node_settings_report_set(&settings, &bad), "a modifier has nothing to report");
     bad.subject = 0x2A; /* a vendor's own type: schedulable with no coordination at all */
     CHECK(iotdata_node_settings_report_set(&settings, &bad), "a proprietary subject is schedulable");
 
     /* A written schedule OVERRIDES the node's default; an absent entry DEFERS to it. That is the
        whole composition rule, and it is why every reader takes the default as a parameter. */
-    CHECK(iotdata_node_settings_period_s(&settings, IOTDATA_NODE_TLV_STATUS) == 600, "a written period wins");
+    CHECK(iotdata_node_settings_period_s(&settings, IOTDATA_NODE_TLV_STATUS) == 600, "a written period wins, reported in seconds");
     CHECK(iotdata_node_settings_period_s(NULL, IOTDATA_NODE_TLV_STATUS) == 0, "and a node with no block at all schedules nothing");
-    /* a stated entry with ON_PERIOD clear says NEVER, which is an answer and not an absence */
-    iotdata_node_settings_report_t never = { .subject = IOTDATA_NODE_TLV_VERSION, .flags = IOTDATA_NODE_REPORT_AT_STARTUP };
+    /* a stated entry with no PERIODIC rule says NEVER, which is an answer and not an absence */
+    iotdata_node_settings_report_t never = { .subject = IOTDATA_NODE_TLV_VERSION, .rule = { { .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP } } };
     CHECK(iotdata_node_settings_report_set(&settings, &never), "stated");
-    CHECK(iotdata_node_settings_period_s(&settings, IOTDATA_NODE_TLV_VERSION) == 0, "ON_PERIOD clear says NEVER, and never is a value");
-    CHECK(iotdata_node_settings_at_startup(&settings, IOTDATA_NODE_TLV_VERSION), "and its startup flag is honoured");
+    CHECK(iotdata_node_settings_period_s(&settings, IOTDATA_NODE_TLV_VERSION) == 0, "no periodic rule says NEVER, and never is a value");
+    CHECK(iotdata_node_settings_at_startup(&settings, IOTDATA_NODE_TLV_VERSION), "and its startup rule is honoured");
+
+    /* RECEIVE's rule IS the window: its period is how often it opens, its scope how long it stays */
+    CHECK(iotdata_node_settings_interval_s(&settings) == (uint32_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M * 60u, "the receive interval comes off RECEIVE's rule");
+    CHECK(iotdata_node_settings_window_s(&settings) == (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S, "and the window off its scope");
 
     /* the station a node comes up as: seeded from what the hardware derived, replaced by a write */
     CHECK(iotdata_node_settings_station(&settings) == 0x0537, "a written station wins");

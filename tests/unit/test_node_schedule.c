@@ -1,0 +1,515 @@
+// ------------------------------------------------------------------------------------------------------------------------
+// ------------------------------------------------------------------------------------------------------------------------
+//
+// test_node_schedule.c - the OFFERED half of the node protocol: the scheduler in
+// iotdata_node_runtime.h, and the settings rules it reads.
+//
+// AGAINST A TEST DOUBLE, AND THAT IS THE POINT. The transmit hook records frames and can be told to
+// refuse; the clock is a variable this file owns. So every branch is reachable before a single real
+// module is plumbed in, which is what lets the modules follow one at a time afterwards rather than
+// all at once. It is the same device test_node_content_lifecycle.c uses with its four nodes on a
+// fake air.
+//
+// WHAT IT PINS, which is the mechanism and not any subject's use of it:
+//   - AT_STARTUP fires ONCE, after the backoff, and never again
+//   - ON_PERIOD fires on its cadence and not between, and two rules of one subject keep two clocks
+//   - ON_CHANGE and ON_EVENT fire on a notification and are floored by the rule's period
+//   - COALESCING: three notifications inside the floor produce ONE emission
+//   - the `specific` match: 0 is any, a mask tests, a non-match is silent
+//   - a REFUSED frame leaves the rule owed -- the stamp and the pending bit are both untouched
+//   - ONE emission per tick, so a burst takes the application's own cadence
+//   - the stamps are VOLATILE: beginning again restarts the schedule and re-arms startup
+//
+// AND ONE INTEGRATION, deliberately the thinnest one there is: VERSION, where ON_CHANGE and ON_EVENT
+// have no meaning, so only AT_STARTUP and ON_PERIOD apply. If that works end to end the legs of the
+// change are proven, and every later subject adds one feature to a path that already runs.
+//
+// ------------------------------------------------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <inttypes.h>
+#include "iotdata_config.h"
+#include "iotdata_variant.h"
+#include "iotdata.h"
+#include "iotdata_node.h"
+#include "device/d_format.h"
+#include "iotdata_node_version.h"
+#include "iotdata_node_status.h"
+#include "iotdata_node_control.h"
+#include "iotdata_node_partial.h"
+#include "iotdata_node_variant.h"
+#include "device/d_module_datastore_linux.h"
+#include "iotdata_node_state.h"
+#include "iotdata_node_settings.h"
+#include "iotdata_node_firmware.h"
+#include "iotdata_node_runtime.h"
+
+static int fails = 0;
+
+#define STATION 0x0537 /* the one station every section runs as, so its startup offset is one value */
+#define CHECK(c, m)                             \
+    do {                                        \
+        if (c)                                  \
+            printf("  ok: %s\n", (m));          \
+        else {                                  \
+            printf("  FAIL: %s\n", (m));        \
+            fails++;                            \
+        }                                       \
+    } while (0)
+
+// ------------------------------------------------------------------------------------------------------------------------
+// THE DOUBLE
+// ------------------------------------------------------------------------------------------------------------------------
+
+/* every frame it was asked to send, by the TLV type found inside it, plus a switch to refuse with */
+static uint8_t g_sent[64];
+static uint8_t g_sent_n;
+static bool g_refuse;
+static uint16_t g_tries; /* every attempt, refused or not: how OFTEN it asked is its own assertion */
+
+static void sink_reset(void) {
+    g_sent_n = 0;
+    g_tries = 0;
+    g_refuse = false;
+}
+
+static bool sink_tx(const uint8_t *const p, const size_t len) {
+    g_tries++;
+    if (g_refuse)
+        return false;
+    /* decode far enough to know WHAT was sent: the subject is the point of every assertion here */
+    iotdata_decoder_t d;
+    if (iotdata_decode(p, len, &d) == IOTDATA_OK)
+        for (uint8_t i = 0; i < d.tlv_count && g_sent_n < sizeof(g_sent); i++)
+            g_sent[g_sent_n++] = d.tlv[i].type;
+    return true;
+}
+
+static uint8_t sink_count(const uint8_t type) {
+    uint8_t n = 0;
+    for (uint8_t i = 0; i < g_sent_n; i++)
+        if (g_sent[i] == type)
+            n++;
+    return n;
+}
+
+static void st_cb(const uint16_t s, iotdata_node_status_t *const o) {
+    (void)s;
+    o->uptime_s = 1;
+}
+
+static iotdata_node_version_caps_t g_caps;
+static iotdata_node_settings_t g_set;
+static iotdata_node_t g_node;
+static iotdata_node_params_t g_cfg;
+
+/* A NODE WITH NOTHING SCHEDULED, so each section states its own rules and nothing leaks between
+   them. `receive_always` keeps the window out of it: this file is about the schedule. */
+static void node_fresh(void) {
+    iotdata_node_settings_defaults(&g_set, STATION);
+    for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
+        if (iotdata_node_tlv_is_reportable(t))
+            (void)iotdata_node_settings_rules_set(&g_set, t, NULL, 0);
+    g_cfg = (iotdata_node_params_t){ .caps = &g_caps, .status = st_cb, .tx = sink_tx, .settings = &g_set, .receive_always = true };
+    iotdata_node_init(&g_node, STATION, NULL, 0u);
+    iotdata_node_attach(&g_node, &g_cfg);
+    sink_reset();
+}
+
+/* Append one rule. RETURNS FALSE WHEN THE SUBJECT IS FULL rather than overrunning the array, which
+   the first version of this did -- and at RULES_MAX=1 it segfaulted on the second rule, in the
+   harness rather than in the code under test. The bound belongs here as much as in rules_set(). */
+static bool rule(const uint8_t subject, const uint8_t trigger, const uint16_t period_m, const uint16_t scope, const uint16_t specific) {
+    iotdata_node_settings_rule_t rs[IOTDATA_NODE_SETTINGS_RULES_MAX];
+    const uint8_t n = iotdata_node_settings_rule_count(&g_set, subject);
+    if (n >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+        return false;
+    for (uint8_t i = 0; i < n; i++)
+        rs[i] = *iotdata_node_settings_rule_at(&g_set, subject, i);
+    rs[n] = (iotdata_node_settings_rule_t){ .trigger = trigger, .period_m = period_m, .scope = scope, .specific = specific };
+    return iotdata_node_settings_rules_set(&g_set, subject, rs, (uint8_t)(n + 1u));
+}
+
+/* run the schedule forward, one tick per step, and say how many frames went */
+static uint8_t run(uint32_t *const now_ms, const uint32_t span_ms, const uint32_t step_ms) {
+    uint8_t sent = 0;
+    for (uint32_t t = 0; t < span_ms; t += step_ms) {
+        *now_ms += step_ms;
+        if (iotdata_node_schedule_tick(&g_node, *now_ms))
+            sent++;
+    }
+    return sent;
+}
+
+#define BACKOFF ((uint32_t)IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP_BACKOFF_MS)
+
+/* AN ENTROPY WORD THAT PUTS THIS STATION'S OFFSET WHERE A SECTION WANTS IT -- found rather than
+   computed, so this file does not carry a second copy of the derivation and cannot agree with a
+   stale one. Every section below begins with OFFSET_MS so its numbers can be read as written. */
+static uint32_t entropy_for_offset(const uint16_t station, const uint32_t want_ms) {
+    for (uint32_t e = 0; e < 1000000u; e++)
+        if (iotdata_node_schedule_offset_ms(station, e) == want_ms)
+            return e;
+    return 0; /* unreachable while the derivation is onto the window */
+}
+
+#define OFFSET_MS 10000u
+static uint32_t g_entropy;
+#define BEGIN(now) iotdata_node_schedule_begin(&g_node, (now), g_entropy)
+
+// ------------------------------------------------------------------------------------------------------------------------
+
+int main(void) {
+    uint32_t now = 1000;
+    g_entropy = entropy_for_offset(STATION, OFFSET_MS);
+
+    printf("AT_STARTUP: once, at this node's own place in the startup window, and never again\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "nothing goes out in the pass that armed it");
+        CHECK(iotdata_node_schedule_jitter_ms(&g_node) == OFFSET_MS, "this node's place in the startup window is where the entropy put it");
+        CHECK(run(&now, OFFSET_MS - 2000u, 1000u) == 0, "and nothing before that moment arrives");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 0, "the offset is a real wait, not a formality");
+        CHECK(run(&now, 4000u, 1000u) == 1, "exactly one frame once it does");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "and it was VERSION");
+        CHECK(run(&now, 10u * 60u * 1000u, 5000u) == 0, "and never again: at-startup is once");
+    }
+
+    printf("\nand the window is a WINDOW: a fleet that booted together does not announce in one second\n");
+    {
+        /* THE WHOLE POINT OF THE CONSTANT, in its own words: "a fleet that lost power together comes
+           back together, and without this every node in it would announce itself in the same
+           second". A fixed settle delay does not fix that -- it moves the collision thirty seconds
+           later. So this asserts the SPREAD, and it asserts it over CONSECUTIVE station ids, which
+           is the case a derivation that merely used the station would get wrong by one millisecond
+           per node. */
+        uint32_t seen[32];
+        const uint8_t n = (uint8_t)(sizeof(seen) / sizeof(seen[0]));
+        bool inside = true;
+        for (uint8_t i = 0; i < n; i++) {
+            seen[i] = iotdata_node_schedule_offset_ms((uint16_t)(0x100 + i), 0u);
+            inside = inside && seen[i] < BACKOFF;
+        }
+        CHECK(inside, "every offset lands inside the window");
+        uint8_t collisions = 0;
+        uint32_t lo = UINT32_MAX, hi = 0;
+        for (uint8_t i = 0; i < n; i++) {
+            for (uint8_t k = (uint8_t)(i + 1u); k < n; k++)
+                if (seen[i] == seen[k])
+                    collisions++;
+            if (seen[i] < lo)
+                lo = seen[i];
+            if (seen[i] > hi)
+                hi = seen[i];
+        }
+        CHECK(collisions == 0, "thirty-two consecutive stations get thirty-two different offsets");
+        /* NOT a pairwise minimum-distance test, which a handful of them will always fail by chance:
+           32 draws from a 30-second window put about three pairs within a tenth of a second of each
+           other, and that is the window working rather than the derivation failing. What must hold
+           is that they REACH ACROSS it rather than bunching in one corner. */
+        CHECK((hi - lo) > (BACKOFF - BACKOFF / 4u), "and they reach across the window rather than bunching in a corner of it");
+        CHECK(iotdata_node_schedule_offset_ms(STATION, 1u) != iotdata_node_schedule_offset_ms(STATION, 2u), "and one station's own entropy still moves it, boot to boot");
+    }
+
+    printf("\nON_PERIOD: on the cadence, and not between\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0); /* ten minutes */
+        BEGIN(now);
+        /* THE FIRST PERIOD CARRIES THE PHASE -- a period from begin() PLUS this node's offset, so a
+           fleet that booted together does not re-collide on every period for ever after. */
+        CHECK(run(&now, 10u * 60u * 1000u, 1000u) == 0, "nothing at ten minutes exactly: the first one is a phase late");
+        CHECK(run(&now, OFFSET_MS + 2000u, 1000u) == 1, "and one when the phase has run too");
+        /* now stands at about eleven minutes, so the next mark is nine minutes away and the window
+           that must stay quiet is EIGHT -- the clock is absolute and the spans here are not */
+        CHECK(run(&now, 8u * 60u * 1000u, 10000u) == 0, "nothing for the next eight");
+        CHECK(run(&now, 2u * 60u * 1000u, 10000u) == 1, "and one at twenty");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 2, "two frames in twenty-two minutes, which is the cadence");
+    }
+
+#if IOTDATA_NODE_SETTINGS_RULES_MAX >= 2
+    printf("\ntwo rules of one subject keep two clocks\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD, 5, 0x01, 0);
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD, 15, 0x3F, 0);
+        BEGIN(now);
+        (void)run(&now, 16u * 60u * 1000u, 10000u);
+        /* 5, 10, 15 from the fast rule and 15 from the slow one -- four, and the fifteen-minute
+           mark takes two ticks because only one frame goes per tick */
+        CHECK(sink_count(IOTDATA_NODE_TLV_STATUS) == 4, "the fast rule fired three times and the slow one once");
+    }
+#endif
+
+    printf("\nONE EMISSION PER TICK: a burst takes the application's own cadence\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        rule(IOTDATA_NODE_TLV_VARIANT, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        CHECK(iotdata_node_schedule_tick(&g_node, now) && g_sent_n == 1, "the first tick sends one");
+        CHECK(iotdata_node_schedule_tick(&g_node, now) && g_sent_n == 2, "the second sends the next, at the same instant");
+        CHECK(iotdata_node_schedule_tick(&g_node, now) && g_sent_n == 3, "and the third the last");
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "then nothing: three rules, three frames");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1 && sink_count(IOTDATA_NODE_TLV_VARIANT) == 1 && sink_count(IOTDATA_NODE_TLV_STATUS) == 1, "one each, not three of one");
+    }
+
+    printf("\nA REFUSED FRAME CONSUMES NOTHING\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        g_refuse = true;
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "the transmit refused, so the tick reports nothing sent");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 0, "and nothing was recorded");
+        g_refuse = false;
+        CHECK(iotdata_node_schedule_tick(&g_node, now) && sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "it was still OWED, and goes as soon as the radio takes it");
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "and then it is done -- a refusal did not cost it, and a success did not repeat it");
+    }
+
+    printf("\nAND A PERIODIC RULE IS NOT RETRIED FOR EVER EITHER: the give-up is per rule\n");
+    {
+        /* THE CASE EVERY NODE ALREADY HAS. The default settings give RECEIVE a period and nothing
+           anywhere builds a RECEIVE report -- a window is advertised inside an outbound frame, not
+           reported -- so without a bound the scheduler asks an absent builder on every pass of the
+           application's loop, for ever. Here the refusal is the radio's, which is the same thing
+           seen from here, and the point is that it STOPS. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
+        BEGIN(now);
+        g_refuse = true;
+        (void)run(&now, 11u * 60u * 1000u, 1000u); /* the mark is at ten, so this is past it and not past the next */
+        CHECK(g_tries == (uint16_t)IOTDATA_NODE_SCHEDULE_TRIES, "it asked its budget of times and then stopped, rather than once per tick for a minute");
+        /* and the stamp was spent, so the rule comes back on its NEXT period rather than at once */
+        g_refuse = false;
+        const uint16_t asked = g_tries;
+        CHECK(run(&now, 60u * 1000u, 1000u) == 0, "a minute later it is not asking");
+        CHECK(g_tries == asked, "and really is not asking");
+        CHECK(run(&now, 10u * 60u * 1000u, 1000u) == 1, "and then its next period comes round and it goes");
+    }
+
+    printf("\nand an unbuildable subject gives up without costing a buildable one its schedule\n");
+    {
+        /* WHICH IS THE CONFIGURATION EVERY NODE SHIPS WITH, near enough: one rule for a subject
+           nothing can build beside rules that work. The budget is per RULE precisely so that the
+           first does not spend the second's -- a single counter on the node would have been
+           advanced by CONTENT's refusals and then used against VERSION. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0); /* no builder: refused every time */
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
+        BEGIN(now);
+        /* an hour at a ten-minute cadence -- and a minute over, because the first mark of each
+           carries this node's phase and the sixth would otherwise fall just outside the span */
+        CHECK(run(&now, 61u * 60u * 1000u, 1000u) == 6, "VERSION kept its cadence throughout");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 6, "six frames in the hour, and all of them VERSION");
+        CHECK(sink_count(IOTDATA_NODE_TLV_CONTENT) == 0, "CONTENT never went, because nothing builds one");
+    }
+
+    printf("\nand a startup report is not retried for ever\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        g_refuse = true;
+        for (int i = 0; i < IOTDATA_NODE_SCHEDULE_TRIES + 2; i++)
+            (void)iotdata_node_schedule_tick(&g_node, now);
+        g_refuse = false;
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "after enough refusals it gives up rather than spending a battery on an identity the air is not carrying");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 0, "and it never went");
+    }
+
+    printf("\nON_CHANGE: a module tells, and the rule's period is a FLOOR\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_TRIGGER_ON_CHANGE, 5, 0, 0); /* no oftener than 5m */
+        BEGIN(now);
+        CHECK(run(&now, 60u * 60u * 1000u, 10000u) == 0, "an hour with nothing happening sends nothing: a change rule is not a cadence");
+        iotdata_node_schedule_changed(&g_node, IOTDATA_NODE_TLV_CONFIG, 0, now);
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a notification makes it due at once -- the floor is between emissions, not before the first");
+        CHECK(sink_count(IOTDATA_NODE_TLV_CONFIG) == 1, "one CONFIG went");
+
+        printf("  and COALESCING, which is why the module keeps the dirty flags and this keeps the clock\n");
+        iotdata_node_schedule_changed(&g_node, IOTDATA_NODE_TLV_CONFIG, 0, now);
+        iotdata_node_schedule_changed(&g_node, IOTDATA_NODE_TLV_CONFIG, 0, now);
+        iotdata_node_schedule_changed(&g_node, IOTDATA_NODE_TLV_CONFIG, 0, now);
+        CHECK(run(&now, 4u * 60u * 1000u, 10000u) == 0, "three changes inside the floor send nothing yet");
+        CHECK(run(&now, 2u * 60u * 1000u, 10000u) == 1, "and then ONE frame, not three");
+        CHECK(sink_count(IOTDATA_NODE_TLV_CONFIG) == 2, "two emissions for four changes, which is the whole point of a floor");
+        CHECK(run(&now, 60u * 60u * 1000u, 10000u) == 0, "and it goes quiet again: nothing is owed");
+    }
+
+    printf("\nON_EVENT and the `specific` match, which this layer never interprets\n");
+    {
+        /* STATUS, NOT CONTENT, and the first draft of this used CONTENT and failed -- which was the
+           scheduler being right. CONTENT has no builder: iotdata_node_build() leaves its case out,
+           so a rule for it schedules correctly, fires, and the report refuses. That is `node.md`'s
+           H2 reaching out and touching the first test to go near it. A subject's rules cannot be
+           exercised before its builder exists, which is also why VERSION is the integration below. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_EVENT, 0, 0, 0x0004); /* one kind only */
+        BEGIN(now);
+        iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_STATUS, 0x0001, now);
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "an event of a kind no rule asked for is silent");
+        iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_STATUS, 0x0004, now);
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "and one that overlaps the mask fires");
+        iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_STATUS, 0x0006, now);
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "overlapping is enough: it is a mask test and not an equality");
+        /* a rule that narrows nothing takes everything, which is what 0 means */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_EVENT, 0, 0, 0);
+        BEGIN(now);
+        iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_STATUS, 0x8000, now);
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a rule with specific 0 matches any event");
+
+        /* AND THE HOLE ITSELF, asserted rather than worked around, so that closing H2 shows up here
+           as a test that starts passing rather than as nothing at all. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_EVENT, 0, 0, 0);
+        BEGIN(now);
+        iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_CONTENT, 0x0001, now);
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "a CONTENT rule schedules and then cannot build: H2, and this says so");
+    }
+
+    printf("\nwants(): a module can ask before it pays to classify\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_CHANGE, 0, 0, 0);
+        CHECK(iotdata_node_schedule_wants(&g_node, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_CHANGE), "yes for the trigger that has a rule");
+        CHECK(!iotdata_node_schedule_wants(&g_node, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_EVENT), "no for one that does not");
+        CHECK(!iotdata_node_schedule_wants(&g_node, IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_CHANGE), "and no for another subject -- which is the work it saves");
+    }
+
+    printf("\nA WRITE REASSIGNS THE SLOTS, so the new rules do not inherit the old rules' clocks\n");
+    {
+        /* THE BUG THIS EXISTS FOR, seen on a bench: the timing state is a parallel array indexed by
+           a subject's POSITION in the report table, and a write replaces the rules at those
+           positions. A STATUS period written DOWN from six hours to two fired immediately, because
+           the slot still held a stamp from boot and "more than two minutes have passed" was true of
+           a rule that did not exist when that stamp was taken. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD, 360, 0, 0); /* six hours */
+        BEGIN(now);
+        (void)run(&now, 30u * 60u * 1000u, 10000u); /* half an hour: nothing is due */
+        CHECK(sink_count(IOTDATA_NODE_TLV_STATUS) == 0, "nothing in the first half hour of a six-hour rule");
+
+        /* the write, as a manager makes it: the subject's whole list, replacing what was there */
+        const uint32_t moved = iotdata_node_settings_dirty_take(); /* clear whatever the setup left */
+        (void)moved;
+        CHECK(iotdata_node_settings_rules_set(&g_set, IOTDATA_NODE_TLV_STATUS, &(iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD, .period_m = 2 }, 1), "written");
+        const uint32_t mask = iotdata_node_settings_dirty_take();
+        CHECK((mask & (1u << IOTDATA_NODE_TLV_STATUS)) != 0u, "and the settings module says WHICH subject moved, which is what the reset needs");
+        CHECK((mask & (1u << IOTDATA_NODE_TLV_VERSION)) == 0u, "and only that one");
+        iotdata_node_schedule_rules_changed(&g_node, mask, now);
+
+        /* a fresh clock: two minutes from the WRITE, not "immediately, because it has been thirty" */
+        CHECK(run(&now, 2u * 60u * 1000u, 10000u) == 0, "nothing in the two minutes after the write");
+        CHECK(run(&now, OFFSET_MS + 20000u, 10000u) == 1, "and then one, on the new period plus this node's phase");
+        CHECK(run(&now, 2u * 60u * 1000u, 10000u) == 1, "and it keeps the new cadence");
+    }
+
+    printf("\nand an IDEMPOTENT write is not a change at all\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
+        (void)iotdata_node_settings_dirty_take();
+        /* the same list again, which a console or a config reload does all the time */
+        CHECK(iotdata_node_settings_rules_set(&g_set, IOTDATA_NODE_TLV_STATUS, &(iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD, .period_m = 10 }, 1), "accepted");
+        CHECK(iotdata_node_settings_dirty_take() == 0u, "and nothing was dirtied: writing what is already there must not flush a store, report itself over the air, or reset a clock");
+    }
+
+    printf("\nA SLEEPY NODE: the platform clock restarts and the schedule does not\n");
+    {
+        /* THE CASE THAT BREAKS EVERY OTHER DESIGN. This struct lives in RTC memory on a sensor and
+           survives deep sleep; esp_timer, which hw_time_ms() reads, RESTARTS AT ZERO on every wake.
+           Stamped against that clock, every span would underflow after the first sleep and the node
+           would re-run its whole schedule on every wake, for ever, on a battery.
+           So the schedule keeps its own clock: a tick adds what the platform clock advanced, and the
+           sleep -- which the platform clock will never show -- is added by the application, exactly
+           as iotdata_node_window_advance() is already told the same cycle. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 60, 0, 0); /* hourly */
+        uint32_t boot = 1000;
+        BEGIN(boot);
+        /* five cycles of: two seconds awake, then twenty minutes asleep. The platform clock starts
+           again from ~0 each time, which is what the second argument to each tick is. */
+        for (int cycle = 0; cycle < 5; cycle++) {
+            uint32_t awake = 0; /* each wake's platform clock starts again, which is the whole point */
+            (void)run(&awake, 2000u, 500u);
+            iotdata_node_schedule_elapsed(&g_node, 20u * 60u * 1000u);
+        }
+        /* 100 minutes of wall time have passed across five sleeps, so an hourly rule is owed once
+           and ONCE -- not five times, and not once per tick of the five wakes. */
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "an hourly rule fired exactly once in a hundred minutes of sleeping");
+        {
+            uint32_t awake = 0;
+            CHECK(run(&awake, 2000u, 500u) == 0, "and the wake after it is quiet: the clock did not jump");
+        }
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "still one");
+        /* and it does keep its cadence: another hour of sleeping is another report */
+        iotdata_node_schedule_elapsed(&g_node, 60u * 60u * 1000u);
+        {
+            uint32_t awake = 0;
+            CHECK(run(&awake, 2000u, 500u) == 1, "the next hour comes round");
+        }
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 2, "two in a hundred and sixty minutes");
+    }
+
+    printf("\nthe stamps are VOLATILE: beginning again restarts the schedule\n");
+    {
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "it fires");
+        CHECK(!iotdata_node_schedule_tick(&g_node, now), "and is done");
+        /* which is what a reboot looks like from in here: the rules persisted, the stamps did not */
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "and after a restart it fires again, because that is what AT_STARTUP is for");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 2, "once per boot");
+    }
+
+    printf("\na node with nothing scheduled costs one comparison and goes nowhere\n");
+    {
+        node_fresh();
+        BEGIN(now);
+        CHECK(g_node.sched_idle, "it says so, rather than waking to find out");
+        CHECK(run(&now, 24u * 60u * 60u * 1000u, 60000u) == 0, "and a day of ticks sends nothing");
+    }
+
+    printf("\nTHE INTEGRATION: VERSION, the thinnest subject there is\n");
+    {
+        /* ON_CHANGE and ON_EVENT have no meaning for VERSION -- what a node IS does not change
+           while it runs -- so this exercises exactly the two triggers that do, which is what makes
+           it the right first thing to flash. */
+        node_fresh();
+        CHECK(rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0), "a startup rule");
+        /* THE SECOND RULE IS WHERE N BITES, and at RULES_MAX=1 it is REFUSED rather than dropped --
+           which is the whole reason this suite is built a second time with a tighter table. */
+        const bool two = rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 30, 0, 0);
+        CHECK(two == (IOTDATA_NODE_SETTINGS_RULES_MAX >= 2), "and a periodic one, if this build has room for it");
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "the identity goes out once the backoff has passed");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "one VERSION at startup");
+        CHECK(run(&now, 29u * 60u * 1000u, 10000u) == 0, "and then nothing for twenty-nine minutes");
+        CHECK(run(&now, 2u * 60u * 1000u, 10000u) == (two ? 1u : 0u), "the periodic rule fires at thirty, where there is one");
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == (two ? 2u : 1u), "one because it booted, and one because it was due");
+        /* and the frames are real ones, which is what makes this an integration rather than a mock:
+           each went through iotdata_node_build_version and came back off the decoder as VERSION */
+        for (uint8_t i = 0; i < g_sent_n; i++)
+            CHECK(g_sent[i] == IOTDATA_NODE_TLV_VERSION, "and every frame decoded as VERSION, built by the real builder");
+    }
+
+    printf("\n%s\n", fails == 0 ? "all ok" : "FAILED");
+    return fails == 0 ? 0 : 1;
+}

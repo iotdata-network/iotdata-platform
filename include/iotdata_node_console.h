@@ -282,12 +282,37 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *line) {
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* A VERB REGISTERED TWICE IS A COMMAND THAT CANNOT BE TYPED, and it is silent: the dispatch takes
+ * the FIRST match, so the second entry compiles, links, shows up in `help` and never runs. The
+ * relay had two `node` verbs for weeks -- its control tables and the protocol settings -- and the
+ * settings console was unreachable on the one device in the fleet that has a console. Nothing said
+ * so; it was found by typing it on the bench.
+ *
+ * COMPLAINED ABOUT RATHER THAN REFUSED, because a console that will not start is worse than one
+ * with a shadowed verb, and the complaint goes to the console itself, which is where somebody is
+ * looking. Built-ins are checked too: they win a clash, so an app verb that collides with one is
+ * dead in exactly the same way. */
+static void _iotdata_node_console_check_unique(void) {
+    for (size_t i = 0; i < iotdata_node_con_app_n; i++) {
+        const char *const name = iotdata_node_con_app[i].name;
+        if (name == NULL)
+            continue;
+        for (size_t k = 0; iotdata_node_con_builtin[k].name != NULL; k++)
+            if (strcmp(name, iotdata_node_con_builtin[k].name) == 0)
+                iotdata_node_console_reply("iotdata-console: '%s' is a built-in verb and SHADOWS the one just registered\n", name);
+        for (size_t k = 0; k < i; k++)
+            if (iotdata_node_con_app[k].name != NULL && strcmp(name, iotdata_node_con_app[k].name) == 0)
+                iotdata_node_console_reply("iotdata-console: '%s' is registered twice -- the SECOND one can never be typed\n", name);
+    }
+}
+
 void iotdata_node_console_init(const iotdata_node_console_t *cons, size_t count) {
     iotdata_node_con_app = cons;
     iotdata_node_con_app_n = count;
     iotdata_node_con_len = 0;
     (void)console_line_begin(IOTDATA_NODE_CONSOLE_RX_BYTES, IOTDATA_NODE_CONSOLE_TX_BYTES);
     iotdata_node_console_reply("iotdata-console: ready (try 'help')\n");
+    _iotdata_node_console_check_unique();
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
