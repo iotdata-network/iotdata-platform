@@ -16,6 +16,16 @@ IOTDATA_SRC_HPATCH   = $(IOTDATA_SRC)/iotdata-depend/hpatchlite
 ## a variant has to be named: the library includes no default by design
 IOTDATA_VARIANT ?= $(abspath $(IOTDATA_SRC_PLATFORM)/include/iotdata_variant_weather_station.h)
 
+## WHERE iotdata.c IS COMPILED AS ITS OWN TRANSLATION UNIT (the targets that pass it on the command
+## line rather than #include it), the variant header the TEST includes is invisible to it, so it has
+## to be told which maps to resolve against: the suite table the test's own TU defines, by extern.
+## Until 2026-11-24 nothing said so and the library quietly installed its single built-in map
+## instead -- the test TU holding the 9-variant suite while the library answered from a different
+## table altogether. They agreed at index 0 by coincidence, so every test passed. The count comes
+## from the suite's own vocabulary header rather than a literal, so it cannot drift.
+LIB_MAPS = -include $(abspath $(IOTDATA_SRC_PLATFORM)/include/iotdata_variant_weather_station_defs.h) \
+           -DIOTDATA_VARIANT_MAPS=iotdata_variant_suite -DIOTDATA_VARIANT_MAPS_COUNT=IOTDATA_VSUITE_COUNT
+
 TEST_CC     ?= gcc
 ## _DEFAULT_SOURCE because -std=c11 is strict ISO, which hides POSIX from the system headers --
 ## iotdata_node_utils.h calls gethostname() to derive a node identity on a host, and anything that
@@ -30,14 +40,14 @@ TEST_VERSION_DEFS ?= -DIOTDATA_NODE_VERSION_APP='"testapp"' -DIOTDATA_NODE_VERSI
 
 test:
 	@mkdir -p $(TEST_DIR)
-	@$(TEST_CC) $(TEST_CFLAGS) test_node_runtime.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_runtime -lm
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_runtime.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_runtime -lm
 	@$(TEST_DIR)/test_node_runtime
 # the scheduler: the OFFERED half, against a test double, so every branch is reachable before any
 # real module is plumbed in. Needs the library, because it decodes the frames it caused.
-	@$(TEST_CC) $(TEST_CFLAGS) test_node_schedule.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule -lm
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_schedule.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule -lm
 	@$(TEST_DIR)/test_node_schedule
 # again with a tighter rule list, which is the only way "no room for another rule" is reachable
-	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_SETTINGS_RULES_MAX=1 test_node_schedule.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule_tight -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_SETTINGS_RULES_MAX=1 test_node_schedule.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule_tight -lm
 	@$(TEST_DIR)/test_node_schedule_tight
 # JSON ON for this one: -UIOTDATA_NO_JSON and cJSON, because the version header's encoders are
 # only compiled when a project has JSON, and a test that skips them tests nothing.
@@ -80,10 +90,10 @@ test:
 # the OFFERS table: the manifest half, which is the store's protocol-aware counterpart. Needs the
 # library on the path as well as the seam, because a manifest IS protocol -- its codec, its expiry
 # sentinels and its revocation rule all live in iotdata_node.h.
-	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_content_manifest.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_manifest -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_content_manifest.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_manifest -lm
 	@$(TEST_DIR)/test_node_content_manifest
 # again with a table of two rows, which is the only way the full-table refusal is reachable
-	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device -DIOTDATA_NODE_CONTENT_MANIFESTS_MAX=2 test_node_content_manifest.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_manifest_tight -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device -DIOTDATA_NODE_CONTENT_MANIFESTS_MAX=2 test_node_content_manifest.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_manifest_tight -lm
 	@$(TEST_DIR)/test_node_content_manifest_tight
 # A MANIFEST'S WHOLE LIFE, across four nodes on a fake air, with real frames: authored in two
 # places, advertised, heard or ignored for each of the four reasons, pulled, checked against the
@@ -92,7 +102,7 @@ test:
 # READVERTISE_MIN_S=0: this suite is about REACH -- who hears an offer and who does not -- and it
 # re-originates several times within a simulated second to get there. The floor under
 # re-origination has its own tests in test_node_content_manifest.c, where the clock is explicit.
-	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device -DIOTDATA_NODE_CONTENT_READVERTISE_MIN_S=0 test_node_content_lifecycle.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_lifecycle -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device -DIOTDATA_NODE_CONTENT_READVERTISE_MIN_S=0 test_node_content_lifecycle.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_lifecycle -lm
 	@$(TEST_DIR)/test_node_content_lifecycle
 # the console and CONTROL words over that same backend. The one suite here that catches stdout,
 # because for a download the reply IS the protocol that esp32-tool parses.

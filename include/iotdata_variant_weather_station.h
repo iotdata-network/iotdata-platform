@@ -12,21 +12,17 @@
 #ifndef IOTDATA_VARIANT_WEATHER_STATION_H
 #define IOTDATA_VARIANT_WEATHER_STATION_H
 
-/* ---------------------------------------------------------------------------
- * Variant indices
- * -------------------------------------------------------------------------*/
+/* THIS HEADER CONFIGURES THE LIBRARY, so it is worth nothing after the library has
+   been compiled: iotdata.c reads IOTDATA_VARIANT_MAPS as it goes past, and a suite
+   arriving later is a table the library will never look at, silently. Say so.
+   Wanting only the indices or the flag bits is the common case and has its own
+   header -- iotdata_variant_weather_station_defs.h -- which is safe to include
+   anywhere. */
+#if defined(IOTDATA_VARIANT_MAPS_INSTALLED) || defined(IOTDATA_VARIANT_MAPS_NOT_INSTALLED)
+#error "iotdata_variant_weather_station.h was included AFTER iotdata.c, so the library has already compiled its variant maps and this suite would be dead weight: include it (or iotdata_variant.h) BEFORE iotdata.c, or include iotdata_variant_weather_station_defs.h if all you need is the indices and flag bits."
+#endif
 
-#define IOTDATA_VSUITE_WEATHER_STATION   0 /* Full outdoor weather station        */
-#define IOTDATA_VSUITE_AIR_QUALITY       1 /* Indoor/outdoor AQ (SEN55/SEN66)     */
-#define IOTDATA_VSUITE_SOIL_MOISTURE     2 /* Agricultural soil probe             */
-#define IOTDATA_VSUITE_WATER_LEVEL       3 /* River/tank level gauge              */
-#define IOTDATA_VSUITE_SNOW_DEPTH        4 /* Ultrasonic snow depth sensor        */
-#define IOTDATA_VSUITE_ENVIRONMENT       5 /* Simple T/H/P (BME280)              */
-#define IOTDATA_VSUITE_WIND_STATION      6 /* Standalone anemometer               */
-#define IOTDATA_VSUITE_RAIN_GAUGE        7 /* Standalone rain collector           */
-#define IOTDATA_VSUITE_RADIATION_MONITOR 8 /* Geiger counter station              */
-
-#define IOTDATA_VSUITE_COUNT             9
+#include "iotdata_variant_weather_station_defs.h"
 
 /* ---------------------------------------------------------------------------
  * Configure iotdata for external variant maps, all fields enabled
@@ -37,19 +33,6 @@
 
 /* Not selective — all field types compiled in */
 #include "iotdata.h"
-
-/* ---------------------------------------------------------------------------
- * FLAGS used across the suite
- * -------------------------------------------------------------------------*/
-
-#define VSUITE_FLAG_RESTART_RECENT          (0)
-#define VSUITE_FLAG_BATTERY_DRAINING        (1)
-#define VSUITE_FLAG_SENSOR_FAULTS           (2)
-#define VSUITE_FLAG_THERMAL_EXCEPTION       (3)
-#define VSUITE_FLAG_USER_INTERACTION_RECENT (4)
-#define VSUITE_FLAG_BIT_5                   (5)
-#define VSUITE_FLAG_BIT_6                   (6)
-#define VSUITE_FLAG_BIT_7                   (7)
 
 /* ---------------------------------------------------------------------------
  * Variant map definitions

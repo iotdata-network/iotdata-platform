@@ -137,7 +137,12 @@ int main(void) {
     printf("iotdata_node_endpoint: status scoping, control advertisement, app hook, always-on\n\n");
     int fails = 0;
     iotdata_node_t n;
-    uint8_t buf[IOTDATA_MAX_PACKET_SIZE];
+    /* THE VALUE BUDGET, not the packet size: everything built into this buffer is a kv report that
+       has to ride in one TLV value, and every reader of one takes its length as a uint8_t. Told 256
+       a paging builder will happily fill 256 -- and 256 read as a uint8_t is 0, so the report comes
+       back EMPTY rather than refused. VARIANT's NAMES answer for a nine-variant suite does exactly
+       that. See the X2 note in iotdata-testing/doc/node-tlvs.md. */
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
     int len;
 
     /* a node that senses AND relays: both groups, scopable */
