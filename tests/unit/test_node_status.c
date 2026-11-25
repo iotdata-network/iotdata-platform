@@ -205,19 +205,41 @@ static void test_scope(void) {
 
 static void test_words(void) {
     printf("the scope words, and the values a decoder meets\n");
-    char b[16];
+    char b[IOTDATA_NODE_STATUS_SCOPE_NAME_MAX + 1];
     CHECK(iotdata_node_status_scope_from_name("mesh") == IOTDATA_NODE_STATUS_SCOPE_MESH, "`mesh`");
     CHECK(iotdata_node_status_scope_from_name("node") == IOTDATA_NODE_STATUS_SCOPE_NODE, "`node`");
     CHECK(iotdata_node_status_scope_from_name("node,mesh") == (IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH), "both");
-    CHECK(iotdata_node_status_scope_from_name("stations") == IOTDATA_NODE_STATUS_SCOPE_PEERS, "`stations`");
+    CHECK(iotdata_node_status_scope_from_name("stations") == IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS, "`stations`");
     CHECK(iotdata_node_status_scope_from_name("filters") == IOTDATA_NODE_STATUS_SCOPE_FILTERS, "`filters`");
     CHECK(iotdata_node_status_scope_from_name("peers") == IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "`peers`");
+    /* THE NEW SPELLINGS, AND THAT THEY DO NOT BLEED INTO EACH OTHER. "node-peers" contains "node",
+       "mesh-peers" contains "mesh", and both contain "peers", so the substring walk this parser used
+       to do set three bits where one was asked for -- invisibly, because the OLD words shared no
+       substring and so never showed it. Exact tokens or nothing. These are the assertions that fail
+       if anyone puts strstr() back. */
+    CHECK(iotdata_node_status_scope_from_name("node-peers") == IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS, "`node-peers` is the node table, and ONLY that");
+    CHECK(iotdata_node_status_scope_from_name("mesh-peers") == IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "`mesh-peers` is the mesh set, and ONLY that");
+    CHECK(iotdata_node_status_scope_from_name("node-peers,mesh-peers") == (IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS | IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS), "both tables, and neither scalar group with them");
+    CHECK(iotdata_node_status_scope_from_name("node mesh") == (IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH), "space separated, as a console hands it over");
+    CHECK(iotdata_node_status_scope_from_name("node-peer") == 0, "a word that is NEARLY one of ours is not one of ours");
+    /* and each table renders as the word that asks for it, which is the whole of the complaint:
+       the constant called PEERS used to gate the table whose rows were stations */
+    CHECK(strcmp(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS, b, sizeof(b)), "node-peers") == 0, "the node table renders as the word that asks for it");
+    CHECK(strcmp(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, b, sizeof(b)), "mesh-peers") == 0, "and so does the mesh set");
     /* `all` is a real value now, not 0: 0 means the scalars, so everything needs a word of its own */
-    CHECK((iotdata_node_status_scope_from_name("all") & IOTDATA_NODE_STATUS_SCOPE_PEERS) != 0, "`all` includes the tables");
+    CHECK((iotdata_node_status_scope_from_name("all") & IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS) != 0, "`all` includes the tables");
+    /* AND THE DECLARED BOUND IS THE LONGEST RENDERING, which is what `all` renders as: the
+       formatter truncates silently, and a buffer that was big enough until a word was added is how
+       that gets noticed late. */
+    CHECK(strlen(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_ALL, b, sizeof(b))) == (size_t)IOTDATA_NODE_STATUS_SCOPE_NAME_MAX, "every word fits the bound this header declares");
     CHECK(iotdata_node_status_scope_is_name("all") && !iotdata_node_status_scope_is_name("sideways"), "a word is ours, or it is not");
     /* round trip, so a console can echo back what it understood */
     CHECK(strcmp(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_MESH, b, sizeof(b)), "mesh") == 0, "renders back");
-    CHECK(strcmp(iotdata_node_status_scope_name(0, b, sizeof(b)), "node,mesh") == 0, "and 0 renders as the scalars");
+    /* AND 0 IS THE DEFAULT SET, which gained the content volume with §15 step 4: a fixed handful of
+       numbers that has to arrive unasked, because aggregated progress is only an instrument if it
+       does. The two TABLES are still asked for by name. */
+    CHECK(strcmp(iotdata_node_status_scope_name(0, b, sizeof(b)), "node,mesh,content") == 0, "and 0 renders as the groups a report carries unasked");
+    CHECK(strcmp(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_CONTENT, b, sizeof(b)), "content") == 0, "the content volume renders as the word that asks for it");
 
     CHECK(strcmp(iotdata_node_tlv_status_reason_str(IOTDATA_NODE_REASON_WATCHDOG), "watchdog") == 0, "a reason has a name");
     CHECK(strcmp(iotdata_node_tlv_status_reason_str(0xEE), "unknown") == 0, "an unassigned one is unknown");

@@ -68,10 +68,43 @@
 #endif
 
 /* Broadcasts a station is remembered as having been given. Its size is the IMPLICIT repeat period:
-   under broadcast pressure the oldest record is overwritten and the station becomes eligible for
-   that broadcast again, sooner than the explicit interval below would allow. */
+ * under broadcast pressure the oldest record is overwritten and the station becomes eligible for
+ * that broadcast again, sooner than the explicit interval below would allow.
+ *
+ * SIXTEEN, up from four on 2026-11-25, because these records now carry a COUNT as well as a date
+ * (see TOLD_MAX below) and a count has to survive a whole campaign to mean anything. The length of
+ * a campaign is what sized this: an offer may be re-stated every IOTDATA_NODE_CONTENT_READVERTISE_S
+ * (twelve hours) up to IOTDATA_NODE_CONTENT_READVERTISE_MAX (eight) times, so a count must live
+ * about four days -- and in four days a station can be told about every row in the offers table
+ * (IOTDATA_NODE_CONTENT_MANIFESTS_MAX, which is eight) plus whatever else broadcasts: survey
+ * directives, broadcast commands, revocations. Eight slots would be the offers table with no
+ * headroom at all, where one broadcast command costs a count. Sixteen is that plus room; thirty-two
+ * buys headroom nothing uses yet, at 12 KB more on a relay.
+ *
+ * IT IS STILL A CACHE, and the eviction rule is what makes it safe to keep policy in one -- see
+ * _iotdata_node_down_sent_record(). More slots alone would only have made a lost count rarer and
+ * harder to reproduce. */
 #ifndef IOTDATA_NODE_DOWN_SENT_SLOTS
-#define IOTDATA_NODE_DOWN_SENT_SLOTS 4
+#define IOTDATA_NODE_DOWN_SENT_SLOTS 16
+#endif
+
+/* HOW MANY TIMES ONE STATION IS TOLD ABOUT ONE TOPIC, before this node stops handing it over. 0 is
+ * no limit, which is what every topic without one gets.
+ *
+ * THE POINT IS SOMEBODY ELSE'S BATTERY, and it is the per-station half of a pair. The other half is
+ * IOTDATA_NODE_CONTENT_READVERTISE_MAX, which caps how many times the CADENCE states an offer at
+ * all -- fleet-wide by construction, because an advertisement is a broadcast. This half is where
+ * the per-station dimension actually exists: one frame is held once and handed into each station's
+ * window separately, so a count kept HERE is per station and a late joiner still gets its own full
+ * allowance of a campaign that began while it was asleep.
+ *
+ * A TOPIC, NOT A FRAME HASH, and that distinction is the whole reason this lives here rather than
+ * being a slot flag: every re-statement of an offer is a NEW frame -- the generation bumps, the
+ * bytes differ, the hash differs -- so a count against a hash would reset twice a day and bound
+ * nothing. The offerer supplies a stable identity instead (for CONTENT, the content id), and
+ * iotdata_node_down_topic_forget() is how an operator starts a campaign over. */
+#ifndef IOTDATA_NODE_DOWN_TOLD_MAX_DEFAULT
+#define IOTDATA_NODE_DOWN_TOLD_MAX_DEFAULT 8u
 #endif
 
 /* How long a held unicast stays worth delivering. Compile-time values are STARTING points: firmware
@@ -124,11 +157,20 @@ typedef struct {
     uint32_t hash;         /* of the whole frame; 0 = the slot is empty */
     uint32_t arrived_ms;   /* when this frame first reached us: the ordering key for delivery */
     buffer_handle_t frame; /* BUFFER_NONE when only the dup is being tracked */
+    /* WHAT THIS FRAME IS ABOUT, if the offerer said: a stable identity that outlives the frame, so
+       that re-statements of one thing can be counted per station (see TOLD_MAX). 0 is "no topic",
+       which is every frame offered through iotdata_node_down_offer() and is counted against the
+       hash as it always was. */
+    uint32_t topic;
 } iotdata_node_down_slot_t;
 
 typedef struct {
     uint32_t hash;    /* a broadcast this station has been given; 0 = empty */
     uint32_t sent_ms; /* when, so the record can expire and let it be given again */
+    /* AND WHAT IT WAS ABOUT, where the frame carried a topic: then the record keys on the TOPIC and
+       outlives the frame, which is what lets `count` bound re-statements rather than repeats. */
+    uint32_t topic;
+    uint8_t count; /* how many times this station has been given this topic */
 } iotdata_node_down_sent_t;
 
 typedef struct {
@@ -137,6 +179,18 @@ typedef struct {
     bool window_seen;      /* have we ever snooped a RECEIVE from it: whether we can deliver at all */
     uint32_t window_ms;    /* what it advertises, or the system default */
     uint32_t window_at_ms; /* when we last saw it open one */
+    /* WHAT THAT WINDOW IS FOR, as the station stated it: a bitmask over CONTENT's KIND vocabulary,
+       0 meaning anything (U2). Kept beside the length and the instant because it is the same fact
+       about the same window, and kept HERE because this table is the one thing the gateway and the
+       relay already share about a station they can reach -- so storing it cost neither of them a
+       line. NOTHING READS IT YET: see the note on the accessor below. */
+    uint16_t window_kinds;
+    /* THIS STATION'S OWN TOLD CAP, 0 = use the table's. A per-station value because the whole point
+       is that nodes differ: a mains-powered relay can be told anything as often as you like, and a
+       sensor on a coin cell cannot. Policy in an evictable record would be wrong, so this is on the
+       STATION and not in sent[] -- a station row is evicted only when the table runs out of
+       stations, where a sent record is evicted whenever sixteen topics compete. */
+    uint8_t told_max;
     iotdata_node_down_slot_t slot[IOTDATA_NODE_DOWN_SLOTS];
     iotdata_node_down_sent_t sent[IOTDATA_NODE_DOWN_SENT_SLOTS];
 } iotdata_node_down_station_t;
@@ -146,6 +200,7 @@ typedef struct {
     iotdata_node_down_station_t station[IOTDATA_NODE_DOWN_STATIONS];
     int count; /* entries in use, [0] included */
     uint32_t ttl_ms, ttl_bcast_ms, repeat_ms;
+    uint8_t told_max; /* the default cap for a topic, per station; 0 = no limit */
     uint32_t scan_ms, scan_last_ms;
     uint32_t stat_stored, stat_tracked, stat_dup, stat_delivered, stat_delivered_bcast, stat_expired, stat_evicted_slot, stat_evicted_station;
 } iotdata_node_down_t;
@@ -258,6 +313,7 @@ static inline void iotdata_node_down_init(iotdata_node_down_t *const ds, buffer_
     ds->ttl_ms = IOTDATA_NODE_DOWN_TTL_MS_DEFAULT;
     ds->ttl_bcast_ms = IOTDATA_NODE_DOWN_TTL_BCAST_MS_DEFAULT;
     ds->repeat_ms = IOTDATA_NODE_DOWN_REPEAT_MS_DEFAULT;
+    ds->told_max = (uint8_t)IOTDATA_NODE_DOWN_TOLD_MAX_DEFAULT;
     ds->scan_ms = IOTDATA_NODE_DOWN_SCAN_MS_DEFAULT;
     for (int i = 0; i < IOTDATA_NODE_DOWN_STATIONS; i++)
         for (int j = 0; j < IOTDATA_NODE_DOWN_SLOTS; j++)
@@ -283,6 +339,16 @@ static inline void iotdata_node_down_set_ttl_bcast_ms(iotdata_node_down_t *const
 static inline uint32_t iotdata_node_down_ttl_bcast_ms(const iotdata_node_down_t *const ds) {
     return ds->ttl_bcast_ms;
 }
+
+/* THE DEFAULT TOLD CAP, for every station that has no value of its own. A compile-time starting
+   point that firmware overrides once its configuration is loaded, exactly as the TTLs are. */
+static inline void iotdata_node_down_set_told_max(iotdata_node_down_t *const ds, const uint8_t told_max) {
+    ds->told_max = told_max;
+}
+static inline uint8_t iotdata_node_down_told_max(const iotdata_node_down_t *const ds) {
+    return ds->told_max;
+}
+
 static inline void iotdata_node_down_set_repeat_ms(iotdata_node_down_t *const ds, const uint32_t repeat_ms) {
     ds->repeat_ms = (repeat_ms > IOTDATA_NODE_DOWN_TTL_MS_MAX) ? (uint32_t)IOTDATA_NODE_DOWN_TTL_MS_MAX : repeat_ms;
 }
@@ -406,6 +472,21 @@ static inline iotdata_node_down_station_t *_iotdata_node_down_station_obtain(iot
     return st;
 }
 
+/* AND ONE STATION'S OWN, which is the point of the pair: 0 puts it back on the default. It obtains
+   the station row, because setting a policy for a node this table has not heard from yet is the
+   normal case -- a manager says "this one is on a coin cell" before the node ever speaks. */
+static inline void iotdata_node_down_set_station_told_max(iotdata_node_down_t *const ds, const uint16_t station, const uint8_t told_max) {
+    iotdata_node_down_station_t *const st = _iotdata_node_down_station_obtain(ds, station);
+    if (st != NULL)
+        st->told_max = told_max;
+}
+static inline uint8_t iotdata_node_down_station_told_max(const iotdata_node_down_t *const ds, const uint16_t station) {
+    for (int i = 0; i < IOTDATA_NODE_DOWN_STATIONS; i++)
+        if (ds->station[i].station == station)
+            return (ds->station[i].told_max != 0u) ? ds->station[i].told_max : ds->told_max;
+    return ds->told_max;
+}
+
 static inline iotdata_node_down_slot_t *_iotdata_node_down_slot_obtain(iotdata_node_down_t *const ds, iotdata_node_down_station_t *const st) {
     int best = 0;
     for (int j = 0; j < IOTDATA_NODE_DOWN_SLOTS; j++) {
@@ -431,7 +512,8 @@ static inline iotdata_node_down_slot_t *_iotdata_node_down_slot_obtain(iotdata_n
  * frame has just been delivered to by the rebroadcast itself. A broadcast is never presumed
  * delivered that way -- there is no window for the broadcast id.
  */
-static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps, const uint32_t now_ms) {
+static inline iotdata_node_down_ev_t iotdata_node_down_offer_topic(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps,
+                                                                   const uint32_t topic, const uint32_t now_ms) {
 
     const uint32_t hash = iotdata_node_down_hash(buf, len);
     iotdata_node_down_station_t *st = iotdata_node_down_station_find(ds, target);
@@ -457,6 +539,7 @@ static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t
     iotdata_node_down_slot_t *const sl = _iotdata_node_down_slot_obtain(ds, st);
     sl->hash = hash;
     sl->arrived_ms = now_ms;
+    sl->topic = topic;
     sl->frame = keep ? buffer_ref(ds->pool, frame) : BUFFER_NONE;
     st->down_last_ms = now_ms;
     /*
@@ -486,29 +569,147 @@ static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t
     return keep ? IOTDATA_NODE_DOWN_STORED : IOTDATA_NODE_DOWN_TRACKED;
 }
 
+/* THE TOPIC OF ONE OUTGOING TLV, if it has one. A CONTENT value that parses as a MANIFEST is a
+ * RE-STATEMENT of an object, so its topic is that object's id and every re-statement of it counts
+ * against the same per-station allowance. Everything else returns 0: a command, a report or a
+ * request is not a repeat of anything, and counting it would bound traffic that has no business
+ * being bounded.
+ *
+ * A REVOCATION IS EXCLUDED DELIBERATELY. `EXPIRY_REVOKED` (0) is §3's "drop this, everybody", and
+ * it has to arrive however often a node has already been told about that object -- the one message
+ * a cap must never be allowed to swallow. It travels as a topicless frame and is therefore subject
+ * only to the ordinary repeat suppression.
+ *
+ * NO DECODE: this takes the TLV's value, which is what an originator has in hand before it builds
+ * a frame around it. A forwarder holding somebody else's frame has decoded it already and can read
+ * the same value out of the decoder -- but see NOTES_CONTENT §16.2 before it tags one. */
+static inline uint32_t iotdata_node_down_topic_of(const uint8_t type, const uint8_t *const val, const size_t vlen) {
+    iotdata_content_manifest_t m;
+    uint8_t kind = 0xFFu;
+    if (type != (uint8_t)IOTDATA_NODE_TLV_CONTENT || val == NULL)
+        return 0u;
+    if (!iotdata_content_header_parse(val, vlen, &kind, NULL, NULL) || kind != (uint8_t)IOTDATA_CONTENT_MANIFEST)
+        return 0u;
+    if (!iotdata_content_manifest_parse(val, vlen, &m) || m.expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED)
+        return 0u;
+    return m.id;
+}
+
+/* THE SAME, WITHOUT A TOPIC, which is what everything that is not an advertisement wants: a command
+   or a report is not a re-statement of anything, so there is nothing to count it against and the
+   dedup keys on the frame's own hash as it always has. Kept as the plain name because it is the
+   common case and because every caller that does not care should not have to say so. */
+static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps,
+                                                             const uint32_t now_ms) {
+    return iotdata_node_down_offer_topic(ds, target, buf, len, frame, bps, 0u, now_ms);
+}
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline bool _iotdata_node_down_sent_recently(const iotdata_node_down_t *const ds, const iotdata_node_down_station_t *const st, const uint32_t hash, const uint32_t now_ms) {
+/* ONE RECORD ANSWERS TWO QUESTIONS, AND THEY ARE LOOKED UP DIFFERENTLY -- which is the whole of
+ * what this pair is for, and getting it wrong collapses one into the other:
+ *
+ *   "HAVE I GIVEN THIS STATION THIS FRAME?"  by HASH, and it is about TIME. A re-statement of an
+ *   offer is a DIFFERENT frame, so it must not be suppressed by the last one's date: that is the
+ *   whole point of re-stating something.
+ *   "HOW OFTEN HAVE I TOLD IT ABOUT THIS THING?"  by TOPIC, and it is about COUNT. The topic
+ *   outlives every frame that carries it, which is what lets a bound mean anything at all.
+ *
+ * Keying both on the topic was the first shape of this and it was wrong in a way the suite caught
+ * at once: one statement went out and the next four were refused as repeats, because the record's
+ * DATE was recent even though its frame was gone. A frame is suppressed by its own hash or by
+ * nothing. */
+static inline iotdata_node_down_sent_t *_iotdata_node_down_sent_by_hash(iotdata_node_down_station_t *const st, const uint32_t hash) {
     for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++)
-        if (st->sent[k].hash == hash)
-            return !_iotdata_node_down_older(now_ms, st->sent[k].sent_ms, ds->repeat_ms);
+        if (hash != 0u && st->sent[k].hash == hash)
+            return &st->sent[k];
+    return NULL;
+}
+static inline iotdata_node_down_sent_t *_iotdata_node_down_sent_by_topic(iotdata_node_down_station_t *const st, const uint32_t topic) {
+    for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++)
+        if (topic != 0u && st->sent[k].topic == topic)
+            return &st->sent[k];
+    return NULL;
+}
+
+/* HAS THIS STATION BEEN TOLD ABOUT THIS TOPIC AS OFTEN AS IT IS WILLING TO BE? Nothing to do with
+   time: the count stands until an operator clears it or the record is reclaimed. A topicless frame
+   is never capped -- a command is not a re-statement of anything. */
+static inline bool _iotdata_node_down_told_enough(const iotdata_node_down_t *const ds, iotdata_node_down_station_t *const st, const uint32_t topic) {
+    const uint8_t max = (st->told_max != 0u) ? st->told_max : ds->told_max;
+    if (topic == 0u || max == 0u)
+        return false;
+    const iotdata_node_down_sent_t *const rec = _iotdata_node_down_sent_by_topic(st, topic);
+    return rec != NULL && rec->count >= max;
+}
+
+static inline bool _iotdata_node_down_sent_recently(const iotdata_node_down_t *const ds, iotdata_node_down_station_t *const st, const uint32_t hash, const uint32_t now_ms) {
+    const iotdata_node_down_sent_t *const rec = _iotdata_node_down_sent_by_hash(st, hash);
+    if (rec != NULL)
+        return !_iotdata_node_down_older(now_ms, rec->sent_ms, ds->repeat_ms);
     return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline void _iotdata_node_down_sent_record(iotdata_node_down_station_t *const st, const uint32_t hash, const uint32_t now_ms) {
-    int best = 0;
-    for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++) {
-        if (st->sent[k].hash == hash || st->sent[k].hash == 0u) {
-            best = k;
-            break;
+/* RECORD THAT THIS STATION HAS BEEN GIVEN IT, and count it.
+ *
+ * THE EVICTION RULE IS WHAT MAKES IT SAFE TO KEEP A POLICY IN A CACHE, and it matters more than the
+ * number of slots: oldest-first alone would let a fresh uncounted frame throw away a count that is
+ * still bounding a campaign, and more slots would only have made that rarer and harder to
+ * reproduce. So the order of preference is:
+ *
+ *   1  the record for this very topic or hash -- updating, not evicting
+ *   2  an empty slot
+ *   3  a record past `repeat_ms`, which has already stopped suppressing anything and whose count is
+ *      therefore bounding a campaign nobody is still running
+ *   4  a record with no count: a topicless frame, which is a repeat question rather than a policy
+ *   5  and only then the oldest
+ *
+ * A COUNT IS NEVER CARRIED OVER to a different topic: whatever is evicted is cleared, because a
+ * count that moved would read as "already told" about something this station has never heard. */
+static inline void _iotdata_node_down_sent_record(const iotdata_node_down_t *const ds, iotdata_node_down_station_t *const st, const uint32_t hash, const uint32_t topic, const uint32_t now_ms) {
+    /* THE TOPIC'S RECORD IF THERE IS ONE, so a new statement of a known thing updates the count it
+       is bounded by rather than starting a second one beside it; otherwise the frame's own. */
+    iotdata_node_down_sent_t *rec = (topic != 0u) ? _iotdata_node_down_sent_by_topic(st, topic) : _iotdata_node_down_sent_by_hash(st, hash);
+    if (rec == NULL) {
+        int best = -1, rank_best = 0;
+        for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++) {
+            const iotdata_node_down_sent_t *const c = &st->sent[k];
+            const int rank = (c->hash == 0u && c->topic == 0u)                              ? 4
+                             : _iotdata_node_down_older(now_ms, c->sent_ms, ds->repeat_ms)  ? 3
+                             : (c->count == 0u)                                             ? 2
+                                                                                            : 1;
+            if (best < 0 || rank > rank_best || (rank == rank_best && (int32_t)(c->sent_ms - st->sent[best].sent_ms) < 0)) {
+                best = k;
+                rank_best = rank;
+            }
         }
-        if ((int32_t)(st->sent[k].sent_ms - st->sent[best].sent_ms) < 0)
-            best = k;
+        rec = &st->sent[best];
+        *rec = (iotdata_node_down_sent_t){ 0 };
     }
-    st->sent[best].hash = hash;
-    st->sent[best].sent_ms = now_ms;
+    rec->hash = hash;
+    rec->topic = topic;
+    rec->sent_ms = now_ms;
+    if (rec->count < 0xFFu)
+        rec->count++;
+}
+
+/* START A TOPIC'S CAMPAIGN OVER, at every station: an operator asked for it to be said again, so
+   nobody has been told about it yet as far as this table is concerned. The RECORDS are kept rather
+   than cleared, because their dates are still suppressing repeats of the frames behind them -- it
+   is the COUNT that goes. Returns how many stations were holding one. */
+static inline uint8_t iotdata_node_down_topic_forget(iotdata_node_down_t *const ds, const uint32_t topic) {
+    uint8_t n = 0;
+    if (topic == 0u)
+        return 0u;
+    for (int i = 0; i < IOTDATA_NODE_DOWN_STATIONS; i++)
+        for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++)
+            if (ds->station[i].sent[k].topic == topic && ds->station[i].sent[k].count != 0u) {
+                ds->station[i].sent[k].count = 0u;
+                n++;
+            }
+    return n;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -534,10 +735,16 @@ static inline buffer_handle_t iotdata_node_down_window(iotdata_node_down_t *cons
     st->window_ms = (uint32_t)iotdata_node_receive_window_s(rx) * 1000u; /* the one conversion: seconds arrive, milliseconds are kept */
     /* THE STAMP IS WHEN THE WINDOW OPENS, not when we heard about it. A stated DELAY_S puts that in
        the future, and iotdata_node_down_window_remaining_ms() then answers 0 until it arrives, so a
-       frame is HELD instead of being transmitted at a node that is not listening yet. The other half
-       -- waking at that instant to send, rather than only on the next snoop -- is not built, so a
-       delayed window currently costs a delivery rather than earning one. */
+       frame is HELD instead of being transmitted at a node that is not listening yet.
+       THE OTHER HALF -- waking at that instant to send, rather than only on the next snoop -- is
+       FUTURE IMPLEMENTATION (NOTES_NODE §3.1) and is the valuable half: it is what makes a
+       once-a-day sensor commandable without a wake it did not need. Until it exists a delayed
+       window costs a delivery rather than earning one, which is the safe direction to be wrong in
+       and the reason no producer states a delay yet. */
     st->window_at_ms = now_ms + iotdata_node_receive_delay_s(rx) * 1000u;
+    /* STORED VERBATIM, and 0 when the station said nothing -- which is "anything" and is what a
+       reader of an absent key already concludes, so there is no has_kinds to keep beside it. */
+    st->window_kinds = rx->has_kinds ? rx->kinds : (uint16_t)IOTDATA_CONTENT_KINDS_ANY;
 
     if (!iotdata_node_receive_accepts(rx, IOTDATA_NODE_DOWN_ASSUMED_TYPE))
         return BUFFER_NONE;
@@ -568,7 +775,12 @@ static inline buffer_handle_t iotdata_node_down_window(iotdata_node_down_t *cons
             for (int j = 0; j < IOTDATA_NODE_DOWN_SLOTS; j++) {
                 iotdata_node_down_slot_t *const sl = &src->slot[j];
                 if (sl->frame != BUFFER_NONE && !aside[j])
-                    if (!(pass == 1 && _iotdata_node_down_sent_recently(ds, st, sl->hash, now_ms)))
+                    /* A BROADCAST IS SKIPPED FOR TWO REASONS NOW: this station has had this very
+                       frame recently, or it has been told about this TOPIC as often as it is
+                       willing to be. The second is not about time and does not clear by waiting --
+                       only an operator asking again clears it, which is what makes it a bound on a
+                       battery rather than a slower cadence. */
+                    if (!(pass == 1 && (_iotdata_node_down_sent_recently(ds, st, sl->hash, now_ms) || _iotdata_node_down_told_enough(ds, st, sl->topic))))
                         if (best == NULL || (int32_t)(sl->arrived_ms - best->arrived_ms) < 0) {
                             best = sl;
                             best_j = j;
@@ -585,7 +797,7 @@ static inline buffer_handle_t iotdata_node_down_window(iotdata_node_down_t *cons
             if (len_out != NULL)
                 *len_out = len;
             if (from == &ds->station[0]) {
-                _iotdata_node_down_sent_record(st, best->hash, now_ms); /* kept: other stations still want it */
+                _iotdata_node_down_sent_record(ds, st, best->hash, best->topic, now_ms); /* kept: other stations still want it */
                 ds->stat_delivered_bcast++;
             } else {
                 _iotdata_node_down_slot_release(ds, best); /* sent once; the hash stays behind */
@@ -699,6 +911,39 @@ static inline uint32_t iotdata_node_down_station_window_ms(const iotdata_node_do
         if (ds->station[i].station == station)
             return ds->station[i].window_seen ? ds->station[i].window_ms : 0u;
     return 0u;
+}
+
+/* WHAT THAT STATION'S WINDOW IS FOR -- the kind mask it last advertised, 0 if it has never stated
+ * one or has never been heard at all, which both mean "anything".
+ *
+ * THIS IS THE SURFACE THE TRANSFER WORK WILL USE, and it has no caller yet (U2, deliberately). Two
+ * acts are waiting on it, and neither is built:
+ *
+ *   THE SENDER WITHHOLDS. Before a gateway or relay puts a MANIFEST or a CONTENT frame into a
+ *   station's window, it asks whether that station accepts the object's KIND -- and if not, keeps
+ *   it for a window that does. That is where the airtime is saved: a sleepy sensor stops being
+ *   handed a firmware offer it was always going to ignore, and stops paying a wake to process it.
+ *
+ *   THE RECEIVER SCREENS. A node drops content outside its own mask on arrival. Belt and braces,
+ *   because the mask is ADVISORY: a sender that ignores it is wasteful, not wrong, and the
+ *   application was always the one deciding what it actually does.
+ *
+ * BOTH WANT AN OBJECT'S KIND ON THE WIRE, which MANIFEST does not carry yet -- its `encoding`
+ * nibble says what the bytes are WRAPPED in, not what they are FOR. That is the first thing the
+ * transfer step owes this mask, and it is noted in NOTES_CONTENT. */
+static inline uint16_t iotdata_node_down_station_window_kinds(const iotdata_node_down_t *const ds, const uint16_t station) {
+    for (int i = 0; i < IOTDATA_NODE_DOWN_STATIONS; i++)
+        if (ds->station[i].station == station)
+            return ds->station[i].window_seen ? ds->station[i].window_kinds : (uint16_t)IOTDATA_CONTENT_KINDS_ANY;
+    return (uint16_t)IOTDATA_CONTENT_KINDS_ANY;
+}
+
+/* And the question a sender will actually ask, in the form it will ask it. An unheard station, or
+   one that stated nothing, accepts anything -- so a holder that knows nothing behaves exactly as it
+   does today, which is what makes this safe to land before anything consults it. */
+static inline bool iotdata_node_down_station_accepts_kind(const iotdata_node_down_t *const ds, const uint16_t station, const uint8_t kind) {
+    const uint16_t kinds = iotdata_node_down_station_window_kinds(ds, station);
+    return kinds == (uint16_t)IOTDATA_CONTENT_KINDS_ANY || (kinds & IOTDATA_CONTENT_KIND_BIT(kind)) != 0u;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

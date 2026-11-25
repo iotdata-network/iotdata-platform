@@ -281,7 +281,12 @@ int main(void) {
            anywhere builds a RECEIVE report -- a window is advertised inside an outbound frame, not
            reported -- so without a bound the scheduler asks an absent builder on every pass of the
            application's loop, for ever. Here the refusal is the radio's, which is the same thing
-           seen from here, and the point is that it STOPS. */
+           seen from here, and the point is that it STOPS.
+           STILL TRUE AFTER X1, and deliberately: RECEIVE is the one type the dispatch has no entry
+           for, because its rule IS the window specification rather than a request to report (see
+           iotdata_node_settings.h, and the note above iotdata_node_build()). Giving it a builder
+           makes the scheduler emit every node's window spec on a six-hour period, which is H1's
+           decision to take and not a side effect to inherit. */
         node_fresh();
         rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
         BEGIN(now);
@@ -296,21 +301,24 @@ int main(void) {
         CHECK(run(&now, 10u * 60u * 1000u, 1000u) == 1, "and then its next period comes round and it goes");
     }
 
-    printf("\nand an unbuildable subject gives up without costing a buildable one its schedule\n");
+    printf("\nand two subjects on one cadence each keep it, neither spending the other's budget\n");
     {
-        /* WHICH IS THE CONFIGURATION EVERY NODE SHIPS WITH, near enough: one rule for a subject
-           nothing can build beside rules that work. The budget is per RULE precisely so that the
-           first does not spend the second's -- a single counter on the node would have been
-           advanced by CONTENT's refusals and then used against VERSION. */
+        /* THIS SECTION USED TO PROVE that CONTENT's refusals did not spend VERSION's retry budget,
+           CONTENT being a subject the scheduler would reach and no layer could build. X1 removed
+           the premise rather than the property: the dispatch is complete over the reportable set,
+           so a scheduled subject always reaches a builder and an EMPTY answer is the worst it can
+           give. The per-rule budget stays covered by the section above, where the refusal is the
+           transmit path's; what is worth asserting here now is that both rules are served. */
         node_fresh();
-        rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0); /* no builder: refused every time */
+        rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
         rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_ON_PERIOD, 10, 0, 0);
         BEGIN(now);
         /* an hour at a ten-minute cadence -- and a minute over, because the first mark of each
            carries this node's phase and the sixth would otherwise fall just outside the span */
-        CHECK(run(&now, 61u * 60u * 1000u, 1000u) == 6, "VERSION kept its cadence throughout");
-        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 6, "six frames in the hour, and all of them VERSION");
-        CHECK(sink_count(IOTDATA_NODE_TLV_CONTENT) == 0, "CONTENT never went, because nothing builds one");
+        const unsigned went = run(&now, 61u * 60u * 1000u, 1000u);
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 6, "six VERSION in the hour");
+        CHECK(sink_count(IOTDATA_NODE_TLV_CONTENT) == 6, "and six CONTENT, answered emptily -- H2 fills the body, not the schedule");
+        CHECK(went == 12, "every due report went, neither subject starving the other");
     }
 
     printf("\nand a startup report is not retried for ever\n");
@@ -370,13 +378,18 @@ int main(void) {
         iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_STATUS, 0x8000, now);
         CHECK(iotdata_node_schedule_tick(&g_node, now), "a rule with specific 0 matches any event");
 
-        /* AND THE HOLE ITSELF, asserted rather than worked around, so that closing H2 shows up here
-           as a test that starts passing rather than as nothing at all. */
+        /* AND THE HOLE, WHICH WAS ASSERTED HERE so that closing it would show up as a test that
+           changed rather than as nothing at all. It has: X1 gave CONTENT an entry, so a scheduled
+           CONTENT rule now reaches a builder and a frame goes, and §15 has since given that answer
+           a BODY -- but not on THIS path: the runtime's own build_content() is the end-device one,
+           with no content module behind it, so what it answers here is still legitimately empty.
+           Which is why this asserts only that the schedule arrives somewhere. The bodies are
+           asserted where the module is, in test_node_content_manifest.c. */
         node_fresh();
         rule(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_TRIGGER_ON_EVENT, 0, 0, 0);
         BEGIN(now);
         iotdata_node_schedule_event(&g_node, IOTDATA_NODE_TLV_CONTENT, 0x0001, now);
-        CHECK(!iotdata_node_schedule_tick(&g_node, now), "a CONTENT rule schedules and then cannot build: H2, and this says so");
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a CONTENT rule schedules and now BUILDS: X1 closed the hole it used to fall into");
     }
 
     printf("\nwants(): a module can ask before it pays to classify\n");
@@ -508,6 +521,42 @@ int main(void) {
            each went through iotdata_node_build_version and came back off the decoder as VERSION */
         for (uint8_t i = 0; i < g_sent_n; i++)
             CHECK(g_sent[i] == IOTDATA_NODE_TLV_VERSION, "and every frame decoded as VERSION, built by the real builder");
+    }
+
+    printf("\nTHE UNITS OF A RULE: a period is MINUTES and the window is SECONDS (E3)\n");
+    {
+        /* E3's whole subject. The wire carries no unit code -- deliberately, see THE UNITS OF A RULE
+           in iotdata_node.h -- so what has to be true instead is that every conversion is written
+           in terms of the one constant, and that the two quantities in a rule stay apart. */
+        CHECK((unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS == (unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S * 1000u, "the unit agrees with itself in both forms");
+
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_PERIOD, 90, 0, 0);
+        BEGIN(now);
+        /* NINETY OF THEM, exactly: a minute short is nothing and a minute long is one. Written
+           through the constant, so a rule read as seconds could not pass this by rounding. */
+        CHECK(run(&now, 89u * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS, 10000u) == 0, "nothing at eighty-nine periods' worth");
+        CHECK(run(&now, 1u * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS + OFFSET_MS + 20000u, 10000u) == 1, "and one at ninety, plus this node's phase");
+
+        /* RECEIVE'S SCOPE IS A MAGNITUDE AND NOT A SELECTOR, which is the other half of E3 and the
+           half that was live code: the scheduler hands a builder a scope BYTE, and a 300-second
+           window truncated to one is 44. The accessor is the only named route to the window, and
+           the scheduler passes nothing at all for that subject rather than passing 44. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD, 360, 300, IOTDATA_CONTENT_KIND_BIT(IOTDATA_CONTENT_KIND_FIRMWARE));
+        const uint16_t window = iotdata_node_settings_window_s(&g_set);
+        CHECK(window == 300u, "the window reads back as the seconds it was written as");
+        /* AND THE THIRD FIELD IS WHAT THE WINDOW IS FOR (U2): `specific`, a mask over content
+           KINDS, which is what a manager writes to ratchet firmware without touching anything
+           cheaper. Three quantities in one rule, three units, each read through a name that says
+           which it is -- which is the whole of E3 applied to the subject that has all three. */
+        CHECK(iotdata_node_settings_kinds(&g_set) == IOTDATA_CONTENT_KIND_BIT(IOTDATA_CONTENT_KIND_FIRMWARE), "and `specific` reads back as the kind mask");
+        /* THE FIXTURE IS THE DANGEROUS CASE, asserted so that it stays dangerous: a window a scope
+           byte COULD hold would prove nothing about the guard. What the guard does cannot be
+           observed from here, because RECEIVE has no builder to be handed a scope (H1) -- which is
+           why it was worth closing before there was one. */
+        CHECK(window != (uint16_t)(uint8_t)window, "and it is a window a scope byte would mangle, which is the case the guard exists for");
+        CHECK(iotdata_node_settings_interval_s(&g_set) == 360u * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S, "while the period beside it converts through the unit");
     }
 
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILED");

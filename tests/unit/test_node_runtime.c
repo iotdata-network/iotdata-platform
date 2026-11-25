@@ -51,15 +51,34 @@ static bool tx_cb(const uint8_t *p, size_t n) {
 }
 /* A TABLE AN END DEVICE KEEPS. Scripted rather than real: what is under test is that the shared
    builder asks, pages and packs -- the content module's own rows have their own suite. */
+/* THE BUILD SEAM TAKES A SELECTION, not a scope byte -- `sel`/`sellen`, whose meaning is the
+   subject's (see iotdata_node_build_fn). Every case below selects by one scope byte, and 0 travels
+   as NO selection because the seam defines absent and zero as the same answer -- which matters for
+   SETTINGS, whose selection is a LIST OF KEYS: one zero byte would select the station alone. */
+#define SCOPE_SEL(s) (((s) != 0) ? (const uint8_t *)(const uint8_t[]){ (uint8_t)(s) } : (const uint8_t *)NULL), (uint8_t)(((s) != 0) ? 1u : 0u)
+
+/* THE FILTERS TABLE, scripted. It used to be the CONTENT table here, which was the one an end
+   device actually kept -- and that table has since become a STATUS GROUP plus the CONTENT TLV's own
+   inventory (§15), so this exercises the seam through a table that is still one. What is under test
+   has not changed: that the shared builder asks, pages and packs. */
 static uint8_t tbl_rows = 0;
 static uint8_t tbl_count_cb(const uint8_t entry) {
-    return (entry == IOTDATA_NODE_STATUS_CONTENT_ENTRY) ? tbl_rows : 0u;
+    return (entry == IOTDATA_NODE_STATUS_FILTERS_ENTRY) ? tbl_rows : 0u;
 }
 static bool tbl_row_cb(const uint8_t entry, const uint8_t index, uint8_t *const row) {
-    if (entry != IOTDATA_NODE_STATUS_CONTENT_ENTRY || index >= tbl_rows)
+    if (entry != IOTDATA_NODE_STATUS_FILTERS_ENTRY || index >= tbl_rows)
         return false;
-    iotdata_node_entry_put_u24(row, 0, 0x001000u + index); /* the id is enough to tell rows apart */
+    iotdata_node_entry_put_u16(row, 0, (uint16_t)(0x100u + index)); /* the station is enough to tell rows apart */
     return true;
+}
+
+/* THE CONTENT VOLUME, scripted the same way and for the same reason: what is under test is that the
+   builder asks for it and packs it under the right scope, not what the content module computes --
+   that has its own suite (§15 step 4). */
+static bool vol_present = false;
+static void vol_cb(iotdata_node_status_content_t *const out) {
+    *out = (iotdata_node_status_content_t){ .present = vol_present, .objects = 3u, .complete = 1u, .manifests = 2u, .bytes_held = 512u,
+                                            .chunks_held = 16u, .chunks_wanted = 112u, .idle_avg_s = 7u, .space_free_bytes = 4096u, .has_space = true, .persistent = true };
 }
 
 /* How many entries of `key` a report carries. */
@@ -149,42 +168,34 @@ int main(void) {
     const iotdata_node_params_t both = { .caps = &caps, .status = both_cb, .tx = tx_cb, .control = ctl_cb, .control_actions = keys, .control_actions_count = 1, .receive_always = true };
     iotdata_node_init(&n, 0x0537, NULL, 0u);
     iotdata_node_attach(&n, &both);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len > 0 && count_group(buf, (uint8_t)len, 0) > 0 && count_group(buf, (uint8_t)len, 1) > 0, "no scope = both groups");
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_MESH, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_MESH), NULL);
     CHECK(len > 0 && count_group(buf, (uint8_t)len, 0) == 0 && count_group(buf, (uint8_t)len, 1) > 0, "scope=mesh = mesh only");
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_NODE, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE), NULL);
     CHECK(len > 0 && count_group(buf, (uint8_t)len, 0) > 0 && count_group(buf, (uint8_t)len, 1) == 0, "scope=node = node only");
 
-    /* THE TABLE SEAM, which an end device had no way to answer until the content store gave it a
-       table: `stat content` came back with the scalars and silence where the rows should have been.
-       The relay and the gateway have had this pair all along; this is the same algorithm. */
+    /* THE TABLE SEAM. The scripted table is FILTERS -- see the callbacks above -- and what is under
+       test is the shared builder's asking, paging and packing. */
     {
         const iotdata_node_params_t tabled = { .caps = &caps, .status = st_cb, .tx = tx_cb, .table_count = tbl_count_cb, .table_row = tbl_row_cb, .receive_always = true };
         iotdata_node_attach(&n, &tabled);
         tbl_rows = 3;
-        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_CONTENT, NULL);
-        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_ENTRY) == 3, "the content scope answers with its rows");
-        /* THE COUNT IS A SCALAR AND IS IN THE NODE GROUP, so asking for the rows alone does not
-           carry it -- which is the caller's own choice, and the reason every scalar is emitted
-           before any entry. */
-        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_NODE, NULL);
-        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_COUNT) == 1, "the node group carries the count");
-        CHECK(count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_ENTRY) == 0, "and not the rows");
-        /* AN EMPTY TABLE STILL SAYS SO: a manager asking whether an offer landed wants "none"
-           rather than silence, which is why has_content is set from having the table at all. */
-        tbl_rows = 0;
-        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_NODE, NULL);
-        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_COUNT) == 1, "a node with no content reports zero, not nothing");
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_FILTERS), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_ENTRY) == 3, "the filters scope answers with its rows");
+        /* THE ROWS ARE NOT IN THE NODE GROUP, which is the caller's own choice: a scope asks for a
+           table, and every scalar is emitted before any entry so a lost tail still says how big it was. */
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_ENTRY) == 0, "and the node group carries none of them");
         /* MORE ROWS THAN ONE REPORT HOLDS: paged, and the loop says so rather than stopping
            quietly, which would be a node under-reporting what it holds with nothing to show it. */
         tbl_rows = 200;
         iotdata_node_partial_t part = { 0 };
         int chunks = 0, rows = 0;
         do {
-            len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_CONTENT, &part);
+            len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_FILTERS), &part);
             CHECK(len > 0, "each page builds");
-            rows += count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_ENTRY);
+            rows += count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_ENTRY);
             chunks++;
         } while (part.more && chunks < 40);
         CHECK(chunks > 1, "two hundred rows take more than one report");
@@ -198,21 +209,43 @@ int main(void) {
     {
         const iotdata_node_params_t untabled = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = true };
         iotdata_node_attach(&n, &untabled);
-        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_NODE, NULL);
-        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_COUNT) == 0, "no table, no count");
-        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_CONTENT, NULL);
-        CHECK(len == 0, "and the content scope answers empty");
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_FILTERS), NULL);
+        CHECK(len == 0, "and a table scope it does not keep answers empty");
+    }
+
+    /* THE CONTENT VOLUME, which is a GROUP and not a table (§15 step 4): it comes from the content
+       module's own callback, it rides in the DEFAULT report because the progress pair is only an
+       instrument if it arrives unasked, and its scope bit still selects it alone. */
+    {
+        const iotdata_node_params_t volumed = { .caps = &caps, .status = st_cb, .tx = tx_cb, .status_content = vol_cb, .receive_always = true };
+        iotdata_node_attach(&n, &volumed);
+        vol_present = true;
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_OBJECTS) == 1, "the default report carries the volume, unasked");
+        CHECK(count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_CHUNKS_HELD) == 1 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_CHUNKS_WANTED) == 1,
+              "including the progress pair, which is what the per-object table was watched for");
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_CONTENT), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_OBJECTS) == 1, "the content scope asks for just those numbers");
+        CHECK(count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_UPTIME_S) == 0, "and brings none of the node's own");
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_OBJECTS) == 0, "the node scope brings none of the content's");
+        /* A NODE WITH A MODULE THAT SAYS "NOT PRESENT" OMITS THE GROUP, as a node in no mesh omits
+           that one -- while a module holding NOTHING reports zeros, which is a fact. That second
+           case is the module's to decide and its own suite asserts it. */
+        vol_present = false;
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+        CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_CONTENT_OBJECTS) == 0, "a node with no content module says nothing about content");
     }
 
     /* a plain end device: in no mesh, so the mesh scope yields an EMPTY status, not the node group */
     const iotdata_node_params_t plain = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = true };
     iotdata_node_attach(&n, &plain);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), IOTDATA_NODE_STATUS_SCOPE_MESH, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_MESH), NULL);
     CHECK(len == 0, "a sensor asked for the mesh group answers empty, not the node group");
 
     /* CONTROL advertises what the app implements, and only that */
     iotdata_node_attach(&n, &both);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     bool adv = false, adv_plain = false;
     size_t cur = 0;
     uint8_t k, vl;
@@ -223,7 +256,7 @@ int main(void) {
             adv = true;
     CHECK(adv, "CONTROL advertises the app's action");
     iotdata_node_attach(&n, &plain);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     cur = 0;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
         if (k == IOTDATA_NODE_CONTROL_CONTROL && vl == 2 && v[0] == IOTDATA_NODE_SUBJECT_MESH)
@@ -235,7 +268,7 @@ int main(void) {
        DEFAULT answer is entries alone, because the names cost several times as much. */
     iotdata_node_partial_t vp = { 0 };
     iotdata_node_attach(&n, &both);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), 0, &vp);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), SCOPE_SEL(0), &vp);
     CHECK(len > 0, "a variant suite was reported");
     cur = 0;
     bool v0 = false, named = false, sane = true;
@@ -261,7 +294,7 @@ int main(void) {
             CHECK(iotdata_node_variant_field_at(v, vl, 0) == iotdata_node_variant_field_id(d0->fields[0].type), "slot 0 is the field the build put there");
 
     /* ask for the names and they come, still keyed per variant */
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), IOTDATA_NODE_VARIANT_WANT_NAMES, &vp);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_VARIANT_WANT_NAMES), &vp);
     CHECK(len > 0, "names reported when asked for");
     cur = 0;
     bool got_name = false, got_entry = false;
@@ -276,14 +309,14 @@ int main(void) {
 
     /* SETTINGS: the protocol's own values, read and written as one TLV. A node with no settings
        block answers empty; one with a block reports what it holds. */
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len == 0, "no settings block: an empty report, which is still a report");
 
     static iotdata_node_settings_t settings;
     iotdata_node_settings_defaults(&settings, 0x0111);
     const iotdata_node_params_t cfgset = { .caps = &caps, .status = st_cb, .tx = tx_cb, .settings = &settings, .receive_always = true };
     iotdata_node_attach(&n, &cfgset);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len > 0, "a settings block reports");
     cur = 0;
     bool saw_station = false, saw_total = false, saw_receive_rule = false;
@@ -410,14 +443,37 @@ int main(void) {
     CHECK(!iotdata_node_station_adopt(&n, 0x0537), "adopting the same one changes nothing");
     CHECK(!iotdata_node_station_adopt(&n, IOTDATA_STATION_MAX), "and broadcast is not a station");
 
+    /* THE DISPATCH IS COMPLETE OVER THE REPORTABLE SET (X1), which is the whole point of there
+       being one dispatch: the library claims nine types are reportable, and a claim no builder
+       honours is what left RECEIVE and CONTENT unanswerable on every node class at once with
+       nothing able to see it. Asked of every type the library admits, this header answers all of
+       them -- emptily where it has nothing, because an empty answer is an answer -- except RECEIVE.
+       RECEIVE is the one deliberate hole: its rule is a WINDOW SPECIFICATION rather than a request
+       to report (iotdata_node_settings.h), so a builder would turn every node's window into a
+       six-hour periodic report. H1 decides that. If this test starts failing because a type stopped
+       answering, that is a hole; if it fails because RECEIVE started answering, H1 landed and this
+       assertion is what should change. */
+    iotdata_node_attach(&n, &plain);
+    for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
+        if (!iotdata_node_tlv_is_reportable(t))
+            continue;
+        const int answered = iotdata_node_build(&n, t, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+        if (t == IOTDATA_NODE_TLV_RECEIVE)
+            CHECK(answered < 0, "RECEIVE is the one type with no builder, and deliberately");
+        else
+            CHECK(answered >= 0, iotdata_node_tlv_name(t));
+    }
+    /* and a type the library does NOT call reportable is refused for the opposite reason */
+    CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_DISCRIMINATOR, buf, sizeof(buf), SCOPE_SEL(0), NULL) < 0, "an unreportable type is not answered either");
+
     /* DIAGNOSTICS is advertised by every node unconditionally, so every node must answer it. A
        device with no recorder answers EMPTY -- absent would look exactly like being ignored. */
     iotdata_node_attach(&n, &plain);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len == 0, "no recorder: an empty report, which is still a report");
     const iotdata_node_params_t recorder = { .caps = &caps, .status = st_cb, .tx = tx_cb, .diag = diag_cb, .receive_always = true };
     iotdata_node_attach(&n, &recorder);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), 0, NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     int records = 0;
     bool typed = false;
     cur = 0;

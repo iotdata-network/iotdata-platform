@@ -176,12 +176,19 @@ static void _iapp_node_content(const uint8_t *const val, const uint8_t vlen, con
     }
 }
 
-static uint8_t _iapp_node_table_count(const uint8_t entry) {
-    return (entry == IOTDATA_NODE_STATUS_CONTENT_ENTRY) ? iotdata_node_content_table_count(&_iapp_content, &_iapp_offers) : 0u;
+/* NO TABLE SEAM AT ALL ANY MORE. The only table this node ever had rows for was CONTENT's, and
+   that became the STATUS volume group plus the CONTENT TLV's own inventory (§15) -- the two
+   callbacks below. A simple sensor keeps no tables of stations, so a count/row pair here would
+   answer 0 and false to everything that asked. */
+
+/* WHAT WE HAVE, when asked: the inventory, in either scope and for any selection. */
+static int _iapp_node_content_inventory(uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
+    return iotdata_node_content_inventory_build(&_iapp_content, &_iapp_offers, buf, size, sel, sellen, p, (uint32_t)hw_time_ms());
 }
 
-static bool _iapp_node_table_row(const uint8_t entry, const uint8_t index, uint8_t *const row) {
-    return (entry == IOTDATA_NODE_STATUS_CONTENT_ENTRY) && iotdata_node_content_table_row(&_iapp_content, &_iapp_offers, index, row, (uint32_t)hw_time_ms());
+/* HOW MUCH of it, for every STATUS report. */
+static void _iapp_node_content_status(iotdata_node_status_content_t *const out) {
+    iotdata_node_content_summary(&_iapp_content, &_iapp_offers, out, (uint32_t)hw_time_ms());
 }
 
 static iotdata_node_control_result_t _iapp_node_control(__attribute__((unused)) const uint16_t station, const uint8_t subject, const uint8_t action, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms,
@@ -244,8 +251,8 @@ static iapp_running_t _iapp_running = {
         .tx = _iapp_node_transmit,
         .control = _iapp_node_control,
         .content = _iapp_node_content,
-        .table_count = _iapp_node_table_count,
-        .table_row = _iapp_node_table_row,
+        .content_inventory = _iapp_node_content_inventory,
+        .status_content = _iapp_node_content_status,
         .control_actions = _iapp_control_actions,
         .control_actions_count = IAPP_CONTROL_ACTIONS_COUNT,
         .diag = IOTDATA_NODE_DIAGNOSTICS_PULL,

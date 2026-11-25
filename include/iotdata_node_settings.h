@@ -64,7 +64,9 @@
 typedef struct {
     uint8_t trigger;    /* IOTDATA_NODE_TRIGGER_*, exactly one */
     uint16_t period_m;  /* ON_PERIOD: the cadence. ON_CHANGE: the floor. Otherwise unused. */
-    uint16_t scope;     /* which part of the subject; the subject owns the vocabulary */
+    uint16_t scope;     /* which part of the subject; the subject owns the vocabulary AND, where it
+                           is a quantity at all, the unit -- RECEIVE's is SECONDS and is read only
+                           through iotdata_node_settings_window_s() (E3) */
     uint16_t specific;  /* a narrowing within that; likewise the subject's */
 } iotdata_node_settings_rule_t;
 
@@ -228,7 +230,7 @@ static inline void iotdata_node_settings_defaults(iotdata_node_settings_t *const
         if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
             r->rule[n++] = (iotdata_node_settings_rule_t){
                 .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,
-                .period_m = (uint16_t)(IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S / 60u),
+                .period_m = (uint16_t)(IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S / IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S),
             };
         /* STATUS ON CHANGE, NARROWED TO ONE FACT. "Report STATUS when it changes" is not a sentence
            anybody means -- an uptime and a packet count change continuously -- so the rule names
@@ -465,19 +467,34 @@ static inline uint16_t iotdata_node_settings_period_s(const iotdata_node_setting
     /* u16 seconds tops out at 18.2h where the rule holds 45 days, so a long cadence saturates here
        rather than wrapping. The callers of this are being replaced by the scheduler, which reads
        the rule and has no such ceiling. */
-    return (r == NULL) ? 0u : (r->period_m > 1092u) ? 65520u : (uint16_t)(r->period_m * 60u);
+    return (r == NULL) ? 0u : (r->period_m > 1092u) ? 65520u : (uint16_t)(r->period_m * (uint16_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S);
 }
 
 /* RECEIVE's rule IS the window: its period is how often the window opens, its scope is how long it
-   stays open. Nothing beside the report table holds either any more. */
+   stays open. Nothing beside the report table holds either any more.
+   AND THIS IS THE ONLY SANCTIONED ROUTE TO IT, which is E3's other half: `scope` is a u16 whose
+   meaning and whose UNIT both belong to the subject, so the one subject where it is SECONDS reads
+   it through a name that says so. Code that reaches for `.scope` and means a window is code that
+   will one day be handed a bitmask. */
 static inline uint16_t iotdata_node_settings_window_s(const iotdata_node_settings_t *const s) {
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
     return (r == NULL) ? 0u : r->scope;
 }
 
+/* WHAT THE WINDOW IS FOR: the same RECEIVE rule's `specific`, which for this subject is a bitmask
+   over CONTENT's KIND vocabulary (U2, TABLE 2). 0 is "anything", which is what every node says
+   until a manager writes it something narrower -- and a narrower one is the system-management
+   lever: firmware on the six-hourly rule, thumbnails on an hourly one, two rules, two masks.
+   PER RULE, which is the whole point: a mask on the subject rather than on the rule could only say
+   one thing about every window the node ever opens. */
+static inline uint16_t iotdata_node_settings_kinds(const iotdata_node_settings_t *const s) {
+    const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
+    return (r == NULL) ? (uint16_t)IOTDATA_CONTENT_KINDS_ANY : r->specific;
+}
+
 static inline uint32_t iotdata_node_settings_interval_s(const iotdata_node_settings_t *const s) {
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
-    return (r == NULL) ? 0u : (uint32_t)r->period_m * 60u;
+    return (r == NULL) ? 0u : (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -854,6 +871,54 @@ static inline bool iotdata_node_settings_rules_fmt(const iotdata_node_settings_t
         if (!_iotdata_node_settings_rule_fmt(r, out, size, &n))
             return false;
     }
+    return true;
+}
+
+/* A RECEIVED RULE LIST AS TEXT, read straight off the wire.
+ *
+ * For a reader holding somebody ELSE'S record rather than a settings block of its own -- the
+ * gateway's MQTT door, which could WRITE a schedule and could not read one back, so the one subject
+ * whose whole point is being read before it is written came out as raw hex.
+ *
+ * NOT iotdata_node_settings_apply() INTO A SCRATCH BLOCK, which is the obvious way and is a trap:
+ * apply() calls _iotdata_node_settings_touch(), and the dirty mask it touches is a FILE-STATIC. So
+ * decoding a neighbour's settings would mark OUR OWN as changed, and a node with an on-change rule
+ * would then report a schedule nobody had altered.
+ *
+ * The walk is the wire's own, byte for byte as apply() reads it, and the output is rules_fmt()'s --
+ * so `parse(format(x)) == x` still holds for a manager that reads a list back and writes it again.
+ * Returns false on a truncated record rather than printing half a list. */
+static inline bool iotdata_node_settings_record_fmt(const uint8_t *const val, const uint8_t vlen, uint8_t *const subject_out, char *const out, const size_t size) {
+    if (!val || !out || size == 0 || vlen < IOTDATA_NODE_SETTINGS_REPORT_HEAD)
+        return false;
+    out[0] = '\0';
+    if (subject_out != NULL)
+        *subject_out = val[0];
+    size_t n = 0, at = IOTDATA_NODE_SETTINGS_REPORT_HEAD;
+    uint8_t count = 0;
+    while (at < (size_t)vlen) {
+        const uint8_t trigger = val[at];
+        if (trigger == IOTDATA_NODE_TRIGGER_NONE) {
+            at += 1u; /* a hole the sender left: a byte, and nothing else */
+            continue;
+        }
+        if (at + (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE > (size_t)vlen)
+            return false;
+        const iotdata_node_settings_rule_t r = {
+            .trigger = trigger,
+            .period_m = iotdata_node_settings_get_u16(val, at + 1u),
+            .scope = iotdata_node_settings_get_u16(val, at + 3u),
+            .specific = iotdata_node_settings_get_u16(val, at + 5u),
+        };
+        if (count > 0u && !_iotdata_node_settings_cat(out, size, &n, ", "))
+            return false;
+        if (!_iotdata_node_settings_rule_fmt(&r, out, size, &n))
+            return false;
+        count++;
+        at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
+    }
+    if (count == 0u)
+        return _iotdata_node_settings_cat(out, size, &n, "never");
     return true;
 }
 

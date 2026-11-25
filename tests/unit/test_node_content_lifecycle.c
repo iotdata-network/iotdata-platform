@@ -45,8 +45,10 @@
 #include "iotdata_node_stations.h"
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
+#include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
+#include "iotdata_node_status.h"   /* before the offers table, which fills a STATUS group (§15 step 4),
+                                      and before control.h, which resolves status scopes */
 #include "iotdata_node_content_manifest.h"
-#include "iotdata_node_status.h"  /* control.h resolves status scopes, so it comes first */
 #include "iotdata_node_control.h" /* the resolver: what a control result IS */
 #include "d_module_otaslot.h"     /* content_control.h speaks OTA too, so its types have to be here */
 #include "iotdata_node_content_ota.h"
@@ -97,6 +99,22 @@ typedef struct {
 static node_t node[NODES];
 static bool hears[NODES][NODES];
 static uint32_t now_ms = 1000u;
+
+/* HOW THIS SUITE READS A TRANSFER NOW. The per-object observability it watches used to be a 13-byte
+   STATUS row; §15 moved it to CONTENT's own items scope and left STATUS the volume of it. So these
+   two helpers are what a manager has: build the inventory and parse an entry, or take the summary.
+   Both are exercised at every step the row used to be, because the one thing the move had to not
+   break is that `held` climbing is still visible -- per object to whoever asked, and in aggregate
+   to whoever is only watching the cadence. */
+static bool item_of(node_t *const nd, const uint32_t id, iotdata_content_inventory_item_t *const out) {
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    const uint8_t sel[4] = { (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_ITEMS, (uint8_t)(id >> 16), (uint8_t)(id >> 8), (uint8_t)id };
+    const int len = iotdata_node_content_inventory_build(&nd->content, &nd->offers, buf, sizeof(buf), sel, (uint8_t)sizeof(sel), NULL, now_ms);
+    return len > 0 && iotdata_content_inventory_item_parse(buf, (size_t)len, 0, out);
+}
+static void volume_of(node_t *const nd, iotdata_node_status_content_t *const out) {
+    iotdata_node_content_summary(&nd->content, &nd->offers, out, now_ms);
+}
 
 /* ------------------------------------------------------------------------------------------- */
 
@@ -537,15 +555,24 @@ static void test_hear_decide_pull_check(void) {
     CHECK(iotdata_node_content_insert_active(&s1->content), "the transfer is still running");
     CHECK(iotdata_node_content_tick(&s1->content, now_ms) == IOTDATA_NODE_CONTENT_EVENT_NONE, "and the tick leaves it alone");
 
-    /* MID-TRANSFER OBSERVABILITY. This is the row a manager reads to see a transfer moving, and
-       the state it reports is FETCHING with a part of the object. */
-    uint8_t row[IOTDATA_NODE_STATUS_CONTENT_ENTRY_SIZE];
-    CHECK(iotdata_node_content_table_row(&s1->content, &s1->offers, 0, row, now_ms), "the status row builds");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == GW_IMAGE, "for the id being fetched");
-    CHECK(row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_FETCHING, "and says FETCHING");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 7u, "seven chunks in");
-    CHECK(iotdata_node_entry_get_u16(row, 7) == 14u, "of the fourteen the offer states");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == 1440u, "with the offer still standing");
+    /* MID-TRANSFER OBSERVABILITY, which is the whole reason this step went last (§15). Per object,
+       from the inventory: FETCHING, with part of it here. */
+    iotdata_content_inventory_item_t it;
+    CHECK(item_of(s1, GW_IMAGE, &it), "the inventory answers about the id being fetched");
+    CHECK(it.id == GW_IMAGE, "it is that id");
+    CHECK(it.state == IOTDATA_CONTENT_STATE_FETCHING, "and says FETCHING");
+    CHECK(it.held == 224u, "with 224 bytes in -- BYTES, where the row could only say seven chunks");
+    CHECK(it.size == 448u, "of the 448 the transfer declared");
+    CHECK((it.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) != 0u, "and a manifest describes it");
+    /* THE EXPIRY IS NOT IN THAT RECORD, by design: an expiry is a property of an OFFER, so it is
+       the manifests scope's to report and the offers table's to hold. */
+    CHECK(iotdata_node_content_manifest_remaining_m(iotdata_node_content_manifest_find(&s1->offers, GW_IMAGE), now_ms) == 1440u, "with the offer still standing");
+    /* AND IN AGGREGATE, which is what STATUS carries now: the pair a manager watches climb without
+       naming an object at all. */
+    iotdata_node_status_content_t vol;
+    volume_of(s1, &vol);
+    CHECK(vol.present && vol.objects == 1u && vol.complete == 0u, "the volume says one object and none of it finished");
+    CHECK(vol.chunks_held == 7u && vol.chunks_wanted == 14u, "seven chunks of fourteen, which is the transfer MOVING");
 
     /* AND VERIFY STILL SAYS ABSENT, because mid-transfer the bytes are in a SCRATCH file and
        nothing is under the real id yet -- an insert stages and renames on proof, so a file at a
@@ -572,11 +599,14 @@ static void test_hear_decide_pull_check(void) {
     uint32_t len = 0u;
     CHECK(iotdata_node_content_checksum(&s1->content, GW_IMAGE, &got, &len) == IOTDATA_NODE_CONTENT_OK && got == crc, "byte for byte, by its own reading");
 
-    /* AND THE ROW NOW SAYS HOLDING, which is what "this node can serve it" looks like. */
-    CHECK(iotdata_node_content_table_row(&s1->content, &s1->offers, 0, row, now_ms), "the row builds");
-    CHECK(row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING, "and says HOLDING");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 14u && iotdata_node_entry_get_u16(row, 7) == 14u, "fourteen of fourteen chunks");
-    CHECK(iotdata_node_entry_get_u16(row, 11) == 0u, "with nothing stale about it");
+    /* AND IT NOW SAYS HOLDING, which is what "this node can serve it" looks like. */
+    CHECK(item_of(s1, GW_IMAGE, &it) && it.state == IOTDATA_CONTENT_STATE_HOLDING, "the inventory says HOLDING");
+    CHECK(it.held == 448u && it.size == 448u, "448 of 448 bytes");
+    CHECK(it.since_s == 0u, "with nothing stale about it");
+    volume_of(s1, &vol);
+    CHECK(vol.chunks_held == 14u && vol.chunks_wanted == 14u, "and the aggregate pair has met");
+    CHECK(vol.complete == 1u && vol.objects == 1u, "one object, and it is whole");
+    CHECK(vol.bytes_held == 448u, "with its bytes on the disk");
 }
 
 static void test_a_pull_that_goes_wrong(void) {
@@ -633,11 +663,16 @@ static void test_a_pull_that_goes_wrong(void) {
     CHECK(holds(s1, GW_IMAGE, NULL), "so the bytes are in the store");
     CHECK(iotdata_node_content_manifest_verify(&s1->offers, &s1->content, GW_IMAGE) == IOTDATA_NODE_CONTENT_ERR_CHECKSUM, "AND THE OFFER CONDEMNS THEM");
 
-    /* The row still reports HOLDING, and that is correct rather than a gap: the store holds a
+    /* The inventory still reports HOLDING, and that is correct rather than a gap: the store holds a
        complete object. Whether it is the RIGHT object is the manifest's verdict, not the store's,
-       and a node that conflated the two would have no way to say "complete but wrong". */
-    uint8_t row[IOTDATA_NODE_STATUS_CONTENT_ENTRY_SIZE];
-    CHECK(iotdata_node_content_table_row(&s1->content, &s1->offers, 0, row, now_ms) && row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING, "the store's row says complete");
+       and a node that conflated the two would have no way to say "complete but wrong". The volume
+       says the same thing one level up -- held has met wanted, and nothing there claims the bytes
+       are the offered ones. */
+    iotdata_content_inventory_item_t it;
+    CHECK(item_of(s1, GW_IMAGE, &it) && it.state == IOTDATA_CONTENT_STATE_HOLDING, "the store's answer says complete");
+    iotdata_node_status_content_t vol;
+    volume_of(s1, &vol);
+    CHECK(vol.complete == 1u && vol.chunks_held == vol.chunks_wanted, "and so does the volume, which is not a verdict on the bytes either");
 }
 
 static void test_a_replaced_offer_destroys_what_was_pulled(void) {
@@ -698,7 +733,9 @@ static void test_revocation_reaches_a_fleet(void) {
     for (int i = 0; i < NODES; i++) {
         CHECK(!holds(&node[i], GW_IMAGE, NULL), "the bytes are gone");
         CHECK(iotdata_node_content_manifest_find(&node[i].offers, GW_IMAGE) == NULL, "and so is the offer");
-        CHECK(iotdata_node_content_table_count(&node[i].content, &node[i].offers) == 0u, "with nothing left in the table to report");
+        iotdata_node_status_content_t vol;
+        volume_of(&node[i], &vol);
+        CHECK(vol.objects == 0u && vol.manifests == 0u && vol.bytes_held == 0u, "with nothing left for the volume to report");
     }
 
     /* A NODE THAT WAS ASLEEP FOR THE REVOCATION STILL HAS IT, and that is the accepted cost of a
@@ -768,35 +805,42 @@ static void test_the_fleet_as_status_rows(void) {
     CHECK(iotdata_node_content_insert_begin(&rly->content, GW_IMAGE, 448u, crc, now_ms) == IOTDATA_NODE_CONTENT_OK, "it starts");
     (void)iotdata_node_content_insert_write(&rly->content, 0u, fixture, 224u, now_ms);
 
-    /* THREE IDS, IN ID ORDER: 001003 (offered, partly held), 68E001 (held and offered), 68E009
-       (held, undescribed). The scratch the insert is writing to does not appear -- a half-built
-       file is nobody's business. */
-    CHECK(iotdata_node_content_table_count(&rly->content, &rly->offers) == 3u, "three rows");
-    uint8_t row[IOTDATA_NODE_STATUS_CONTENT_ENTRY_SIZE];
+    /* THREE IDS: 001003 (offered, partly held), 68E001 (held and offered), 68E009 (held,
+       undescribed). The scratch the insert is writing to does not appear -- a half-built file is
+       nobody's business. The VOLUME is the one-glance version of all three. */
+    iotdata_node_status_content_t vol;
+    volume_of(rly, &vol);
+    CHECK(vol.objects == 3u, "three objects");
+    CHECK(vol.complete == 2u, "two of them whole, the third mid-pull");
+    CHECK(vol.manifests == 2u, "two of the three described");
+    CHECK(vol.chunks_held == 7u + 2u + 3u && vol.chunks_wanted == 14u + 2u + 3u, "and the aggregate pair says seven of the fourteen are still to come");
+    CHECK(vol.bytes_held == 224u + 64u + 96u, "with the bytes of all three on the disk");
+    /* WHAT IT WAS TOLD, not a guess: only the application knows whether its directory survives a
+       power cycle, and this harness declares that it does (setup() passes true). */
+    CHECK(vol.persistent, "and says what it was told about surviving a power cycle");
 
-    CHECK(iotdata_node_content_table_row(&rly->content, &rly->offers, 0, row, now_ms), "row 0");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == GW_IMAGE, "the gateway's image");
-    CHECK(row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_FETCHING, "being fetched");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 7u && iotdata_node_entry_get_u16(row, 7) == 14u, "seven of fourteen chunks");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == 600u, "against an offer with ten hours on it");
+    /* AND EACH OBJECT, FROM THE INVENTORY, which is where a per-object question goes now. */
+    iotdata_content_inventory_item_t it;
+    CHECK(item_of(rly, GW_IMAGE, &it), "the gateway's image");
+    CHECK(it.state == IOTDATA_CONTENT_STATE_FETCHING && it.held == 224u && it.size == 448u, "being fetched, 224 of 448 bytes");
+    CHECK(iotdata_node_content_manifest_remaining_m(iotdata_node_content_manifest_find(&rly->offers, GW_IMAGE), now_ms) == 600u, "against an offer with ten hours on it");
 
-    CHECK(iotdata_node_content_table_row(&rly->content, &rly->offers, 1, row, now_ms), "row 1");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == RLY_BLOB, "its own blob");
-    CHECK(row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING, "held whole");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 2u && iotdata_node_entry_get_u16(row, 7) == 2u, "two of two chunks");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == IOTDATA_CONTENT_EXPIRY_INDEFINITE, "offered indefinitely");
+    CHECK(item_of(rly, RLY_BLOB, &it), "its own blob");
+    CHECK(it.state == IOTDATA_CONTENT_STATE_HOLDING && it.held == 64u && it.size == 64u, "held whole");
+    CHECK(iotdata_node_content_manifest_find(&rly->offers, RLY_BLOB)->expiry_m == IOTDATA_CONTENT_EXPIRY_INDEFINITE, "offered indefinitely");
 
-    CHECK(iotdata_node_content_table_row(&rly->content, &rly->offers, 2, row, now_ms), "row 2");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == 0x68E009u, "and the stray");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 3u, "three chunks of it held");
-    CHECK(iotdata_node_entry_get_u16(row, 7) == 0u, "described by nothing, which is what 0 means");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == 0u, "and so no expiry to report");
+    CHECK(item_of(rly, 0x68E009u, &it), "and the stray");
+    CHECK(it.held == 96u, "96 bytes of it held");
+    CHECK((it.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) == 0u, "described by nothing, which is one bit rather than a zero that means two things");
+    CHECK(iotdata_node_content_manifest_find(&rly->offers, 0x68E009u) == NULL, "and so there is no expiry anywhere to report");
 
-    /* A SENSOR THAT HAS ONLY BEEN TOLD. One row, nothing held -- and this is the row that proves
-       an advertisement arrived, which is the whole of the first bring-up step. */
-    CHECK(iotdata_node_content_table_count(&node[2].content, &node[2].offers) == 1u, "sensor1 has one row");
-    CHECK(iotdata_node_content_table_row(&node[2].content, &node[2].offers, 0, row, now_ms), "and it builds");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == GW_IMAGE && iotdata_node_entry_get_u16(row, 5) == 0u && iotdata_node_entry_get_u16(row, 7) == 14u, "an object it knows the size of and has none of");
+    /* A SENSOR THAT HAS ONLY BEEN TOLD. One object, nothing held -- and this is what proves an
+       advertisement arrived, which is the whole of the first bring-up step. */
+    volume_of(&node[2], &vol);
+    CHECK(vol.objects == 1u && vol.complete == 0u && vol.manifests == 1u, "sensor1 knows of one object, has none of it, and was told about it");
+    CHECK(vol.chunks_held == 0u && vol.chunks_wanted == 14u, "fourteen chunks wanted and none held, which is an advertisement that landed");
+    CHECK(item_of(&node[2], GW_IMAGE, &it), "and the inventory names it");
+    CHECK(it.held == 0u && it.size == 14u * 32u, "an object it knows the size of and has none of");
 
     /* THE SAME PICTURE IN WORDS, so an operator at a console and a manager over MQTT are looking
        at one thing described one way. */

@@ -123,6 +123,42 @@ static void test_console(void) {
     c = argv_find(&a, &used, 2, "stat", "mesh");
     CHECK(c != NULL && a.scope_status == IOTDATA_NODE_STATUS_SCOPE_MESH, "`stat mesh` scopes the status");
 
+    /* CONTENT'S SCOPE AND ITS SELECTION, positionally (NOTES_CONTENT §15). The id goes AFTER the
+       scope because the wire puts it there -- the selection is [scope][id:u24] -- so naming an
+       object without a scope is not a shorthand this could accept. */
+    c = argv_find(&a, &used, 1, "cont");
+    CHECK(c != NULL && a.scope_content == IOTDATA_NODE_CONTENT_SCOPE_ITEMS && a.content == 0u, "`cont` alone is the unqualified question: everything held");
+    c = argv_find(&a, &used, 2, "cont", "manifests");
+    CHECK(c != NULL && a.scope_content == IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, "`cont manifests` asks the other scope");
+    c = argv_find(&a, &used, 2, "cont", "content");
+    CHECK(c != NULL && a.scope_content == IOTDATA_NODE_CONTENT_SCOPE_ITEMS, "and `content` is accepted for `items`, because that is the question out loud");
+    c = argv_find(&a, &used, 3, "cont", "manifests", "1a2b3c");
+    CHECK(c != NULL && a.scope_content == IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS && a.content == 0x1a2b3cu && a.contents_count == 1u, "and one object within a scope");
+    CHECK(argv_find(&a, &used, 2, "cont", "1a2b3c") == NULL, "an id with no scope does not parse: the scope is what positions it");
+    CHECK(argv_find(&a, &used, 2, "cont", "sideways") == NULL, "nor does a scope that is not a scope -- a lenient resolver would have made it `items`");
+
+    /* A SET, ONE WORD PER ID (§15 step 3). `content` stays the FIRST of them, exactly as `target`
+       is the first of `targets`, so every command that wants one id reads what it always read. */
+    c = argv_find(&a, &used, 4, "cont", "items", "1a2b3c", "4d5e6f");
+    CHECK(c != NULL && a.contents_count == 2u && a.contents[0] == 0x1a2b3cu && a.contents[1] == 0x4d5e6fu, "two ids is a set of two");
+    CHECK(c != NULL && a.content == a.contents[0], "and `content` is the first of them");
+    c = argv_find(&a, &used, 3, "cont", "items", "0");
+    CHECK(c != NULL && a.contents_count == 0u, "a ZERO names nothing, so it asks the unqualified question rather than one about nothing");
+    CHECK(argv_find(&a, &used, 4, "cont", "items", "1a2b3c", "sideways") == NULL, "one bad id rejects the whole selection: a subset is a different question");
+    {
+        /* MORE THAN FIT IS REFUSED, not truncated -- a selection cut down to size would be answered
+           in full, and the answer would describe a question nobody asked. */
+        char *many[2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1];
+        many[0] = (char *)(uintptr_t) "cont";
+        many[1] = (char *)(uintptr_t) "items";
+        for (size_t i = 0; i < (size_t)IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1u; i++)
+            many[2 + i] = (char *)(uintptr_t) "1a2b3c";
+        iotdata_node_control_args_t ma;
+        CHECK(iotdata_node_control_from_argv(2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX, many, &ma, NULL) != NULL && ma.contents_count == IOTDATA_NODE_CONTROL_CONTENTS_MAX,
+              "as many ids as fit parse");
+        CHECK(iotdata_node_control_from_argv(2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1, many, &ma, NULL) == NULL, "and one more does not parse at all");
+    }
+
     /* the trap in longest-match: `mesh peers` IS a command (the request), so a mistyped or legacy
        removal must not quietly resolve to it with the two words dropped on the floor */
     CHECK(argv_find(&a, &used, 4, "mesh", "peers", "remove", "0x537") == NULL, "words that cannot belong to the name reject it");
@@ -251,6 +287,15 @@ static void test_media_agree(void) {
         { "{\"cmd\":\"content-advertise\",\"content\":\"1a2b3c\"}", 3, { "content", "advertise", "1a2b3c" } },
         { "{\"cmd\":\"content-revoke\",\"content\":\"1a2b3c\"}", 3, { "content", "revoke", "1a2b3c" } },
         { "{\"cmd\":\"content-manifests\"}", 2, { "content", "manifests" } },
+        /* §15's two scopes, through both media: `cont manifests` asks a node OVER THE AIR what it
+           offers, where `content manifests` above prints to the node's own console. */
+        { "{\"cmd\":\"cont\",\"scope\":\"manifests\"}", 2, { "cont", "manifests" } },
+        { "{\"cmd\":\"cont\",\"scope\":\"items\",\"content\":\"1a2b3c\"}", 3, { "cont", "items", "1a2b3c" } },
+        /* A SET: an ARRAY in JSON, a word per id at a console -- the two spellings `target` already
+           has, and one object must not have to be written as a list of one. */
+        { "{\"cmd\":\"cont\",\"scope\":\"items\",\"content\":[\"1a2b3c\",\"4d5e6f\"]}", 4, { "cont", "items", "1a2b3c", "4d5e6f" } },
+        { "{\"cmd\":\"cont\",\"scope\":\"manifests\",\"content\":[\"1a2b3c\"]}", 3, { "cont", "manifests", "1a2b3c" } },
+        { "{\"cmd\":\"cont\"}", 1, { "cont" } },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         cJSON *const root = cJSON_Parse(cases[i].json);
@@ -281,6 +326,55 @@ static void test_media_agree(void) {
 #else
     printf("  (skipped: built without JSON, so there is only one medium here)\n");
 #endif
+}
+
+/* WHAT A CONTENT REQUEST ACTUALLY PUTS ON THE AIR, because the selection is positional and the
+   one thing that can go wrong is silent: a dropped leading zero slides every id a byte left and
+   the node reads the first third of the first one as a scope. */
+static void test_content_request_bytes(void) {
+    printf("a CONTENT request carries [scope][id...], and the zero scope is not dropped when an id follows\n");
+    const iotdata_node_control_command_t *const c = iotdata_node_control_find("cont");
+    CHECK(c != NULL, "`cont` is in the table");
+    if (c == NULL)
+        return;
+
+    struct {
+        uint8_t scope;
+        uint8_t ids_n;
+        uint32_t ids[3];
+        uint8_t vlen;
+        uint8_t want[11];
+        const char *why;
+    } cases[] = {
+        { IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0u, { 0u }, 1u, { IOTDATA_NODE_TLV_CONTENT }, "no scope, no id: the subject alone, which the seam reads as everything" },
+        { IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 0u, { 0u }, 2u, { IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS }, "a scope and no id" },
+        { IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 1u, { 0x1a2b3cu }, 5u, { IOTDATA_NODE_TLV_CONTENT, 0x00u, 0x1au, 0x2bu, 0x3cu }, "AND THE ZERO SCOPE GOES, because the id's meaning is its position" },
+        { IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 1u, { 0x1a2b3cu }, 5u, { IOTDATA_NODE_TLV_CONTENT, 0x01u, 0x1au, 0x2bu, 0x3cu }, "one manifest, by id" },
+        /* A SET IS THE SAME BYTES, REPEATED, with no count and no separator: the length says how
+           many, which is the one arithmetic that cannot disagree with the payload. */
+        { IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 2u, { 0x1a2b3cu, 0x4d5e6fu }, 8u, { IOTDATA_NODE_TLV_CONTENT, 0x00u, 0x1au, 0x2bu, 0x3cu, 0x4du, 0x5eu, 0x6fu }, "two ids, back to back, in the order given" },
+        { IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 3u, { 0x1a2b3cu, 0x4d5e6fu, 0x001005u }, 11u,
+          { IOTDATA_NODE_TLV_CONTENT, 0x01u, 0x1au, 0x2bu, 0x3cu, 0x4du, 0x5eu, 0x6fu, 0x00u, 0x10u, 0x05u }, "and three in the other scope" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        iotdata_node_control_args_t a = { 0 };
+        a.target = IOTDATA_STATION_BROADCAST;
+        a.scope_content = cases[i].scope;
+        a.contents_count = cases[i].ids_n;
+        for (uint8_t k = 0; k < cases[i].ids_n; k++)
+            a.contents[k] = cases[i].ids[k];
+        a.content = a.contents[0];
+        uint8_t buf[IOTDATA_NODE_CONTROL_BUILD_MAX];
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, sizeof(buf));
+        CHECK(iotdata_node_control_build(&kv, c, &a) && !kv.overflow, "it builds");
+        size_t cur = 0;
+        uint8_t key = 0, vlen = 0;
+        const uint8_t *val = NULL;
+        CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen), "one pair");
+        CHECK(key == IOTDATA_NODE_CONTROL_REQUEST, "and it is a REQUEST, not a command: a read is not a verb");
+        CHECK(vlen == cases[i].vlen && val != NULL && memcmp(val, cases[i].want, vlen) == 0, cases[i].why);
+    }
 }
 
 static void test_report(void) {
@@ -336,6 +430,7 @@ int main(void) {
     test_console();
     test_every_command_builds();
     test_media_agree();
+    test_content_request_bytes();
     test_report();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

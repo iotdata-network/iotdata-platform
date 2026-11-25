@@ -45,6 +45,7 @@
 #include "d_module_filestore.h" /* the seam: content.h is written against it */
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
+#include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
 #include "iotdata_node_content_manifest.h" /* the offers half: content_control.h speaks it too */
 #include "d_module_otaslot.h"
 #include "iotdata_node_content_ota.h"

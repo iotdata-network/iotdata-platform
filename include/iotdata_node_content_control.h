@@ -450,6 +450,13 @@ static inline iotdata_node_control_result_t iotdata_node_content_control(const u
            and the one thing an operator must not be told, since the id was right and the bytes are
            what moved. A system test found this by being unable to tell the two apart. */
         const uint32_t stale_before = _iotdata_node_content_control_offers->stat_stale;
+        /* AN OPERATOR ASKING IS THE RESET. The cadence stops saying an offer after
+           IOTDATA_NODE_CONTENT_READVERTISE_MAX statements -- the audience's battery, not our
+           airtime -- and this is the way back in: somebody asked, so the run starts again. It is
+           done BEFORE the advertise so that the origination below counts as the first of the new
+           run, and done unconditionally because an id with no row of ours fails in advertise()
+           anyway, with a reason this would only duplicate. */
+        (void)iotdata_node_content_manifest_retell(_iotdata_node_content_control_offers, id);
         const size_t n = iotdata_node_content_manifest_advertise(_iotdata_node_content_control_offers, c, id, val, sizeof(val), now_ms);
         if (n == 0u) {
             /* THREE REASONS, AND THEY WANT DIFFERENT THINGS DOING. Only the advertiser originates,

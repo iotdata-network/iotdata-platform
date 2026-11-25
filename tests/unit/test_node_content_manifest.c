@@ -32,6 +32,8 @@
 #include "iotdata_node.h"
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
+#include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
+#include "iotdata_node_status.h"   /* and the volume summary fills a STATUS group (§15 step 4) */
 #include "iotdata_node_content_manifest.h"
 
 static int fails = 0;
@@ -651,6 +653,64 @@ static void test_what_is_due_to_be_said_again(void) {
     CHECK(iotdata_node_content_manifest_due(&offers, 1000u + cadence_ms * 10u) == 0u, "is never due, however long it sits");
 }
 
+/* THE CAP THAT IS ABOUT SOMEBODY ELSE'S BATTERY, which is what makes it unlike the other three:
+   those bound what an errant advertiser can do to THIS node, and this bounds what a CORRECT
+   advertiser does to a sleepy audience. Seen on the bench 2026-11-25 -- a duty-cycled sensor handed
+   the same offer in window after window for days, every one of them a wake and a decode that
+   changed nothing. */
+static void test_the_cadence_stops_saying_an_offer_nobody_took(void) {
+    printf("\nan offer is said a bounded number of times, and an operator can always ask again\n");
+    setup();
+    (void)put_file(ID_A, 448u, 0x10u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "img", 0u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored");
+
+    uint8_t frame[128];
+    const uint32_t cadence_ms = (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u;
+    uint32_t now = 1000u;
+    /* SAID ITS FULL ALLOWANCE, on the cadence, exactly as a gateway would */
+    for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_CONTENT_READVERTISE_MAX; i++) {
+        CHECK(iotdata_node_content_manifest_due(&offers, now) == ID_A, "due");
+        CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, frame, sizeof(frame), now) > 0u, "and said");
+        now += cadence_ms;
+    }
+    CHECK(offers.stat_advertised == (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX, "every one of them went");
+    CHECK(offers.stat_toldEnough == 1u, "and crossing the cap is counted ONCE, which is what makes a quiet fleet visible");
+
+    /* AND THEN IT GOES QUIET, however long it sits -- which is the point: a sensor that has already
+       decided about this offer stops being asked to decide again twice a day for a fortnight. */
+    CHECK(iotdata_node_content_manifest_due(&offers, now) == 0u, "the cadence stops offering it");
+    CHECK(iotdata_node_content_manifest_due(&offers, now + cadence_ms * 30u) == 0u, "and a month later it is still quiet");
+
+    /* THE OFFER STILL STANDS, which is the distinction the whole design rests on: going quiet is
+       not a revocation, nothing on the wire said anything, and a node that asks still gets served. */
+    const iotdata_node_content_manifest_t *const row = iotdata_node_content_manifest_find(&offers, ID_A);
+    CHECK(row != NULL && row->id == ID_A, "the row is still there");
+    CHECK(iotdata_node_content_manifest_verify(&offers, &content, ID_A) == IOTDATA_NODE_CONTENT_OK, "and the bytes under it are still what it describes");
+
+    /* AN OPERATOR ASKING IS THE WAY BACK IN. retell() clears the count and nothing else -- no
+       generation, no frame -- and the advertise that follows is the first of a new run. */
+    CHECK(iotdata_node_content_manifest_retell(&offers, ID_A), "an operator asks for it again");
+    CHECK(iotdata_node_content_manifest_due(&offers, now) == ID_A, "and it is due at once");
+    CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, frame, sizeof(frame), now) > 0u, "said");
+    CHECK(iotdata_node_content_manifest_due(&offers, now) == 0u, "which spends one of the new run rather than being free");
+    CHECK(!iotdata_node_content_manifest_retell(&offers, 0x00BEEFu), "and an id we hold no offer for cannot be re-told");
+
+    /* RE-DESCRIBING IT RESETS THE COUNT TOO, without going through retell(): a new description is a
+       new statement of a new thing, not a repeat of the old one. (The FLOOR is untouched by this --
+       the test above pins that -- so the two caps stay independent.) */
+    setup();
+    (void)put_file(ID_A, 448u, 0x10u);
+    now = 1000u;
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "img", 0u, 600u, ID_SIG, now) == IOTDATA_NODE_CONTENT_OK, "authored");
+    for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_CONTENT_READVERTISE_MAX; i++) {
+        (void)iotdata_node_content_manifest_advertise(&offers, &content, ID_A, frame, sizeof(frame), now);
+        now += cadence_ms;
+    }
+    CHECK(iotdata_node_content_manifest_due(&offers, now) == 0u, "said its fill");
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "img-0.9.12", 0u, 600u, ID_SIG, now) == IOTDATA_NODE_CONTENT_OK, "described again");
+    CHECK(iotdata_node_content_manifest_due(&offers, now) == ID_A, "and the new description is said from the top");
+}
+
 /* THE SAFETY CAPS. §8 is explicit that the protocol has no authenticity -- "anyone can advertise a
    content-id and serve garbage" -- so every one of these is about what an INCORRECT advertiser
    cannot be allowed to do to this node, and not one of them is needed to make a correct one work. */
@@ -741,12 +801,36 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
 #endif
 }
 
-/* The 13-byte STATUS row is how a manager sees any of this over the air, and it is the whole of the
-   observability for the bring-up: an advertisement that landed shows up as an offer with nothing
-   held, which is exactly the state that proves the frame arrived. */
-static void test_the_status_table_spans_both_sources(void) {
-    printf("\nthe status table is the union of what is held and what is offered, in id order\n");
+/* THE SELECTION AS IT TRAVELS. The builder takes the REQUEST's bytes verbatim -- `[scope][id:u24]*`
+   -- rather than the (scope, one id) pair its first version took, so these tests state a selection
+   as the bytes it arrives as. Each macro expands to BOTH arguments, the pointer and the length,
+   because they are one thing: a selection whose length disagreed with its bytes is not a case worth
+   making convenient to write. */
+#define SEL_U24(x) (uint8_t)((x) >> 16), (uint8_t)((x) >> 8), (uint8_t)(x)
+#define SEL_NONE NULL, 0u
+#define SEL_ALL(scope) (const uint8_t[]){ (uint8_t)(scope) }, 1u
+#define SEL_ONE(scope, a) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a) }, 4u
+#define SEL_TWO(scope, a, b) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b) }, 7u
+#define SEL_THREE(scope, a, b, c) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b), SEL_U24(c) }, 10u
+
+/* THE VOLUME, which is what STATUS carries about content now that the 13-byte row per object has
+   gone (§15 step 4). It is the SUM OF THE ITEMS SCOPE object for object, so these assertions are
+   deliberately the aggregate of the inventory test's three cases below -- a file nobody describes,
+   an offer nothing arrived of, and one of each. If the two ever disagree, one of them is lying. */
+static void test_the_status_volume_is_the_sum_of_the_inventory(void) {
+    printf("\nthe status volume: how much is here, how much is moving, and not one object named\n");
     setup();
+
+    iotdata_node_status_content_t v;
+    iotdata_node_content_summary(&content, &offers, &v, 1000u);
+    /* AN EMPTY STORE REPORTS ZEROS AND IS PRESENT, because zero objects is a fact and silence is
+       not -- the same distinction the inventory makes between an empty answer and a refusal. */
+    CHECK(v.present, "a node with a store says so before it has anything in it");
+    CHECK(v.objects == 0u && v.complete == 0u && v.manifests == 0u, "and reports nothing held and nothing offered");
+    CHECK(v.chunks_held == 0u && v.chunks_wanted == 0u, "with no work outstanding");
+    CHECK(v.idle_avg_s == 0u, "and no average to take");
+    CHECK(v.persistent, "this store was declared persistent");
+    CHECK(v.has_space, "and the RAM backend can say how much room is left");
 
     /* one file with no offer, one offer with no file, one of each */
     (void)put_file(0x001005u, 448u, 0x10u);
@@ -757,40 +841,362 @@ static void test_the_status_table_spans_both_sources(void) {
     const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard about one we hold nothing of");
 
-    CHECK(iotdata_node_content_table_count(&content, &offers) == 3u, "three ids between the two sources");
+    iotdata_node_content_summary(&content, &offers, &v, 2000u);
+    CHECK(v.objects == 3u, "three objects between the two sources -- the items scope's own population");
+    CHECK(v.complete == 2u, "two of them whole: the third is an offer nothing arrived of");
+    /* THE OFFERS TABLE'S SIZE IS A DIFFERENT NUMBER, and that is the store/manifest line itself:
+       one object here is described by nobody, and one description describes nothing that is here. */
+    CHECK(v.manifests == 2u, "and two descriptions, which is neither the objects nor a subset of them");
+    CHECK(v.bytes_held == 448u + 64u, "BYTES for the volume question: exactly what is on the disk");
 
-    uint8_t row[IOTDATA_NODE_STATUS_CONTENT_ENTRY_SIZE];
-    /* IN ID ORDER, so an index means the same thing twice running: 001002, 001005, 601009 -- two
-       of ours and one of theirs, which is what "both sources" means here. */
-    CHECK(iotdata_node_content_table_row(&content, &offers, 0, row, 2000u), "row 0");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == 0x001002u, "the lowest id first");
-    CHECK(row[3] == IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING, "complete, so it can be served");
-    CHECK((row[4] & IOTDATA_NODE_STATUS_CONTENT_FLAG_PERSISTENT) != 0u, "and this store was declared persistent");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 2u, "64 bytes is two chunks held");
-    CHECK(iotdata_node_entry_get_u16(row, 7) == 2u, "and the offer says two");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == 90u, "with its 90 minutes still showing a second in");
+    /* CHUNKS FOR THE PROGRESS QUESTION, because it is read by watching it climb and a chunk is what
+       a transfer moves. 448 bytes is 14 chunks with the last one short, 64 is two, and the offer we
+       hold nothing of wants 14 more. */
+    CHECK(v.chunks_held == 16u, "sixteen chunks held");
+    CHECK(v.chunks_wanted == 30u, "thirty wanted, so fourteen of them are outstanding");
+    CHECK(v.chunks_held < v.chunks_wanted, "which is what says this node is not finished, without naming the object");
 
-    CHECK(iotdata_node_content_table_row(&content, &offers, 1, row, 2000u), "row 1");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == 0x001005u, "then the next");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 14u, "448 bytes is 14 chunks, the last one short");
-    CHECK(iotdata_node_entry_get_u16(row, 7) == 0u, "NO MANIFEST SEEN, which is what 0 means here");
-    CHECK(iotdata_node_entry_get_u16(row, 9) == 0u, "and no expiry to report");
+    /* THE MEAN, over the same three: the two settled files report 0 and the offer reports the
+       second since it was stated. */
+    CHECK(v.idle_avg_s == 0u, "a second spread over three objects averages to none of them being stale");
 
-    CHECK(iotdata_node_content_table_row(&content, &offers, 2, row, 2000u), "row 2");
-    CHECK(iotdata_node_entry_get_u24(row, 0) == 0x601009u, "and the offer we hold nothing of");
-    CHECK(iotdata_node_entry_get_u16(row, 5) == 0u, "nothing held");
-    CHECK(iotdata_node_entry_get_u16(row, 7) == 14u, "but we know how big it should be");
-    /* CLAMPED, because we only HEARD this one: §3 lets an advertiser say indefinite and this node
-       will honour it for as long as it is willing to honour one, after which the advertiser keeps
-       it alive by saying so again. See THE SAFETY CAPS. */
-    CHECK(iotdata_node_entry_get_u16(row, 9) == IOTDATA_NODE_CONTENT_EXPIRY_MAX_M, "and that the offer stands, for as long as we will honour one");
-    CHECK(iotdata_node_entry_get_u16(row, 11) == 1u, "a second since we were told, which is what shows a stall");
+    iotdata_node_content_summary(&content, &offers, &v, 1000u + 300u * 1000u);
+    CHECK(v.idle_avg_s == 100u, "five minutes after the offer landed, the average is a third of it");
 
-    CHECK(!iotdata_node_content_table_row(&content, &offers, 3, row, 2000u), "and there is no fourth row");
-
-    /* A SCRATCH FILE IS NOBODY'S BUSINESS: a half-built upload is not content and does not appear. */
+    /* A SCRATCH FILE IS NOBODY'S BUSINESS, in the volume as in the listing: a half-built upload is
+       not content, and counting its bytes would make a store look fuller than it is to a manager
+       who then cannot find the object. */
     CHECK(backend->create(backend->ctx, 0x000001u, 32u), "a scratch file exists");
-    CHECK(iotdata_node_content_table_count(&content, &offers) == 3u, "and is not in the table");
+    iotdata_node_content_summary(&content, &offers, &v, 2000u);
+    CHECK(v.objects == 3u, "and is in neither the count");
+    CHECK(v.bytes_held == 448u + 64u, "nor the bytes");
+
+    /* AND IT IS THE SUM OF THE ITEMS SCOPE, asserted rather than assumed -- the one property that
+       keeps a manager watching the aggregate and an operator asking about one object from reading
+       two different sets of numbers. The status row this replaced was a second opinion and did
+       differ: it took a size strictly from the offer, so 001005 reported nothing. */
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    const int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), NULL, 2000u);
+    CHECK(len > 0, "the items scope answers");
+    uint32_t held_sum = 0u, chunks_sum = 0u, wanted_sum = 0u;
+    uint8_t complete_sum = 0u;
+    iotdata_content_inventory_item_t e;
+    for (uint8_t i = 0; iotdata_content_inventory_item_parse(buf, (size_t)len, i, &e); i++) {
+        held_sum += e.held;
+        chunks_sum += (e.size > 0u && e.held == e.size) ? iotdata_content_chunks_for(e.size) : (e.held / (uint32_t)IOTDATA_CONTENT_CHUNK_BYTES);
+        wanted_sum += iotdata_content_chunks_for(e.size);
+        if (e.state == IOTDATA_CONTENT_STATE_HOLDING)
+            complete_sum++;
+    }
+    CHECK(iotdata_content_inventory_item_count((size_t)len) == v.objects, "as many entries as the summary counted objects");
+    CHECK(held_sum == v.bytes_held, "and their bytes add up to its bytes");
+    CHECK(chunks_sum == v.chunks_held && wanted_sum == v.chunks_wanted, "and their chunks to its chunks");
+    CHECK(complete_sum == v.complete, "and their states to its complete count");
+}
+
+/* ============================================================================================
+   THE CONTENT INVENTORY (NOTES_CONTENT §15). The same two sources as the status table above, as
+   CONTENT's own answer -- and the point of having both for a while is that the differences are
+   deliberate rather than accidental. This asserts each one, so that retiring the status row later
+   is a deletion and not a redesign.
+   ============================================================================================ */
+
+static void test_the_inventory_is_the_store_not_the_offers(void) {
+    printf("\nthe content inventory: bytes, not chunks; held without an offer; no expiry\n");
+    setup();
+
+    /* the same three cases the status table has: a file nobody described, one of each, an offer
+       whose bytes never arrived */
+    (void)put_file(0x001005u, 448u, 0x10u);
+    (void)put_file(0x001002u, 64u, 0x20u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001002u, "both", 0u, 90u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored over one of them");
+    uint8_t frame[64];
+    const iotdata_content_manifest_t w = { .id = 0x601009u, .size = 448u, .hash = 9u, .sig_id = 0u, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE };
+    const size_t fn = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, fn, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard about one we hold nothing of");
+
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    iotdata_node_partial_t p = { 0 };
+    int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), &p, 2000u);
+    CHECK(len > 0, "the items scope answers");
+    CHECK(iotdata_content_inventory_item_count((size_t)len) == 3u, "three entries between the two sources");
+
+    uint8_t kind = 0xFF, tag = 0xFF;
+    uint32_t hid = 0xFFFFFFu;
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
+    CHECK(kind == IOTDATA_CONTENT_INVENTORY, "sub-kind INVENTORY");
+    CHECK(tag == IOTDATA_NODE_CONTENT_SCOPE_ITEMS, "the TAG is the scope, so a reader knows the question");
+    CHECK(hid == IOTDATA_CONTENT_INVENTORY_ALL, "and the header id is the SELECTION: 0 is all of them");
+
+    iotdata_content_inventory_item_t e;
+    /* IN ID ORDER, the status table's property and the one paging needs */
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "entry 0");
+    CHECK(e.id == 0x001002u, "the lowest id first");
+    CHECK(e.state == IOTDATA_CONTENT_STATE_HOLDING, "complete, so it can be served");
+    CHECK(e.size == 64u && e.held == 64u, "BYTES, not chunks: 64 of 64");
+    CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) != 0u, "and a manifest describes it");
+    CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_PERSISTENT) != 0u, "this store was declared persistent");
+
+    /* THE DIFFERENCE THAT MATTERS MOST. The status row reports chunks_total 0 for this one --
+       strictly the offer's number, and nothing offered it -- so a manager could not tell how big a
+       cabled file is. The store has always known. */
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 1, &e), "entry 1");
+    CHECK(e.id == 0x001005u, "then the next");
+    CHECK(e.size == 448u && e.held == 448u, "448 bytes exactly -- the status row could only say 14 chunks, which is 448..479");
+    CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) == 0u, "NOTHING DESCRIBES IT: put here by cable, and the superset is why items is its own scope");
+    CHECK(e.state == IOTDATA_CONTENT_STATE_HOLDING, "and it is complete, which the store alone decided");
+
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 2, &e), "entry 2");
+    CHECK(e.id == 0x601009u, "and the offer we hold nothing of");
+    CHECK(e.held == 0u, "nothing held");
+    CHECK(e.size == 448u, "but the manifest said how big, and with no store number that is the fallback");
+    CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) != 0u, "described and not held, which is the other half of the superset");
+    CHECK(e.since_s == 1u, "a second since we were told, which is what shows a stall");
+
+    CHECK(!iotdata_content_inventory_item_parse(buf, (size_t)len, 3, &e), "and there is no fourth entry");
+    CHECK(!p.more, "three fitted, so nothing remains");
+
+    /* A SCRATCH FILE IS NOBODY'S BUSINESS, as in the table: a half-built upload is not content. */
+    CHECK(backend->create(backend->ctx, 0x000001u, 32u), "a scratch file exists");
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), NULL, 2000u);
+    CHECK(iotdata_content_inventory_item_count((size_t)len) == 3u, "and does not appear");
+}
+
+static void test_the_inventory_selects_pages_and_refuses(void) {
+    printf("\nthe inventory: one id by selection, paging by position, and a scope it will not fake\n");
+    setup();
+    (void)put_file(0x001002u, 64u, 0x20u);
+    (void)put_file(0x001005u, 448u, 0x10u);
+    (void)put_file(0x001008u, 96u, 0x30u);
+
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    iotdata_content_inventory_item_t e;
+
+    /* SELECTION: the header's own id field, which needed no new mechanism because §4 makes
+       0x000xxx unassignable and 0 was therefore never available to mean an object. */
+    int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u), NULL, 2000u);
+    CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 1u, "one id selected, one entry");
+    uint32_t hid = 0;
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "and the header names which one");
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "the entry is the one asked for");
+
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x00BEEFu), NULL, 2000u);
+    CHECK(len == (int)IOTDATA_CONTENT_HEADER_SIZE, "an id we do not have is a HEADER AND NO ENTRIES -- an answer, not a refusal");
+
+    /* PAGING BY POSITION: a value with room for one entry walks the three in id order. */
+    const size_t room = (size_t)IOTDATA_CONTENT_HEADER_SIZE + (size_t)IOTDATA_CONTENT_INVENTORY_ITEM_SIZE;
+    iotdata_node_partial_t p = { 0 };
+    uint32_t seen[3] = { 0 };
+    for (int i = 0; i < 3; i++) {
+        len = iotdata_node_content_inventory_build(&content, &offers, buf, room, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), &p, 2000u);
+        CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "one entry a page");
+        CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "it parses");
+        seen[i] = e.id;
+        CHECK(p.more == (i < 2), (i < 2) ? "and more remains" : "and the walk is done");
+        iotdata_node_partial_sent(&p);
+    }
+    CHECK(seen[0] == 0x001002u && seen[1] == 0x001005u && seen[2] == 0x001008u, "all three, in id order, none twice");
+
+    /* AN UNKNOWN SCOPE IS REFUSED, NOT ANSWERED EMPTY. An empty items answer means "I hold
+       nothing" and an empty manifests answer means "I offer nothing", both of them facts -- but an
+       empty answer to a question this build did not understand claims to have understood it. */
+    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_COUNT), NULL, 2000u) < 0,
+          "a scope beyond the two is refused rather than answered with a lie");
+    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(0x0Fu), NULL, 2000u) < 0, "and so is one at the tag's ceiling");
+    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, 2u, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), NULL, 2000u) < 0,
+          "and a value too small for even the header is refused");
+}
+
+/* THE MANIFESTS SCOPE (§15 step 2), and the two things it has to get right are not about content:
+   that a listing says what only a manifest can say, and that a listing is NOT an advertisement. */
+static void test_the_manifests_scope_lists_offers_without_offering_them(void) {
+    printf("\nthe manifests scope: what only a manifest can say, said without advertising it\n");
+    setup();
+
+    /* one of ours with a name and a signature stream, one heard from somebody else, and one object
+       held with nothing describing it at all */
+    (void)put_file(ID_SIG, 64u, 0x40u);
+    (void)put_file(ID_A, 448u, 0x10u);
+    (void)put_file(0x001005u, 96u, 0x50u); /* held, undescribed: the items scope's business, not this one */
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "sensor-esp32c3-0.9.11", IOTDATA_CONTENT_ENCODING(IOTDATA_CONTENT_TYPE_BINARY, IOTDATA_CONTENT_COMPRESS_NONE), 90u, ID_SIG, 1000u) ==
+              IOTDATA_NODE_CONTENT_OK,
+          "authored one of ours");
+    uint8_t frame[64];
+    const iotdata_content_manifest_t w = { .id = ID_T, .size = 448u, .hash = 0x1234u, .sig_id = ID_TSIG, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE, .name = "theirs" };
+    const size_t fn = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, fn, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard one of theirs");
+
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    iotdata_node_partial_t p = { 0 };
+    const uint8_t gen_before = iotdata_node_content_manifest_find(&offers, ID_A)->generation;
+
+    /* THIRTY MINUTES LATER, so that a stated expiry and a remaining one are different numbers. */
+    int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS), &p, 1000u + 30u * 60u * 1000u);
+    CHECK(len > 0, "the manifests scope answers");
+
+    uint8_t kind = 0xFF, tag = 0xFF;
+    uint32_t hid = 0xFFFFFFu;
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
+    CHECK(kind == IOTDATA_CONTENT_INVENTORY, "sub-kind INVENTORY, the same as the items scope");
+    CHECK(tag == IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, "and the TAG is what tells the two apart, before a byte of the body is read");
+    CHECK(hid == IOTDATA_CONTENT_INVENTORY_ALL, "all of them");
+
+    /* THE ENTRIES ARE WHOLE MANIFEST VALUES, nested -- so the walk is the library's own parse and
+       no second encoding of a manifest exists to disagree with the first. */
+    CHECK(iotdata_content_inventory_manifest_count(buf, (size_t)len) == 2u, "TWO entries, not three: the undescribed object is the items scope's business");
+
+    size_t cursor = 0;
+    iotdata_content_manifest_t m;
+    CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m), "entry 0");
+    CHECK(m.id == ID_A, "the lowest id first, as the items scope and the status table both order");
+    CHECK(strcmp(m.name, "sensor-esp32c3-0.9.11") == 0, "THE NAME, which is the whole reason this scope exists -- no store record can carry one");
+    CHECK(m.size == 448u && m.sig_id == ID_SIG, "the exact on-air size and the signature stream");
+    CHECK(m.encoding == IOTDATA_CONTENT_ENCODING(IOTDATA_CONTENT_TYPE_BINARY, IOTDATA_CONTENT_COMPRESS_NONE), "and the encoding");
+    CHECK(m.hash != 0u, "and the gross hash the store computed when it was authored");
+    CHECK(m.expiry_m == 60u, "THE EXPIRY IS WHAT IS LEFT: 90 minutes stated, 30 gone, 60 reported (§13's form)");
+    CHECK(m.generation == gen_before, "and the generation is UNCHANGED: a listing is not an origination");
+
+    CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m), "entry 1");
+    CHECK(m.id == ID_T && strcmp(m.name, "theirs") == 0, "the heard offer is listed too -- an offer is a statement, and this is a list of statements");
+    /* AND IT REPORTS WHAT THIS NODE IS HONOURING, not what the advertiser claimed: an arriving
+       indefinite expiry is capped on the way in, so the listing counts down from the cap. Which is
+       the right answer for a listing -- a manager is asking what is true here. */
+    CHECK(m.expiry_m == (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M - 30u, "a heard indefinite offer was capped on arrival, and the listing counts down from the cap");
+    /* NO `local` FIELD, AND NONE NEEDED: §4 puts the originator in the id's top twelve bits. */
+    CHECK((uint16_t)(m.id >> 12) != MY_STATION, "whose it is comes off the id, which is why no flag carries it");
+
+    CHECK(!iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m), "and there is no third");
+    CHECK(!p.more, "both fitted");
+
+    /* A LISTING IS NOT AN ADVERTISEMENT, and this is the assertion that says so. Listing five more
+       times must not spend five of the generation's sixteen values, nor restamp the offer: the
+       first would wrap onto a value relays still remember, and the second would move an expiry a
+       holder is counting on. */
+    for (int i = 0; i < 5; i++)
+        (void)iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS), NULL, 1000u + 30u * 60u * 1000u);
+    const iotdata_node_content_manifest_t *const row = iotdata_node_content_manifest_find(&offers, ID_A);
+    CHECK(row->generation == gen_before, "six listings, no generation spent");
+    CHECK(row->stated_ms == 1000u, "and the offer is still stated from when it was stated");
+    CHECK(offers.stat_advertised == 0u, "nothing was advertised, which is the counter that would have noticed");
+
+    /* AND AN ADVERTISEMENT STILL IS ONE, so the two paths have not been conflated the other way. */
+    CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, buf, sizeof(buf), 1000u + 30u * 60u * 1000u) > 0u, "advertising still works");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_A)->generation != gen_before, "and THAT bumps the generation");
+
+    /* SELECTION AND PAGING, the same mechanisms as the items scope because they are in the header
+       and the cursor rather than in either entry shape. */
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, ID_T), NULL, 2000u);
+    CHECK(len > 0 && iotdata_content_inventory_manifest_count(buf, (size_t)len) == 1u, "one id selected, one entry");
+    cursor = 0;
+    CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m) && m.id == ID_T, "and it is the one asked for");
+
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 0x001005u), NULL, 2000u);
+    CHECK(len == (int)IOTDATA_CONTENT_HEADER_SIZE, "an id we HOLD but do not describe is a header and no entries -- an answer, and the honest one");
+
+    /* A VALUE WITH ROOM FOR ONE: a manifest is never truncated to fit, so "it did not fit" ends the
+       page rather than clipping an entry, and the cursor comes back pointing at it. */
+    p = (iotdata_node_partial_t){ 0 };
+    const size_t room = (size_t)IOTDATA_CONTENT_HEADER_SIZE + (size_t)IOTDATA_CONTENT_MANIFEST_SIZE + strlen("sensor-esp32c3-0.9.11");
+    uint32_t seen[2] = { 0 };
+    for (int i = 0; i < 2; i++) {
+        len = iotdata_node_content_inventory_build(&content, &offers, buf, room, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS), &p, 2000u);
+        CHECK(len > 0 && iotdata_content_inventory_manifest_count(buf, (size_t)len) == 1u, "one entry a page");
+        cursor = 0;
+        CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m), "it parses");
+        seen[i] = m.id;
+        CHECK(p.more == (i < 1), (i < 1) ? "and more remains" : "and the walk is done");
+        iotdata_node_partial_sent(&p);
+    }
+    CHECK(seen[0] == ID_A && seen[1] == ID_T, "both, in id order, neither twice");
+}
+
+/* A SET (§15 step 3). One id was always answerable because three bytes in the header could name
+   it; a set is the case where they cannot, and the whole of what had to be decided is what the
+   header then says instead. Everything else -- the gather, the order, the paging, both entry
+   shapes -- is the same machinery, which is the point. */
+static void test_the_inventory_answers_a_set_without_claiming_it_is_everything(void) {
+    printf("\nthe inventory: a set of ids, and a header that does not call it everything\n");
+    setup();
+    (void)put_file(0x001002u, 64u, 0x20u);
+    (void)put_file(0x001005u, 448u, 0x10u);
+    (void)put_file(0x001008u, 96u, 0x30u);
+
+    uint8_t buf[IOTDATA_TLV_VALUE_MAX];
+    iotdata_content_inventory_item_t e;
+    uint32_t hid = 0;
+
+    /* THE SENTINEL CANNOT BE AN OBJECT, which is what makes it free to mean something else: §4
+       gives an id's top twelve bits to its originator and station 0xFFF is BROADCAST, so no node
+       can allocate 0xFFFFFF. ALL relies on the same property at the other end of the range -- and
+       0x000xxx is already taken LOCALLY by the scratch namespace, which is why SET is not 1. */
+    CHECK(!iotdata_node_content_id_is_valid(IOTDATA_CONTENT_INVENTORY_SET), "the SET sentinel is not an id any node could own");
+    CHECK(!iotdata_node_content_id_is_valid(IOTDATA_CONTENT_INVENTORY_ALL), "nor is ALL");
+    CHECK(iotdata_node_content_id_scratch(1u) != IOTDATA_CONTENT_INVENTORY_SET, "and a scratch id is not it either");
+
+    /* TWO OF THE THREE, which is the case that did not exist before. */
+    int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001008u, 0x001002u), NULL, 2000u);
+    CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 2u, "two named, two entries");
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET,
+          "AND THE HEADER SAYS SET -- not ALL, which would present a narrowed list as a whole inventory");
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001002u, "the entries come back in ID order");
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 1, &e) && e.id == 0x001008u, "not in the order they were asked for, which is not information");
+
+    /* ONE OF THEM IS NOT HERE: it is simply ABSENT from the answer, which is the vocabulary the
+       unqualified question already uses -- an object not listed is an object not held. The header
+       still says SET, because what was ASKED is what it describes. */
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u, 0x00BEEFu), NULL, 2000u);
+    CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 1u, "one of the two is held, so one entry");
+    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "and it is the one we have");
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "the header describes the QUESTION, not the answer's length");
+
+    /* A SET OF ONE IS THE SINGLE-ID CASE, because three bytes can name it and naming it is
+       strictly better than saying "a set". So nothing on the wire changed for the question step 1
+       already answered. */
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u), NULL, 2000u);
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "a set of one names it in the header");
+
+    /* A ZERO NAMES NOTHING: it is "unsaid" in every medium that fills a selection, and §4 leaves it
+       unassignable, so a selection of nothing but zeros is the unqualified question. */
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0u, 0u), NULL, 2000u);
+    CHECK(iotdata_content_inventory_item_count((size_t)len) == 3u, "zeros select nothing, so everything is the answer");
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_ALL, "and the header says ALL, which is what was asked");
+
+    /* A TRAILING PARTIAL ID IS NOT AN ID. Two bytes cannot be read as one and there is no length
+       field to resynchronise against, so the walk stops at the last whole one. */
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), (const uint8_t[]){ (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_ITEMS, SEL_U24(0x001008u), 0x00u, 0x10u }, 6u, NULL, 2000u);
+    CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "the whole id selects, the two spare bytes do not");
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001008u, "so it is a set of one and the header names it");
+
+    /* PAGING A SET: the cursor is a position in the gather, so the filter does not disturb it --
+       and EVERY page says SET, because every page is answering the same question. */
+    const size_t room = (size_t)IOTDATA_CONTENT_HEADER_SIZE + (size_t)IOTDATA_CONTENT_INVENTORY_ITEM_SIZE;
+    iotdata_node_partial_t p = { 0 };
+    uint32_t seen[2] = { 0 };
+    for (int i = 0; i < 2; i++) {
+        len = iotdata_node_content_inventory_build(&content, &offers, buf, room, SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001002u, 0x001008u), &p, 2000u);
+        CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "one entry a page");
+        CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "it parses");
+        seen[i] = e.id;
+        CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "and this page is a set too");
+        CHECK(p.more == (i < 1), (i < 1) ? "and more remains" : "and the walk is done");
+        iotdata_node_partial_sent(&p);
+    }
+    CHECK(seen[0] == 0x001002u && seen[1] == 0x001008u, "both named ids, in id order, neither twice");
+    CHECK(seen[0] != 0x001005u && seen[1] != 0x001005u, "and the one between them, which was not asked for, in neither page");
+
+    /* THE MANIFESTS SCOPE TAKES A SET TOO, by the same header and the same cursor: the selection
+       lives above both entry shapes, which is why it needed nothing new for the second scope. */
+    setup();
+    (void)put_file(ID_A, 448u, 0x10u);
+    (void)put_file(ID_SIG, 64u, 0x40u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "a", 0u, 90u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "one offer");
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_SIG, "s", 0u, 90u, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and another");
+    len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, ID_SIG, 0x00BEEFu), NULL, 2000u);
+    CHECK(len > 0 && iotdata_content_inventory_manifest_count(buf, (size_t)len) == 1u, "one of the two named is offered here");
+    iotdata_content_manifest_t m;
+    size_t cursor = 0;
+    CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m) && m.id == ID_SIG, "and it is that one, whole");
+    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "with a SET header, so it is not read as every offer we have");
 }
 
 /* The words, so that four applications report an offer the same way. */
@@ -1137,8 +1543,13 @@ int main(void) {
     test_an_authored_offer_survives_a_restart();
     test_a_sidecar_never_outlives_its_bytes();
     test_what_is_due_to_be_said_again();
+    test_the_cadence_stops_saying_an_offer_nobody_took();
     test_the_caps_bound_an_errant_advertiser();
-    test_the_status_table_spans_both_sources();
+    test_the_status_volume_is_the_sum_of_the_inventory();
+    test_the_inventory_is_the_store_not_the_offers();
+    test_the_inventory_selects_pages_and_refuses();
+    test_the_manifests_scope_lists_offers_without_offering_them();
+    test_the_inventory_answers_a_set_without_claiming_it_is_everything();
     test_a_withdrawn_offer_stays_withdrawn();
     test_an_offer_whose_bytes_changed_is_dropped();
 #if IOTDATA_NODE_CONTENT_MANIFESTS_MAX >= 4

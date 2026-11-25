@@ -61,6 +61,43 @@ typedef struct {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 /*
+ * THE CONTENT VOLUME, a group like the mesh's -- and that is what it became when the per-object
+ * table went (NOTES_CONTENT §15). What a node is CARRYING, in a fixed handful of numbers, naming
+ * no object: which objects is CONTENT's own TLV to answer, for whoever has decided they care.
+ *
+ * `present` is false on a node with no content module at all, and the group is then omitted
+ * entirely -- the mesh's rule, for the mesh's reason. A node that HAS a store and is holding
+ * nothing reports zeros, because zero objects is a fact and silence is not.
+ *
+ * ONE FLAG OF ITS OWN: `has_space`, because a store that cannot say how much room is left has not
+ * got nought bytes left. Every other field is answerable by any store, empty or not.
+ *
+ * IT WILL GROW. The transfer half will want active transfers, retries, failures and bytes moved,
+ * and each of those is one more field here and one more key on the wire -- which is the whole
+ * reason this is a kvr group and not a packed record.
+ */
+typedef struct {
+    bool present;
+    uint8_t objects;  /* how many this node KNOWS of: the items scope's own population */
+    uint8_t complete; /* of those, how many are whole. INCOMPLETE is the difference, not a field */
+    uint8_t manifests;
+    uint32_t bytes_held;
+    uint32_t chunks_held, chunks_wanted; /* the progress pair, in the unit a transfer moves */
+    uint32_t idle_avg_s;                 /* mean over the objects; 0 when there are none */
+    uint32_t space_free_bytes;
+    bool has_space;
+    bool persistent;
+} iotdata_node_status_content_t;
+
+/* FILLED BY THE CONTENT MODULE, not by the application, and not through the table seam that used
+   to carry the row count: the module is what can see both the store and the offers, and an app
+   given this struct would only be copying a fact back out of it. Each of the three status builders
+   takes one of these, which is what keeps them from disagreeing about the same numbers. */
+typedef void (*iotdata_node_status_content_fn)(iotdata_node_status_content_t *out);
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/*
  * The node group, plus the mesh group it may or may not have. One struct is the whole of what a
  * node reports about itself, so a device that grows a mesh -- or loses a battery -- changes a
  * field rather than a code path.
@@ -77,12 +114,13 @@ typedef struct {
     uint16_t supply_mv;
     int8_t temperature_c;
     uint8_t reason;                     /* IOTDATA_NODE_REASON_* */
-    uint8_t stations, filters, content; /* table sizes -- SCALARS, so they survive a lost tail */
+    uint8_t stations, filters; /* table sizes -- SCALARS, so they survive a lost tail */
     uint8_t image;                      /* [slot:4][state:4] -- iotdata_node_firmware_image_status() */
     uint8_t persist;                    /* IOTDATA_NODE_STATUS_PERSIST_* -- iotdata_node_state_persist_status() */
-    bool has_stations, has_filters, has_content;
+    bool has_stations, has_filters;
     bool has_lifetime, has_active, has_heap, has_restarts, has_supply, has_temperature, has_image, has_persist;
     iotdata_node_status_mesh_t mesh;
+    iotdata_node_status_content_t content;
 } iotdata_node_status_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -102,27 +140,56 @@ static inline bool iotdata_node_status_scope_wants(const uint8_t scope, const ui
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* "node", "mesh", "stations", "filters", "peers", or any combination; "all" is every group
-   INCLUDING the tables, which is the one way to ask for everything now that absent does not.
-   Order matters: "peers" is tested before "mesh" only in that both may appear, and "stations"
-   must not be swallowed by a substring of another word. */
+#define IOTDATA_NODE_STATUS_SCOPE_ALL \
+    ((uint8_t)(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH | IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS | IOTDATA_NODE_STATUS_SCOPE_FILTERS | IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS | IOTDATA_NODE_STATUS_SCOPE_CONTENT))
+
+/* "node", "mesh", "node-peers", "filters", "mesh-peers", "content", or any combination, comma or
+   space separated; "all" is every group INCLUDING the tables, which is the one way to ask for
+   everything now that absent does not.
+ *
+ * EXACT TOKENS, NOT SUBSTRINGS, and that stopped being a matter of taste when the two tables were
+ * renamed: "node-peers" contains "node", "mesh-peers" contains "mesh", and both contain "peers", so
+ * a strstr() walk would set three bits where one was asked for. The OLD words hid it, because
+ * "stations" and "peers" share no substring -- which is exactly what the comment here used to warn
+ * about ("stations must not be swallowed by a substring of another word"). A word list that cannot
+ * be renamed without silently changing what it parses is the bug, not the rename.
+ *
+ * THE LEGACY WORDS ARE STILL ACCEPTED, because they are typed by people and by scripts: "stations"
+ * is "node-peers", and a bare "peers" is "mesh-peers". They are not printed any more. */
 static inline uint8_t iotdata_node_status_scope_from_name(const char *const s) {
+    static const struct {
+        const char *word;
+        uint8_t bit;
+    } words[] = {
+        { "node-peers", IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS },
+        { "mesh-peers", IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS },
+        { "stations", IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS }, /* legacy spelling, still typed */
+        { "peers", IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS },    /* legacy spelling, still typed */
+        { "node", IOTDATA_NODE_STATUS_SCOPE_NODE },
+        { "mesh", IOTDATA_NODE_STATUS_SCOPE_MESH },
+        { "filters", IOTDATA_NODE_STATUS_SCOPE_FILTERS },
+        { "content", IOTDATA_NODE_STATUS_SCOPE_CONTENT },
+    };
+    if (s == NULL)
+        return 0;
     uint8_t bits = 0;
-    if (s) {
-        if (!strcmp(s, "all"))
-            return (uint8_t)(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH | IOTDATA_NODE_STATUS_SCOPE_PEERS | IOTDATA_NODE_STATUS_SCOPE_FILTERS | IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS | IOTDATA_NODE_STATUS_SCOPE_CONTENT);
-        if (strstr(s, "node"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_NODE;
-        if (strstr(s, "mesh"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_MESH;
-        if (strstr(s, "stations"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_PEERS;
-        if (strstr(s, "filters"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_FILTERS;
-        if (strstr(s, "peers"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS;
-        if (strstr(s, "content"))
-            bits |= IOTDATA_NODE_STATUS_SCOPE_CONTENT;
+    const char *p = s;
+    while (*p != '\0') {
+        while (*p == ',' || *p == ' ' || *p == '\t')
+            p++;
+        const char *const start = p;
+        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t')
+            p++;
+        const size_t len = (size_t)(p - start);
+        if (len == 0u)
+            continue;
+        if (len == 3u && strncmp(start, "all", 3) == 0)
+            return IOTDATA_NODE_STATUS_SCOPE_ALL;
+        for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+            if (strlen(words[i].word) == len && strncmp(start, words[i].word, len) == 0) {
+                bits |= words[i].bit;
+                break;
+            }
     }
     return bits;
 }
@@ -139,14 +206,21 @@ static inline bool iotdata_node_status_scope_is_name(const char *const s) {
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* The longest rendering: all six words, comma-joined, which is what `all` comes out as. Stated
+   because the function TRUNCATES SILENTLY otherwise -- it snprintfs into whatever it is given -- and
+   a 16-byte buffer was enough right up until the default set gained a third word (§15 step 4) and
+   began coming back as "node,mesh,conte". Excludes the NUL, as the other _MAX string bounds here
+   do, so a caller declares `char b[..._MAX + 1]`. */
+#define IOTDATA_NODE_STATUS_SCOPE_NAME_MAX 47 /* node,mesh,node-peers,filters,mesh-peers,content */
+
 static inline const char *iotdata_node_status_scope_name(const uint8_t scope, char *const out, const size_t size) {
     if (out && size > 0) {
         static const struct {
             uint8_t bit;
             const char *name;
         } names[] = {
-            { IOTDATA_NODE_STATUS_SCOPE_NODE, "node" },       { IOTDATA_NODE_STATUS_SCOPE_MESH, "mesh" },        { IOTDATA_NODE_STATUS_SCOPE_PEERS, "stations" },
-            { IOTDATA_NODE_STATUS_SCOPE_FILTERS, "filters" }, { IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "peers" }, { IOTDATA_NODE_STATUS_SCOPE_CONTENT, "content" },
+            { IOTDATA_NODE_STATUS_SCOPE_NODE, "node" },       { IOTDATA_NODE_STATUS_SCOPE_MESH, "mesh" },             { IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS, "node-peers" },
+            { IOTDATA_NODE_STATUS_SCOPE_FILTERS, "filters" }, { IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "mesh-peers" }, { IOTDATA_NODE_STATUS_SCOPE_CONTENT, "content" },
         };
         const uint8_t want = scope ? scope : (uint8_t)IOTDATA_NODE_STATUS_SCOPE_DEFAULT;
         size_t n = 0;
@@ -185,11 +259,9 @@ static inline void _iotdata_node_status_pack_node(iotdata_kvr_t *const kv, const
     /* The table sizes are scalars and go out with the rest of them, BEFORE any row. A report whose
        tail is lost then still says how big each table was, which is the half worth keeping. */
     if (s->has_stations)
-        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_STATIONS_COUNT, s->stations);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_NODE_PEERS_COUNT, s->stations);
     if (s->has_filters)
         iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_FILTERS_COUNT, s->filters);
-    if (s->has_content)
-        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_COUNT, s->content);
     if (s->has_image)
         iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_IMAGE, s->image);
     if (s->has_persist)
@@ -223,12 +295,36 @@ static inline void _iotdata_node_status_pack_mesh(iotdata_kvr_t *const kv, const
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE VOLUME, and nothing per-object (§15). In key order, which is also the order they are worth
+   reading in: how much is here, how much of it is whole, how much is moving, how stale it is, how
+   much room is left. */
+static inline void _iotdata_node_status_pack_content(iotdata_kvr_t *const kv, const iotdata_node_status_content_t *const c) {
+    if (c->present) {
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_OBJECTS, c->objects);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_COMPLETE, c->complete);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_MANIFESTS, c->manifests);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_CONTENT_BYTES_HELD, c->bytes_held);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_CONTENT_CHUNKS_HELD, c->chunks_held);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_CONTENT_CHUNKS_WANTED, c->chunks_wanted);
+        iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_CONTENT_IDLE_AVG_S, c->idle_avg_s);
+        /* A STORE THAT CANNOT SAY IS NOT A STORE WITH NOTHING LEFT, which is the one field here
+           that has to be omittable rather than zero. */
+        if (c->has_space)
+            iotdata_kvr_add_u32(kv, IOTDATA_NODE_STATUS_CONTENT_SPACE_FREE_BYTES, c->space_free_bytes);
+        iotdata_kvr_add_u8(kv, IOTDATA_NODE_STATUS_CONTENT_PERSISTENT, c->persistent ? 1u : 0u);
+    }
+}
+
 static inline int iotdata_node_status_pack(iotdata_kvr_t *const kv, const iotdata_node_status_t *const s, const uint8_t scope) {
     if (kv && s) {
         if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_NODE))
             _iotdata_node_status_pack_node(kv, s);
         if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_MESH))
             _iotdata_node_status_pack_mesh(kv, &s->mesh);
+        /* A GROUP RATHER THAN A TABLE, so it is packed here with the other groups and not by the
+           row walk the three builders run after this returns (§15). */
+        if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_CONTENT))
+            _iotdata_node_status_pack_content(kv, &s->content);
         if (!kv->overflow)
             return (int)kv->len;
     }

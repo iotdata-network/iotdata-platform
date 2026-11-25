@@ -21,7 +21,10 @@
 // iotdata_node_content_control.h already makes for the CONTROL words.
 //
 // REQUIRES, from the includer and in this order: iotdata_node.h (the codec and the sentinels),
-// device/d_module_filestore.h, device/d_format.h (snprintf_inline) and iotdata_node_content.h.
+// device/d_module_filestore.h, device/d_format.h (snprintf_inline), iotdata_node_content.h and
+// iotdata_node_status.h -- the last of those because the VOLUME summary at the end of this file
+// fills a STATUS group, which is the same direction the mesh module fills its own one in: the
+// module that can see the facts owns the filling, and STATUS owns the struct.
 // Nothing here includes them, for the reason the rest of the node layer does not either.
 //
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -182,6 +185,38 @@
 #define IOTDATA_NODE_CONTENT_READVERTISE_MIN_S 60u
 #endif
 
+/* HOW MANY TIMES THE CADENCE WILL SAY ONE OFFER BEFORE IT STOPS, and this is a different kind of
+ * limit from the two above. Those are about the ADVERTISER's airtime -- how often it may re-state
+ * an offer, and how fast is too fast. This one is about THE AUDIENCE's battery.
+ *
+ * SEEN ON THE BENCH, 2026-11-25: a duty-cycled sensor is handed the same MANIFEST in window after
+ * window, for hours and then days. Nothing is wrong with any single one of them -- the offer stands,
+ * the floor is honoured, the window is open -- but the twentieth statement of an offer that a node
+ * has already decided about is a wake, a decode and an offers-table apply that changes nothing, paid
+ * for out of a battery. An offer that nobody has taken in four days is not going to be taken by
+ * being said again in the same words.
+ *
+ * NOTHING IS LOST BY STOPPING, which is what makes a cap safe rather than a risk: `content-advertise`
+ * re-states it on demand, and describing it again (author) is a new statement of a new thing. Both
+ * reset the count -- see iotdata_node_content_manifest_retell().
+ *
+ * AND A SLEEPY NODE IS NOT CUT OFF BY IT, because origination is not what reaches one: a node
+ * publishes a RECEIVE when it wakes and the holder hands it a frame it has been HOLDING, for
+ * TTL_BCAST (a week) after that frame was originated. So what this bounds is how long a fresh frame
+ * keeps being put in front of the fleet -- the discoverability horizon is the last origination plus
+ * that week -- and what it trades is AIRTIME, not somebody's battery. The battery is bounded per
+ * station at delivery instead (NOTES_CONTENT §16.2), which is where the per-station dimension is.
+ *
+ * 0 MEANS FOR EVER, which is the old behaviour and what a bench build wants when it is testing reach.
+ *
+ * THIS IS THE FLEET-WIDE HALF. An advertisement is a BROADCAST (§3) -- that is what an advertisement
+ * IS, and it is how a node nobody knew was there hears one -- so a count kept here cannot be per
+ * station: it stops the cadence for everybody at once. A PER-STATION cap is a second mechanism, at
+ * DELIVERY rather than at origination, and it is specified in NOTES_CONTENT §16.2. */
+#ifndef IOTDATA_NODE_CONTENT_READVERTISE_MAX
+#define IOTDATA_NODE_CONTENT_READVERTISE_MAX 8u
+#endif
+
 /* THE LONGEST EXPIRY THIS NODE WILL HONOUR, applied to what ARRIVES and never to what we author.
    §3 makes 0xFFFF legitimate and likely common -- "an OTA should stay available until it is
    replaced" -- and names the consequence in the same breath: "an indefinite entry never ages out,
@@ -242,6 +277,14 @@ typedef struct {
        wait. 0 is "never originated", so the first advertisement after an author -- or after a
        restart, where the row came back from a sidecar -- is always allowed. */
     uint32_t advertised_ms;
+    /* HOW MANY TIMES THE CADENCE HAS SAID IT since anybody asked for it to be said -- against
+       IOTDATA_NODE_CONTENT_READVERTISE_MAX, which is the audience's battery rather than our
+       airtime. NOT THE GENERATION: that one is on the wire, is four bits, and wraps.
+       VOLATILE, and deliberately not in the sidecar -- which is the same MANIFEST value that goes
+       on the air and has nowhere to put it -- because a restart is a legitimate reason to say
+       things again: the fleet may have changed while this node was down, and a node that came back
+       up silent about everything it holds would be worse than one that repeats itself once. */
+    uint8_t told;
     char name[IOTDATA_NODE_CONTENT_NAME_MAX + 1];
 } iotdata_node_content_manifest_t;
 
@@ -256,8 +299,8 @@ typedef struct {
     iotdata_node_content_manifest_t m[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];
     /* Whether THIS node's store survives a power cycle, which only the application knows: a
        directory may be a tmpfs, a SPIFFS partition is durable, and the harness's RAM store is not.
-       It is here rather than in the seam because it is the one thing a STATUS row needs that no
-       backend call can answer, and widening d_filestore_t for one bool would touch four stores. */
+       It is here rather than in the seam because it is the one thing the STATUS summary needs that
+       no backend call can answer, and widening d_filestore_t for one bool would touch four stores. */
     bool persistent;
     uint32_t stat_authored, stat_heard, stat_refreshed, stat_superseded, stat_revoked, stat_expired, stat_advertised;
     /* WHAT THE CAPS DID, counted rather than logged: a run of these is a neighbour behaving badly
@@ -267,6 +310,7 @@ typedef struct {
     uint32_t stat_tooSoon; /* an origination refused for coming round again too fast */
     uint32_t stat_stale;   /* an offer dropped because the bytes under it had been replaced */
     uint32_t stat_foreign; /* an id claimed by the wrong station -- either way round */
+    uint32_t stat_toldEnough; /* an offer the cadence has stopped saying: it reached the cap */
     uint16_t station;      /* who we are, for §4's allocation; 0 = not told, checks off */
     /* Both mean the node is misdimensioned or is being told nonsense, rather than that something
        went wrong, so they are counted and visible instead of logged once and lost. */
@@ -554,7 +598,14 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
    One encoder for the two, so a stored description and an advertised one cannot drift, and the
    generation is a parameter because advertise() needs to pack the NEXT one without committing to
    it until the frame has been built. */
-static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_content_manifest_t *const m, const uint8_t generation, uint8_t *const buf, const size_t size) {
+/* `generation` AND `expiry_m` ARE BOTH ARGUMENTS, because the three callers want three different
+   answers and the difference matters in each: the sidecar stores the STATED expiry so a restore
+   gets back what was promised, an advertisement re-states that same number from a fresh
+   `stated_ms`, and a LISTING reports what is LEFT (§13's form, §15's nesting), which is a snapshot
+   of an offer rather than the offer. Passing them in is what stops that choice being made by
+   accident -- a listing that quietly carried the stated expiry would claim a week remained on an
+   offer with ten minutes left. */
+static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_content_manifest_t *const m, const uint8_t generation, const uint16_t expiry_m, uint8_t *const buf, const size_t size) {
     if (m == NULL || buf == NULL || m->id == 0u)
         return 0u;
     return iotdata_content_manifest_pack(buf, size,
@@ -564,7 +615,7 @@ static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_cont
                                              .size = m->size,
                                              .hash = m->hash,
                                              .sig_id = m->sig_id,
-                                             .expiry_m = m->expiry_m,
+                                             .expiry_m = expiry_m,
                                              .encoding = m->encoding,
                                              .name = m->name,
                                          });
@@ -579,7 +630,7 @@ static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_cont
 static inline void _iotdata_node_content_manifest_save(const iotdata_node_content_t *const c, const iotdata_node_content_manifest_t *const m) {
     if (c != NULL && c->backend != NULL && c->backend->meta_write != NULL && m != NULL && m->id != 0u) {
         uint8_t buf[D_FILESTORE_META_MAX];
-        const size_t n = _iotdata_node_content_manifest_wire(m, m->generation, buf, sizeof(buf));
+        const size_t n = _iotdata_node_content_manifest_wire(m, m->generation, m->expiry_m, buf, sizeof(buf));
         if (n > 0u)
             (void)c->backend->meta_write(c->backend->ctx, m->id, buf, n);
     }
@@ -773,7 +824,7 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
         return 0u;
     }
     const uint8_t next = (uint8_t)((row->generation + 1u) & (uint8_t)IOTDATA_CONTENT_TAG_MAX);
-    const size_t n = _iotdata_node_content_manifest_wire(row, next, buf, size);
+    const size_t n = _iotdata_node_content_manifest_wire(row, next, row->expiry_m, buf, size);
     if (n == 0u)
         return 0u;
     /* Only once the frame is actually built: a bump spent on a manifest that would not fit the
@@ -784,6 +835,16 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
     if (row->advertised_ms == 0u) /* a clock of exactly 0 would read as "never originated" */
         row->advertised_ms = 1u;
     t->stat_advertised++;
+    /* COUNTED HERE AND NOT IN due(), because this is the origination: an operator advertise goes
+       through this same function and must count too, or `content-advertise` would reset the count
+       and then not spend one of it. Saturating, so a build with the cap off cannot wrap it into
+       looking under the cap again. */
+    if (row->told < 0xFFu)
+        row->told++;
+#if IOTDATA_NODE_CONTENT_READVERTISE_MAX > 0u
+    if (row->told == (uint8_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX)
+        t->stat_toldEnough++; /* ONCE, as it crosses: a run of these is a fleet that stopped listening */
+#endif
     /* AND THE SIDECAR FOLLOWS THE BUMP, which is the one thing about an offer that must survive a
        restart exactly: a table starting from zero would re-use a generation relays still remember,
        and a byte-identical advertisement is thrown by every one of them. One store write per
@@ -836,6 +897,25 @@ static inline int iotdata_node_content_manifests_restore(iotdata_node_content_ma
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* SAY IT AGAIN, FROM THE TOP: clear the count the cadence stops on, so an offer that has been
+   stated its maximum number of times can be re-stated on demand. This is what makes the cap safe
+   rather than a risk -- going quiet loses nothing, because somebody can always ask again -- and it
+   is why the cap needed no revocation, no flag on the wire and no way for a holder to notice.
+   IT IS NOT AN ADVERTISEMENT and spends no generation: it clears a counter. The caller then
+   advertises, and that origination counts as the first of the new run.
+   A RE-DESCRIPTION RESETS IT TOO, without coming through here: author() applies a fresh row and
+   `told` is one of the fields that does not survive, because describing an offer again is a new
+   statement of a new thing rather than a repeat of an old one. */
+static inline bool iotdata_node_content_manifest_retell(iotdata_node_content_manifests_t *const t, const uint32_t id) {
+    if (t == NULL)
+        return false;
+    iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, id);
+    if (row == NULL || row->id == 0u)
+        return false;
+    row->told = 0u;
+    return true;
+}
+
 /*
  * WHICH OF OUR OWN OFFERS IS DUE TO BE SAID AGAIN, or 0 if none is. The caller originates it --
  * only the layer holding the originate callback can -- and this is the half that can be decided
@@ -855,6 +935,14 @@ static inline uint32_t iotdata_node_content_manifest_due(const iotdata_node_cont
     uint32_t id = 0u, oldest_ms = 0u;
     for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
         const iotdata_node_content_manifest_t *const m = &t->m[i];
+#if IOTDATA_NODE_CONTENT_READVERTISE_MAX > 0u
+        /* SAID ENOUGH TIMES ALREADY: the cadence leaves it alone. The offer still STANDS -- it is
+           in the table, it will be served to anybody who asks, and it expires on its own clock --
+           and what has stopped is only this node volunteering it. That distinction is the whole
+           design: a cap on SAYING is not a revocation, so nothing downstream has to be told. */
+        if (m->told >= (uint8_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX)
+            continue;
+#endif
         if (m->id != 0u && m->local) {
             if (m->advertised_ms != 0u) {
                 const int32_t since_ms = (int32_t)(now_ms - m->advertised_ms);
@@ -947,6 +1035,22 @@ static inline const char *iotdata_node_content_manifest_str(char *const out, con
 // rank-by-comparison walk is what the other tables in this tree already do.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* IN ID ORDER, so that a POSITION means the same thing twice running -- which is the one property
+   both this table's row index and §15's paging cursor need, and the only reason the ids are sorted
+   at all. Insertion sort: n is at most a couple of dozen and this is read by a person or a manager,
+   not by anything in a hurry. */
+static inline void _iotdata_node_content_ids_sort(uint32_t *const ids, const uint8_t n) {
+    for (uint8_t i = 1; i < n; i++) {
+        const uint32_t v = ids[i];
+        uint8_t j = i;
+        while (j > 0 && ids[j - 1] > v) {
+            ids[j] = ids[j - 1];
+            j--;
+        }
+        ids[j] = v;
+    }
+}
+
 static inline uint8_t _iotdata_node_content_table_gather(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, uint32_t *const ids, const uint8_t cap) {
     uint8_t n = 0;
     uint32_t cursor = 0u, id = 0u, total = 0u, held = 0u;
@@ -980,80 +1084,264 @@ static inline uint8_t _iotdata_node_content_table_gather(iotdata_node_content_t 
                 ids[n++] = m->id;
         }
     }
-    /* Insertion sort: n is at most a couple of dozen and this is read by a person or a manager, not
-       by anything in a hurry. */
-    for (uint8_t i = 1; i < n; i++) {
-        const uint32_t v = ids[i];
-        uint8_t j = i;
-        while (j > 0 && ids[j - 1] > v) {
-            ids[j] = ids[j - 1];
-            j--;
-        }
-        ids[j] = v;
-    }
+    _iotdata_node_content_ids_sort(ids, n);
     return n;
 }
 
-static inline uint8_t iotdata_node_content_table_count(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t) {
-    uint32_t ids[IOTDATA_NODE_CONTENT_TABLE_MAX];
-    return _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
+/* THE OFFERS TABLE ALONE, in the same id order, which is the MANIFESTS scope's gather (§15). Not
+   the union above: an item a node holds with nothing describing it has no manifest to list, and
+   listing its id with no description is the conflation the two scopes exist to undo. A manager
+   that wants both asks twice, and the items scope's DESCRIBED bit says which ids are worth the
+   second question. */
+static inline uint8_t _iotdata_node_content_manifest_gather(const iotdata_node_content_manifests_t *const t, uint32_t *const ids, const uint8_t cap) {
+    uint8_t n = 0, cursor = 0;
+    const iotdata_node_content_manifest_t *m = NULL;
+    while (n < cap && iotdata_node_content_manifest_iterate(t, &cursor, &m))
+        ids[n++] = m->id;
+    _iotdata_node_content_ids_sort(ids, n);
+    return n;
 }
 
-static inline bool iotdata_node_content_table_row(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, const uint8_t index, uint8_t *const row, const uint32_t now_ms) {
-    uint32_t ids[IOTDATA_NODE_CONTENT_TABLE_MAX];
-    const uint8_t n = _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
-    if (row == NULL || index >= n)
-        return false;
-    const uint32_t id = ids[index];
-    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(t, id);
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE CONTENT INVENTORY -- the same two sources, as CONTENT's own answer (NOTES_CONTENT §15)
+// -----------------------------------------------------------------------------------------------------------------------------------------
+//
+// THE STORE IS ABSTRACT AND THE MANIFEST IS DESCRIPTIVE, which is the line that decides what goes
+// in here. An entry says what is HERE -- an id, how big it is, how much of it arrived, what state
+// it is in, when it last moved -- and ONE BIT saying whether a manifest describes it. It carries no
+// name, no hash and no expiry, because none of those are facts about the bytes: they are somebody's
+// statement ABOUT an id, and they are the manifests scope's answer.
+//
+// THERE USED TO BE A STATUS ROW doing this per object, unioning the same two sources inside a
+// report that goes out on a CADENCE -- and there can be a lot of content, so a node's health
+// report grew with its disk. It went on 2026-11-25, LAST of §15's four steps and deliberately so:
+// `held` climbing was the only instrument that showed a transfer moving, so it could not be removed
+// until this scope answered and until the volume summary below carried that progress in aggregate.
+// What is left of STATUS's side is iotdata_node_content_summary(), at the end of this section.
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* Everything both sources know about one id. `size` prefers the STORE's number and falls back to
+   the manifest's, which is the opposite of the status row below -- that one took its total strictly
+   from the offer, so a file put here by cable reported a size of zero. The store knows how big a
+   file it is holding, and saying so costs nothing. 0 still means NOBODY here knows. */
+static inline void _iotdata_node_content_inventory_of(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, const uint32_t id,
+                                                      iotdata_content_inventory_item_t *const e, const uint32_t now_ms) {
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(t, id);
     uint32_t total = 0u, held = 0u;
     const bool holds = iotdata_node_content_stat(c, id, &total, &held);
-
     uint32_t rx_id = 0u, rx_have = 0u, rx_want = 0u;
     iotdata_node_content_insert_progress(c, &rx_id, &rx_have, &rx_want);
     const bool fetching = iotdata_node_content_insert_active(c) && rx_id == id;
 
-    /* WHILE A TRANSFER RUNS, THE BYTES ARE IN A SCRATCH FILE and not under this id: an insert
-       stages and renames on proof, precisely so that a file at a real id is always one that passed
-       its checksum. So the store reports nothing held for the id being fetched, and the progress
-       has to be asked of the insert instead. Reading the store here reported 0 of 14 chunks all
-       the way through a transfer -- which is the one number anybody watches to see it moving. */
-    const uint32_t bytes_held = fetching ? rx_have : (holds ? held : 0u);
-    const uint32_t bytes_total = fetching ? rx_want : (holds ? total : 0u);
+    /* WHILE A TRANSFER RUNS THE BYTES ARE IN A SCRATCH FILE, not under this id -- an insert stages
+       and renames on proof, so that a file at a real id is always one that passed its checksum.
+       The store therefore reports nothing held for the id being fetched, and the progress has to be
+       asked of the insert instead. The status row below learnt this the hard way: it read 0 held
+       all the way through a transfer, which is the one number anybody watches. */
+    e->id = id;
+    e->held = fetching ? rx_have : (holds ? held : 0u);
+    e->size = fetching ? rx_want : (holds ? total : ((m != NULL) ? m->size : 0u));
 
-    /* WHOLE CHUNKS, except for the last one of a complete object, which is short whenever the size
-       is not a multiple of 32 -- the same rule the store's own have() applies, so a count here and
-       a have() there cannot disagree about whether a chunk is present. */
-    const uint32_t chunks_held = (bytes_total > 0u && bytes_held == bytes_total) ? iotdata_content_chunks_for(bytes_total) : (bytes_held / (uint32_t)IOTDATA_CONTENT_CHUNK_BYTES);
-    /* STRICTLY THE OFFER'S, because 0 in this field is defined as "no manifest seen" and the
-       insert's own declared size is not an offer -- a console upload in flight reads as 0 of 0,
-       which is the truth: nothing advertised it. */
-    const uint32_t chunks_total = (m != NULL) ? iotdata_content_chunks_for(m->size) : 0u;
-
-    uint8_t state = (uint8_t)IOTDATA_NODE_STATUS_CONTENT_STATE_CACHING;
+    e->state = (uint8_t)IOTDATA_CONTENT_STATE_CACHING;
     if (fetching)
-        state = (uint8_t)IOTDATA_NODE_STATUS_CONTENT_STATE_FETCHING;
+        e->state = (uint8_t)IOTDATA_CONTENT_STATE_FETCHING;
     else if (holds && total > 0u && held == total)
-        state = (uint8_t)IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING;
+        e->state = (uint8_t)IOTDATA_CONTENT_STATE_HOLDING;
+
+    e->flags = (uint8_t)(((m != NULL) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED : 0u) |
+                         ((t != NULL && t->persistent) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_PERSISTENT : 0u));
 
     /* SINCE THE LAST THING THAT MOVED, which is what makes a stall visible: a transfer's last
        write, or failing that the moment the offer was stated. A settled file has nothing to be
-       stale about and reports 0. */
-    uint32_t since_s = 0u;
-    {
-        const int32_t since_ms = fetching ? (int32_t)(now_ms - c->rx.last_ms) : (m != NULL && state != (uint8_t)IOTDATA_NODE_STATUS_CONTENT_STATE_HOLDING) ? (int32_t)(now_ms - m->stated_ms) : 0;
-        since_s = (since_ms <= 0) ? 0u : ((uint32_t)since_ms / 1000u); /* signed, for remaining_m's reason */
-    }
+       stale about and reports 0. Signed, for iotdata_node_content_manifest_remaining_m()'s reason. */
+    const int32_t since_ms = fetching                                                            ? (int32_t)(now_ms - c->rx.last_ms)
+                             : (m != NULL && e->state != (uint8_t)IOTDATA_CONTENT_STATE_HOLDING) ? (int32_t)(now_ms - m->stated_ms)
+                                                                                                 : 0;
+    const uint32_t since_s = (since_ms <= 0) ? 0u : ((uint32_t)since_ms / 1000u);
+    e->since_s = (since_s > 0xFFFFu) ? 0xFFFFu : (uint16_t)since_s;
+}
 
-    iotdata_node_entry_put_u24(row, 0, id);
-    iotdata_node_entry_put_u8(row, 3, state);
-    iotdata_node_entry_put_u8(row, 4, (uint8_t)((t != NULL && t->persistent) ? IOTDATA_NODE_STATUS_CONTENT_FLAG_PERSISTENT : 0));
-    iotdata_node_entry_put_u16(row, 5, (chunks_held > 0xFFFFu) ? 0xFFFFu : (uint16_t)chunks_held);
-    iotdata_node_entry_put_u16(row, 7, (chunks_total > 0xFFFFu) ? 0xFFFFu : (uint16_t)chunks_total);
-    iotdata_node_entry_put_u16(row, 9, (m != NULL) ? iotdata_node_content_manifest_remaining_m(m, now_ms) : 0u);
-    iotdata_node_entry_put_u16(row, 11, (since_s > 0xFFFFu) ? 0xFFFFu : (uint16_t)since_s);
-    return true;
+/* ONE MANIFEST AS A LISTING ENTRY: the row's own wire form, nested whole (§15). Three things it
+   deliberately does that advertise() does not, and each is the difference between a listing and an
+   offer:
+ *
+ *   NO GENERATION BUMP. The generation counts ORIGINATIONS and has four bits -- sixteen of them and
+ *   it wraps onto a value relays still remember, after which the offer is deduped away. A node
+ *   asked to list its manifests ten times would have spent ten of those on nobody's behalf.
+ *   NO RESTAMP. `stated_ms` is when the offer was stated and `advertised_ms` is when it last went
+ *   out; a listing is neither, and touching either would move an expiry a holder is counting on or
+ *   silently reset the re-advertise floor.
+ *   NO VERIFY, so no stale-drop. advertise() checks the bytes still match the description and drops
+ *   the row if they do not, because it is about to tell somebody to come and fetch them. A listing
+ *   is not that promise, and a row whose bytes have been replaced under it is a fact worth
+ *   reporting rather than one to delete mid-answer -- the items scope will show the mismatch.
+ *
+ * THE EXPIRY IS WHAT IS LEFT, not what was stated: §13's form, and the only one that is true of a
+ * snapshot. */
+static inline size_t _iotdata_node_content_manifest_listing(const iotdata_node_content_manifest_t *const m, uint8_t *const buf, const size_t size, const uint32_t now_ms) {
+    return _iotdata_node_content_manifest_wire(m, m->generation, iotdata_node_content_manifest_remaining_m(m, now_ms), buf, size);
+}
+
+/* The INVENTORY value for one CONTENT report: the shared header, then as many entries as fit.
+ *
+ * `sel`/`sellen` are the REQUEST's selection, `[scope][id:u24]*`. The scope picks the question and
+ * the ENTRY SHAPE with it -- fixed 13-byte items, or whole nested manifest values -- and a scope
+ * this build does not know is REFUSED rather than answered empty, because an empty answer to an
+ * unknown question claims to have understood it.
+ *
+ * The ids are a SET, and naming none of them asks for everything. What comes back is the members
+ * of that set this node knows about: AN ID THAT IS NOT HERE IS SIMPLY ABSENT FROM THE ANSWER,
+ * which is the same vocabulary the unqualified question already uses -- an object not listed is an
+ * object not held -- rather than a record saying "nothing". The answer's header says which of the
+ * three selections it is answering (see the codec in iotdata_node.h), so a narrowed list cannot be
+ * mistaken for a whole one.
+ *
+ * PAGING IS BY POSITION IN ID ORDER, and `cursor` is that position. The ids are gathered and sorted
+ * on every call rather than kept sorted (the table is tiny), so a position means the same thing
+ * twice running -- which is the property the status table below already relies on and the only one
+ * paging needs. A node that gains an object mid-walk shifts later positions by one and a reader
+ * sees one id twice or not at all; that is what PARTIAL's `id` is for, and a listing is re-asked
+ * rather than reconciled.
+ *
+ * Returns the length written, or -1. An answer with NO entries is still an answer and still carries
+ * its header -- a node holding nothing says so, which a manager cannot otherwise tell from a node
+ * that never replied.
+ */
+static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, uint8_t *const buf, const size_t size,
+                                                       const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p, const uint32_t now_ms) {
+    if (buf == NULL || size < (size_t)IOTDATA_CONTENT_HEADER_SIZE)
+        return -1;
+    /* THE SELECTION ARRIVES AS THE BYTES IT TRAVELLED AS -- `[scope][id:u24]*`, verbatim what the
+       REQUEST carried after the subject -- and this is the only place that reads them. It used to
+       be a (scope, one id) pair, which meant the gateway's node layer and the relay's each picked
+       the id out of the string before calling, and a third reader would have had to agree with
+       both. A set has no such room for disagreement: the string IS the selection. */
+    const uint8_t scope = iotdata_content_inventory_select_scope(sel, sellen);
+    const uint8_t named = iotdata_content_inventory_select_count(sel, sellen);
+    /* A SCOPE THIS BUILD DOES NOT KNOW IS REFUSED, NOT ANSWERED EMPTY, and the distinction is the
+       one that made the manifests scope refuse until it existed: an empty items answer means "I
+       hold nothing" and an empty manifests answer means "I offer nothing", both facts -- but an
+       empty answer to a question nobody here understood claims to have understood it. Refusing
+       leaves a trace in stat_reports_failed instead. */
+    if (scope >= (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_COUNT)
+        return -1;
+    const bool manifests = (scope == (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS);
+    if (iotdata_content_header_pack(buf, size, (uint8_t)IOTDATA_CONTENT_INVENTORY, scope, iotdata_content_inventory_select_header(sel, sellen)) == 0)
+        return -1;
+
+    uint32_t ids[IOTDATA_NODE_CONTENT_TABLE_MAX];
+    const uint8_t n = manifests ? _iotdata_node_content_manifest_gather(t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX)
+                                : _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
+    uint8_t packed = 0;
+    size_t at = (size_t)IOTDATA_CONTENT_HEADER_SIZE;
+    uint32_t i = (p != NULL) ? p->cursor : 0u;
+    /* NO CAPACITY ARITHMETIC IN THE LOOP, and that is what lets one loop serve both shapes: both
+       packers REFUSE a short entry rather than clipping it, so "it did not fit" is a 0 return and
+       the page ends there with `i` still pointing at the entry that did not go. A manifests entry
+       has no fixed width to compute a capacity from in the first place. */
+    /* THE PAGE ORDER IS THE GATHER'S, NOT THE ASKER'S, and that is what lets a set page at all: the
+       cursor is an index into a gather that sorts, so the same question asked twice walks the same
+       objects in the same order. A set is unordered anyway -- the order somebody typed three ids in
+       is not information about them. */
+    for (; i < (uint32_t)n; i++) {
+        if (named > 0u && !iotdata_content_inventory_select_has(sel, sellen, ids[i]))
+            continue;
+        size_t w = 0;
+        if (manifests) {
+            /* The row, not the id: gather() handed out ids and only a row can be packed. It cannot
+               be absent between the two -- nothing runs in between -- but a find() that returned
+               NULL would otherwise be a null dereference, and skipping is the honest fallback. */
+            const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(t, ids[i]);
+            if (m == NULL)
+                continue;
+            w = _iotdata_node_content_manifest_listing(m, &buf[at], size - at, now_ms);
+        } else {
+            iotdata_content_inventory_item_t e;
+            _iotdata_node_content_inventory_of(c, t, ids[i], &e, now_ms);
+            w = iotdata_content_inventory_item_pack(&buf[at], size - at, &e);
+        }
+        if (w == 0)
+            break;
+        at += w;
+        packed++;
+    }
+    if (p != NULL) {
+        p->cursor = i;
+        p->chunk = packed;
+        p->more = (i < (uint32_t)n);
+        p->total = (uint8_t)(p->index + packed + (p->more ? 1u : 0u));
+    }
+    return (int)at;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE VOLUME -- STATUS's half of the same two sources (NOTES_CONTENT §15 step 4)
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* WHAT THIS NODE IS CARRYING, in a fixed handful of numbers that name no object.
+ *
+ * IT IS THE SUM OF THE ITEMS SCOPE, object for object, and not a second walk of the store and the
+ * offers: _inventory_of() is the one place that decides what is true of an id, so the aggregate a
+ * manager watches and the detail an operator asks for cannot disagree -- they are the same numbers,
+ * added up differently. The status row this replaces was a second opinion, and it differed: it took
+ * a size strictly from the OFFER, so a file put here by cable reported a size of nothing.
+ *
+ * THE POPULATION IS THE ITEMS SCOPE'S TOO -- the store, the offers, and the id being fetched right
+ * now -- so `objects` is exactly how many entries `cont items` would list. That is the only
+ * definition under which the summary and the listing are two views of ONE population, and it is
+ * why an object nothing describes counts here as readily as an offer we hold nothing of.
+ *
+ * CHUNKS_WANTED THEREFORE COUNTS WORK OUTSTANDING, including an insert in flight that no manifest
+ * advertised -- which the old row called "0 of 0" because its total was defined as the offer's.
+ * In aggregate that convention would have hidden exactly the transfer somebody is watching.
+ */
+static inline void iotdata_node_content_summary(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, iotdata_node_status_content_t *const out,
+                                                const uint32_t now_ms) {
+    if (out == NULL)
+        return;
+    *out = (iotdata_node_status_content_t){ 0 };
+    /* PRESENT EVEN WHEN EMPTY. A node with a store and nothing in it reports zeros, because zero
+       objects is a fact; the group is omitted only by a node that has no content module to ask,
+       which is decided by whoever does or does not install this callback. */
+    out->present = true;
+
+    uint32_t ids[IOTDATA_NODE_CONTENT_TABLE_MAX];
+    const uint8_t n = _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
+    uint32_t idle_total_s = 0u;
+    for (uint8_t i = 0; i < n; i++) {
+        iotdata_content_inventory_item_t e;
+        _iotdata_node_content_inventory_of(c, t, ids[i], &e, now_ms);
+        out->bytes_held += e.held;
+        /* WHOLE CHUNKS, except that a complete object's final one counts even when it is short --
+           the same rule the store's own have() applies, so a count here and a have() there cannot
+           disagree about whether a chunk is present. */
+        out->chunks_held += (e.size > 0u && e.held == e.size) ? iotdata_content_chunks_for(e.size) : (e.held / (uint32_t)IOTDATA_CONTENT_CHUNK_BYTES);
+        out->chunks_wanted += iotdata_content_chunks_for(e.size);
+        if (e.state == (uint8_t)IOTDATA_CONTENT_STATE_HOLDING)
+            out->complete++;
+        idle_total_s += e.since_s;
+    }
+    out->objects = n;
+    /* THE MEAN, AND NOUGHT WHEN THERE IS NOTHING TO AVERAGE. A mean is the right reduction for the
+       question this field answers -- "has this store gone quiet" -- because one object moving among
+       twenty settled ones is not a store that is busy, and twenty stalled ones are not excused by
+       one that is fresh. */
+    out->idle_avg_s = (n > 0u) ? (idle_total_s / (uint32_t)n) : 0u;
+
+    /* THE OFFERS TABLE'S OWN SIZE, which is a different question from the objects above and is the
+       whole of what this summary says about descriptions: how many there are. What they SAY is the
+       manifests scope's answer, and a count cannot be mistaken for one. */
+    uint8_t cursor = 0;
+    const iotdata_node_content_manifest_t *m = NULL;
+    while (iotdata_node_content_manifest_iterate(t, &cursor, &m))
+        out->manifests++;
+
+    out->persistent = (t != NULL && t->persistent);
+    /* "CANNOT SAY" AND "NOTHING LEFT" ARE DIFFERENT ANSWERS, and the accessor returns 0 for both --
+       so the flag is decided by whether the backend has the call at all, and the number comes from
+       the accessor so that its NULL rules stay in one place. */
+    out->has_space = (c != NULL && c->backend != NULL && c->backend->space != NULL);
+    out->space_free_bytes = iotdata_node_content_space(c);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

@@ -58,7 +58,11 @@
    declared before this file is read -- so it is asserted instead. A node WITH a settings block and
    one without must wake on the same schedule; they disagreed once, and the configured value turned
    out not to be the one anybody had read. Override one of these and the build says so. */
-_Static_assert((unsigned)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M * 60u == (unsigned)IOTDATA_NODE_RECEIVE_EVERY_S, "IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M and IOTDATA_NODE_RECEIVE_EVERY_S must describe the same cadence");
+_Static_assert((unsigned)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M * (unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S == (unsigned)IOTDATA_NODE_RECEIVE_EVERY_S,
+               "IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M and IOTDATA_NODE_RECEIVE_EVERY_S must describe the same cadence");
+/* AND THE UNIT ITSELF IS CHECKED, which is what makes it a constant rather than a comment: the two
+   forms of "a period is minutes" must agree, or every cadence in the tree is wrong by 1000. */
+_Static_assert((unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS == (unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S * 1000u, "a period's unit in ms and in s must be the same unit");
 
 #ifndef IOTDATA_NODE_DIAG_RECORD_MAX
 #define IOTDATA_NODE_DIAG_RECORD_MAX 128 /* one diagnostic record: only allocated when a device HAS a recorder */
@@ -91,6 +95,9 @@ typedef iotdata_node_control_result_t (*iotdata_node_control_fn)(uint16_t statio
 /* A CONTENT TLV addressed to this node -- an offer, today, since RANGES and CHUNKS do not exist
    yet. Takes the pass's clock for the reason above: an offer is stamped from it. */
 typedef void (*iotdata_node_content_fn)(const uint8_t *val, uint8_t vlen, uint32_t now_ms);
+/* The CONTENT inventory, which is the same module's answer in the other direction: the selection
+   travels as the bytes it arrived as, `[scope][id:u24]*`, and the builder reads them (§15). */
+typedef int (*iotdata_node_inventory_fn)(uint8_t *buf, size_t size, const uint8_t *sel, uint8_t sellen, iotdata_node_partial_t *p);
 
 /* A STATUS TABLE this node keeps: how many rows, and one row at a time. Same pair the relay and the
    gateway have had all along -- an end device could not answer a table scope at all until the
@@ -130,6 +137,51 @@ typedef bool (*iotdata_node_config_apply_fn)(const uint8_t *buf, size_t len, boo
    it; the gateway's ignores it. */
 typedef bool (*iotdata_node_schedule_report_fn)(void *ctx, uint8_t subject, uint8_t scope, uint32_t now_ms);
 
+/* WHAT A NODE ANSWERS, one entry per reportable TLV type (X1).
+ *
+ * The three node layers used to answer "is this type answerable" with a switch each -- this
+ * header's, the gateway's and the relay's -- and nothing compared them against the library's claim
+ * in iotdata_node_tlv_is_reportable(). So RECEIVE and CONTENT were claimed reportable and answered
+ * by none of them, on every node class at once, and no build or test could see it.
+ *
+ * The BUILDERS stay role-specific, because they must: a gateway's VARIANT packs none because it
+ * produces no telemetry, and its STATUS carries mesh and peer tables a sensor has nothing to put
+ * in. What stops being role-specific is the DISPATCH -- the mapping from a type to the builder for
+ * it -- which is now one function over a table indexed BY THE TYPE ITSELF, so a type the library
+ * calls reportable and the layer has no entry for is a hole with a name instead of silence.
+ *
+ * `ctx` is the node layer's own state, exactly as the emitter seam above takes it, and arrives the
+ * same way: through iotdata_node_schedule_attach(). An empty answer is an answer, so an entry
+ * returning 0 is correct and only a MISSING entry is a fault.
+ *
+ * THE SELECTION IS A BYTE STRING AND ITS MEANING IS THE SUBJECT'S -- `sel`/`sellen`, verbatim the
+ * bytes a REQUEST carries after the subject byte. It replaced a lone `uint8_t scope`, and the
+ * reason is that a scope byte cannot carry a selection: CONTENT is asked for one object by a u24
+ * content-id, which does not fit in a byte and has nowhere else to travel. Carrying the string
+ * instead costs nothing and ends an adaptation that was already being done by hand -- SETTINGS'
+ * builder has always taken (sel, sellen), and the dispatch below used to synthesise a one-element
+ * list from the scope byte to feed it.
+ *
+ * NO SELECTION MEANS EVERYTHING, which is why sellen 0 is not an error: it is the common case, and
+ * it is what every caller not answering an explicit request passes.
+ *
+ * Each subject reads the string its own way, and the vocabularies are in TABLE 2 of iotdata_node.h:
+ *
+ *   STATUS    sel[0] = the group bitmask         CONFIG   sel[0] = ALL or WRITTEN
+ *   VARIANT   sel[0] = the WANT bitmask          CONTENT  sel[0] = the scope, then u24 ids
+ *   SETTINGS  a LIST of SETTINGS keys            VERSION / CONTROL / DIAGNOSTICS   ignored
+ *
+ * so a subject wanting only a scope reads iotdata_node_select_scope() and is done.
+ */
+typedef int (*iotdata_node_build_fn)(void *ctx, uint8_t *buf, size_t size, const uint8_t *sel, uint8_t sellen, iotdata_node_partial_t *partial);
+
+/* The first selection byte, or 0 when nothing was selected -- which every subject whose selection
+   is a single scope byte reads, and which keeps "absent" and "zero" the same answer on purpose:
+   both mean "all of it", so a caller never has to decide which one it meant. */
+static inline uint8_t iotdata_node_select_scope(const uint8_t *const sel, const uint8_t sellen) {
+    return (sel != NULL && sellen > 0u) ? sel[0] : 0u;
+}
+
 typedef struct {
     /* What this instance HAS -- the rest of VERSION (chip, IDF, stamp, eFuse serial) is detected
        by iotdata_node_version.h and needs nothing from the app. May be NULL. */
@@ -139,6 +191,12 @@ typedef struct {
        senses and relays, which is coming, fills the group in and answers the mesh scope as a
        relay does, without needing a second callback to do it. */
     iotdata_node_status_fn status;
+    /* Optional, and filled by the CONTENT MODULE rather than by the app: the volume summary STATUS
+       carries since the per-object table went (§15). A node with no content module leaves it NULL
+       and omits the group, exactly as a node in nobody's mesh omits that one. It is its own
+       callback and not part of `status` above because the app does not own these numbers -- the
+       module that can see both the store and the offers does. */
+    iotdata_node_status_content_fn status_content;
     iotdata_node_tx_fn tx;
     /* Optional: the same app-control seam the relay and the gateway have. `control_actions` is what
        it implements, so the CONTROL report can advertise it -- this layer cannot know, and a
@@ -164,6 +222,11 @@ typedef struct {
        because what a node does with an offer is the application's business. Absent, a CONTENT TLV
        is counted unknown, which is the truth for a node that keeps no offers. */
     iotdata_node_content_fn content;
+    /* Optional: the other direction -- what this node HAS, when asked. A callback for the reason
+       above, and the same seam the gateway's and the relay's own node layers install (§15): the
+       content module is what can see both the store and the offers. Absent, a CONTENT request is
+       answered EMPTILY, which is the truth for a node that holds nothing. */
+    iotdata_node_inventory_fn content_inventory;
     /* Optional, and BOTH OR NEITHER: a count with no row builder would advertise rows nothing can
        produce, and a row builder with no count would never be asked for one. */
     iotdata_node_table_count_fn table_count;
@@ -263,7 +326,17 @@ typedef struct {
        iotdata_node_schedule_attach(). */
     const iotdata_node_settings_t *sched_settings;
     iotdata_node_schedule_report_fn sched_report;
+    /* ITS BUILDERS, indexed by TLV type (X1): NULL means this header's own table, which is what an
+       end device wants. A layer that supplies one is answered from it for every type, so the table
+       it passes must cover every reportable type -- see iotdata_node_build(). */
+    const iotdata_node_build_fn *sched_build;
     void *sched_ctx;
+    /* REPORTS THAT DID NOT GO, which until X2 was the one thing a dropped report never recorded:
+       a builder that refused, or an encode that would not fit, returned false to a caller that had
+       nothing to say about it. A node under-reporting with no trace is the same complaint H1 and H2
+       make, so it gets a number. (No log line here: a platform header returns facts and the caller
+       picks the level -- see iotdata_platform_seam.) */
+    uint16_t stat_reports_failed;
     iotdata_encoder_t _encoder;
     iotdata_decoder_t _decoder;
     uint8_t _packet[IOTDATA_MAX_PACKET_SIZE];
@@ -316,6 +389,39 @@ static inline uint32_t iotdata_node_window_every_ms(const iotdata_node_t *const 
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* WHAT A REPORT'S VALUE MAY ACTUALLY HOLD, and the reason this is a function rather than a
+ * sizeof() at each call site (X2).
+ *
+ * A report is one TLV in one packet. Every paging builder used to be handed the PACKET budget as if
+ * it were the VALUE budget -- 256 where the room is 246 -- and a builder that filled what it was
+ * given produced a value the encoder then refused, silently: the relay's DIAGNOSTICS answered
+ * nothing at all whenever its recorder was non-empty, which is every state except the one the
+ * tests left it in. Worse, a kv block of exactly 256 is not even refused: every reader of one takes
+ * its length as a uint8_t, so 256 arrives as 0 and the report reads EMPTY.
+ *
+ * MEASURED against the encoder, with one presence byte: 246 encodes for a lone TLV and 247 is
+ * refused by iotdata_encode_tlv(); 243 encodes with a PARTIAL riding along and 244 is refused by
+ * iotdata_encode_end(). This returns 246 and 240 -- three short of each measured ceiling, because
+ * IOTDATA_TLV_VALUE_MAX reserves the worst-case presence width rather than the one byte a
+ * field-free report actually spends. That is deliberate: three bytes on a 240-byte page costs
+ * nothing, and the number stays correct if a report ever carries a field.
+ *
+ * A PARTIAL TLV costs its own header plus its value, which is the 6 bytes the bench measured.
+ */
+#define IOTDATA_NODE_PARTIAL_TLV_BYTES ((size_t)IOTDATA_TLV_HEADER_BYTES + (size_t)IOTDATA_NODE_PARTIAL_SIZE)
+
+/* IT TAKES THE PACKET SIZE AND NOT THE NODE, which is not a stylistic choice: a node layer of its
+   own -- the gateway's, the relay's -- never calls iotdata_node_attach(), so `n->cfg` is NULL on
+   its iotdata_node_t and anything reading a budget through it would fault. More than that, the
+   caller must pass THE SAME number it then hands iotdata_encode_begin(), or this computes room in
+   a packet of one size for a buffer of another, which is the X2 bug moved rather than fixed. */
+static inline size_t iotdata_node_value_room(const size_t packet, const bool paging) {
+    /* the same subtraction IOTDATA_TLV_VALUE_BUDGET makes, against the packet actually in hand */
+    const size_t fixed = ((size_t)IOTDATA_HEADER_BITS + 7u) / 8u + (size_t)IOTDATA_PRES_MAXIMUM + (size_t)IOTDATA_TLV_HEADER_BYTES + (paging ? IOTDATA_NODE_PARTIAL_TLV_BYTES : 0u);
+    const size_t room = (packet > fixed) ? packet - fixed : 0u;
+    return room < (size_t)IOTDATA_TLV_LENGTH_MAX ? room : (size_t)IOTDATA_TLV_LENGTH_MAX;
+}
 
 static inline size_t iotdata_node_packet_budget(const iotdata_node_t *const n) {
     const iotdata_node_params_t *const cfg = n->cfg;
@@ -456,7 +562,17 @@ static inline bool iotdata_node_receive_append(const iotdata_node_t *const n, io
      * window is open or about to be, so the countdown is zero. A node that wanted to state a future
      * window -- transmit at noon, listen in the evening -- would pass it here, but it must not until
      * the holder side acts on it (iotdata_node_down.h holds such a window rather than serving it). */
-    const size_t kvlen = iotdata_node_receive_build(kv, sizeof(kv), cfg->receive_always ? 0u : iotdata_node_window_s(n), 0, 0);
+    /* THE KIND MASK COMES FROM THE RULE, which is what makes it manageable: a node advertises what
+       its own RECEIVE rule says its windows are for, so narrowing one is a SETTINGS write over the
+       air rather than a firmware change (U2). 0 -- every node's default -- states nothing and costs
+       no bytes.
+       THE DELAY IS STILL 0, AND THAT IS THE RECORDED STATE rather than an omission: letting an
+       application state one is the producer half of a FUTURE IMPLEMENTATION (NOTES_NODE §3.1), and
+       it is not worth having without the holder half -- a stated delay is held until the next snoop
+       rather than woken for, so it would cost a delivery instead of earning one. A node that wants
+       to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
+    const size_t kvlen = iotdata_node_receive_build(kv, sizeof(kv), cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u,
+                                                    (cfg->settings != NULL) ? iotdata_node_settings_kinds(cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
     return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, kv, (uint8_t)kvlen) == IOTDATA_OK;
 }
 
@@ -537,13 +653,14 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
     uint8_t packed = 0;
     bool more = false;
     if (cursor == 0u) {
-        const bool tables = (cfg->table_count != NULL && cfg->table_row != NULL);
-        iotdata_node_status_t s = {
-            .has_content = tables,
-            .content = tables ? cfg->table_count(IOTDATA_NODE_STATUS_CONTENT_ENTRY) : 0u,
-        };
+        iotdata_node_status_t s = { 0 };
         if (cfg->status)
             cfg->status(n->station, &s); /* the app knows its own uptime, battery, heap */
+        /* THE CONTENT VOLUME, from the module rather than from the app, and after it for the reason
+           the persistence health is after it: this layer holds the pointer and the app would only
+           be copying facts back out of it (§15). */
+        if (cfg->status_content)
+            cfg->status_content(&s.content);
         s.has_image = iotdata_node_firmware_image_status(&s.image);
         s.has_persist = _iotdata_node_persist_status(cfg->state, &s.persist);
         if (iotdata_node_status_pack(&kv, &s, scope) < 0)
@@ -571,8 +688,10 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
                completes, so a page that stopped mid-table had `ri` reset to 0 under it and the
                cursor said "this table, first row" every single time. The report then re-sent its
                first page for as long as the caller kept asking. Nothing caught it because every
-               table in this tree happens to fit one frame -- the content table, which spans a
-               store AND a set of offers, is the first that does not. */
+               table in this tree happens to fit one frame -- it was the CONTENT table, spanning a
+               store and a set of offers, that did not, and that table has since become a summary
+               (§15). The fix stays, and so does the note: the next table to outgrow a frame would
+               walk into this again, and the tables that are left are tables of stations. */
             if (!more) {
                 ti++;
                 ri = 0;
@@ -653,9 +772,88 @@ static inline int iotdata_node_build_settings(const iotdata_node_t *const n, uin
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_t type, uint8_t *const buf, const size_t size, const uint8_t scope, iotdata_node_partial_t *const partial) {
+/* RECEIVE IS THE ONE DELIBERATE HOLE, and finding out why is most of what X1 bought.
+ *
+ * It looks like a three-line entry: iotdata_node_receive_build() has always packed the advert, and
+ * node-tlvs.md said as much ("RECEIVE's builder already exists and becomes an entry"). Wiring it
+ * made the relay stop reporting STATUS on its period, which is how the real shape turned up --
+ * iotdata_node_settings.h says it plainly: "RECEIVE's rule IS the window: its period is how often
+ * the window opens, its scope is how long it stays open". The record in the rules table is a
+ * WINDOW SPECIFICATION that iotdata_node_settings_window_s() and _interval_s() read as config. It
+ * is not a request to emit anything, and its default period is the same six hours as STATUS's --
+ * so a builder turns every node's window spec into a periodic report that also takes the one frame
+ * a tick that STATUS wanted.
+ *
+ * So answering a REQUEST for RECEIVE and firing RECEIVE's rule are two different changes, and only
+ * the first is wanted. That is H1, with the scheduler side it turns out to need, and it belongs to
+ * RECEIVE's own walk step beside the accepted-types question (E2/U2) rather than being smuggled in
+ * here. Until then the hole has a NAME: iotdata_node_build_missing() returns exactly RECEIVE, the
+ * tests assert exactly RECEIVE, and a tenth reportable type cannot arrive unnoticed. */
+
+/* CONTENT: THE INVENTORY, and an EMPTY ANSWER when no module is installed -- empty being a real
+   answer rather than a placeholder, which this header says for CONFIG ("answers a CONFIG request
+   with an empty report, which is an answer"), for DIAGNOSTICS ("a diagnostics request is still
+   ANSWERED") and for VARIANT ("an empty VARIANT is a report, not a failure to answer"). So a node
+   that holds nothing says so, instead of the silence a manager cannot tell apart from a node that
+   is gone.
+   NOT A KVR WHEN THERE IS ONE, because CONTENT is the one system TLV that never was: the module
+   returns packed positional bytes. The kvr below is only the empty case, where 0 bytes is 0 bytes
+   either way.
+   WIRED 2026-11-25 with §15's step 4, and it had to be: this layer's STATUS now reports the VOLUME
+   of what a node holds, so leaving the inventory a stub would have had one subject describing
+   content that the subject whose job it is denied having. */
+static inline int iotdata_node_build_content(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen,
+                                             iotdata_node_partial_t *const partial) {
+    if (n->cfg->content_inventory != NULL)
+        return n->cfg->content_inventory(buf, size, sel, sellen, partial);
+    iotdata_kvr_t kv;
+    iotdata_kvr_init(&kv, buf, size);
+    return kv.overflow ? -1 : (int)kv.len;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* THE ONE DISPATCH (X1). One mapping from a type to the builder for it, indexed by the type, for
+ * every node layer -- this header's own table below, or the layer's own when it attached one.
+ *
+ * It is ONE FUNCTION and the tables are not one table, which is the distinction the emitter seam
+ * above already draws: the state behind each layer stays its own layer's, so a sensor never
+ * compiles the gateway's answers. What they no longer get to disagree about is WHICH TYPES EXIST.
+ *
+ * A type the library calls reportable and the table has no entry for returns -1 -- the same as an
+ * unreportable type, but for the opposite reason, and the two are worth telling apart: use
+ * iotdata_node_build_missing() to find the holes. A COMPLETE table is the right shape because an
+ * empty answer is an answer, so there is no reportable type a node legitimately cannot answer.
+ */
+static inline iotdata_node_build_fn iotdata_node_build_entry(const iotdata_node_t *const n, const uint8_t type) {
+    if (!iotdata_node_tlv_is_reportable(type) || type >= (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT)
+        return NULL;
+    return (n->sched_build != NULL) ? n->sched_build[type] : NULL;
+}
+
+/* Every reportable type this node cannot answer, as a bitmask over the type numbers. 0 is a
+   complete table, which is what every layer owes; anything else names a hole, and a test asserting
+   this is what stops a tenth reportable type being added with nowhere to land. */
+static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n);
+
+static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_t type, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen,
+                                     iotdata_node_partial_t *const partial) {
+    if (!iotdata_node_tlv_is_reportable(type))
+        return -1;
+    if (n->sched_build != NULL) {
+        const iotdata_node_build_fn fn = (type < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT) ? n->sched_build[type] : NULL;
+        return (fn != NULL) ? fn(n->sched_ctx, buf, size, sel, sellen, partial) : -1;
+    }
+    /* NEITHER A LAYER'S TABLE NOR THIS HEADER'S PARAMETERS, which is a node nothing can answer for:
+       the builders below all read iotdata_node_params_t, and a node layer of its own never attaches
+       one (its parameters live in its own state). Refusing beats faulting -- and it is worth saying
+       that this is the shape of a MISSING iotdata_node_build_attach(), not of a node with nothing
+       to report. */
+    if (n->cfg == NULL)
+        return -1;
+    const uint8_t scope = iotdata_node_select_scope(sel, sellen);
     switch (type) {
-    /*IOTDATA_NODE_TLV_RECEIVE*/
+    /* IOTDATA_NODE_TLV_RECEIVE: the deliberate hole -- see above */
     case IOTDATA_NODE_TLV_VERSION:
         return iotdata_node_build_version(n, buf, size);
     case IOTDATA_NODE_TLV_VARIANT:
@@ -668,13 +866,28 @@ static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_
         return iotdata_node_build_control(n, buf, size);
     case IOTDATA_NODE_TLV_DIAGNOSTICS:
         return iotdata_node_build_diagnostics(n, buf, size, partial);
-    /*IOTDATA_NODE_TLV_DISCRIMINATOR*/
-    /*IOTDATA_NODE_TLV_CONTENT*/
+    case IOTDATA_NODE_TLV_CONTENT:
+        return iotdata_node_build_content(n, buf, size, sel, sellen, partial);
     case IOTDATA_NODE_TLV_SETTINGS:
-        return iotdata_node_build_settings(n, buf, size, scope ? &scope : NULL, scope ? 1u : 0u);
+        /* STRAIGHT THROUGH, because SETTINGS' selection was always a LIST of keys rather than a
+           scope -- this is the hand adaptation the seam change removed. */
+        return iotdata_node_build_settings(n, buf, size, sel, sellen);
     default:
-        return -1;
+        return -1; /* unreachable while the table above covers the reportable set */
     }
+}
+
+/* Defined after the dispatch because it asks it the question: for a layer with its own table the
+   entry is the answer, and for this header's own the switch above is exhaustive by construction,
+   so only an attached table can have holes. */
+static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n) {
+    uint16_t missing = 0;
+    if (n->sched_build == NULL)
+        return 0;
+    for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
+        if (iotdata_node_tlv_is_reportable(t) && iotdata_node_build_entry(n, t) == NULL)
+            missing = (uint16_t)(missing | (uint16_t)(1u << t));
+    return missing;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -682,8 +895,9 @@ static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_
 
 /* Reply with one system TLV, as an ordinary frame from us. A report says who SENT it, so there is
    no addressing to do -- whoever is listening republishes it. */
-/* `scope` only means anything to STATUS; 0 is "every group", which is what every caller that is
-   not answering an explicit request wants. */
+/* `sel`/`sellen` are the SUBJECT's selection, as the build seam above defines them; an empty
+   selection is "all of it", which is what every caller that is not answering an explicit request
+   passes. iotdata_node_report_scoped() is the one-scope-byte convenience over this. */
 /* One chunk of a report. `partial` NULL is the old behaviour exactly; non-NULL carries the walk
    across calls and comes back with `more` set while records remain.
  *
@@ -691,24 +905,39 @@ static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_
  * air back-to-back, and at 2.4kbps against a 180ms inter-frame floor that is a node colliding with
  * itself -- so a paged report goes out on the application's own transmit cadence, one chunk a
  * cycle. */
-static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint8_t type, const uint8_t scope, iotdata_node_partial_t *const partial) {
+static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint8_t type, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const partial) {
     const iotdata_node_params_t *const cfg = n->cfg;
     if (!cfg->tx)
         return false;
     iotdata_node_partial_begin(partial, n->sequence);
+    /* THE VALUE ROOM, not the packet budget (X2) -- and `partial != NULL` is the test for whether a
+       PARTIAL may ride along, decided BEFORE the builder runs because the builder needs the number.
+       A report handed a partial it then does not need spends 6 bytes it could have used, which is
+       the right way round: the other way round is a report that cannot be encoded. */
     const size_t budget = iotdata_node_packet_budget(n);
-    const int kvlen = iotdata_node_build(n, type, n->_kvbuf, budget < sizeof(n->_kvbuf) ? budget : sizeof(n->_kvbuf), scope, partial);
-    if (kvlen < 0)
+    const size_t room = iotdata_node_value_room(budget, partial != NULL);
+    const int kvlen = iotdata_node_build(n, type, n->_kvbuf, room < sizeof(n->_kvbuf) ? room : sizeof(n->_kvbuf), sel, sellen, partial);
+    if (kvlen < 0) {
+        n->stat_reports_failed++;
         return false;
+    }
     size_t len = 0;
-    if (iotdata_encode_begin(&n->_encoder, n->_packet, budget, 0, n->station, n->sequence) != IOTDATA_OK)
+    if (iotdata_encode_begin(&n->_encoder, n->_packet, budget, 0, n->station, n->sequence) != IOTDATA_OK) {
+        n->stat_reports_failed++;
         return false;
-    if (iotdata_node_partial_needed(partial) && !iotdata_node_partial_emit(&n->_encoder, partial))
+    }
+    if (iotdata_node_partial_needed(partial) && !iotdata_node_partial_emit(&n->_encoder, partial)) {
+        n->stat_reports_failed++;
         return false;
-    if (iotdata_encode_tlv(&n->_encoder, type, n->_kvbuf, (uint8_t)kvlen) != IOTDATA_OK)
+    }
+    if (iotdata_encode_tlv(&n->_encoder, type, n->_kvbuf, (uint8_t)kvlen) != IOTDATA_OK) {
+        n->stat_reports_failed++;
         return false;
-    if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK)
+    }
+    if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK) {
+        n->stat_reports_failed++;
         return false;
+    }
     n->stat_reports++;
     if (cfg->tx(n->_packet, len)) {
         iotdata_node_sequence_used(n);      /* only now: the rule is that a refused frame consumes nothing */
@@ -720,8 +949,15 @@ static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* One chunk, with a selection: the rest needs a caller that loops. */
+static inline bool iotdata_node_report_select(iotdata_node_t *const n, const uint8_t type, const uint8_t *const sel, const uint8_t sellen) {
+    return iotdata_node_report_paged(n, type, sel, sellen, &(iotdata_node_partial_t){ 0 });
+}
+
+/* The same, for the subjects whose selection is one scope byte. 0 stays "all of it" and travels as
+   NO selection, which is the same answer by the seam's own rule. */
 static inline bool iotdata_node_report_scoped(iotdata_node_t *const n, const uint8_t type, const uint8_t scope) {
-    return iotdata_node_report_paged(n, type, scope, &(iotdata_node_partial_t){ 0 }); /* one chunk; the rest needs a caller that loops */
+    return iotdata_node_report_select(n, type, (scope != 0u) ? &scope : NULL, (scope != 0u) ? 1u : 0u);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -750,14 +986,17 @@ static inline void iotdata_node_process_control(iotdata_node_t *const n, const u
     const uint8_t *val;
     while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
         /* REQUEST: [subject][selection...]. A subject that is a TLV type is answered by a report of
-           that type; STATUS reads the selection as a scope, and every other type answers in full. */
+           that type, and THE SELECTION GOES THROUGH VERBATIM -- it used to be read here, as one
+           byte, for STATUS alone, which is why no other subject could be asked a narrowed question
+           over the air. What the bytes mean is the subject's, so this layer does not look at them:
+           an empty tail is "all of it" and a subject that has no vocabulary ignores whatever came. */
         if (key == IOTDATA_NODE_CONTROL_REQUEST && vlen >= 1) {
             const uint8_t subject = val[0];
             /* counted a request only once it is one we can answer: NODE and MESH have nothing to
                report, and a subject we do not implement is unknown rather than serviced */
             if (iotdata_node_tlv_is_reportable(subject)) {
                 n->stat_requests++;
-                (void)iotdata_node_report_scoped(n, subject, (subject == IOTDATA_NODE_TLV_STATUS && vlen >= 2) ? val[1] : 0u);
+                (void)iotdata_node_report_select(n, subject, (vlen > 1u) ? val + 1 : NULL, (uint8_t)(vlen - 1u));
             } else
                 n->stat_unknown++;
         } else if (key == IOTDATA_NODE_CONTROL_CONTROL && vlen >= 2) { /* CONTROL: [subject][action][args...] */
@@ -910,6 +1149,22 @@ static inline void iotdata_node_schedule_attach(iotdata_node_t *const n, const i
     n->sched_ctx = ctx;
 }
 
+/* SAY WHOSE BUILDERS, which is a SEPARATE call from the one above on purpose (X1).
+ *
+ * The rules and the emitter cannot be known until there are settings to read, so the layers attach
+ * those late -- the relay from node_settings_attach(), which "most callers pass NULL". The builders
+ * are known the moment the layer exists, and the difference matters: a layer that had its own
+ * builders but had not attached yet would otherwise be answered from THIS header's table instead,
+ * silently, which is a worse failure than the one X1 set out to remove. So this is called from the
+ * layer's begin(), where it cannot be skipped.
+ *
+ * `build` must cover every type iotdata_node_tlv_is_reportable() admits; iotdata_node_build_missing()
+ * is the assertion, and an entry that answers emptily is a complete entry. */
+static inline void iotdata_node_build_attach(iotdata_node_t *const n, const iotdata_node_build_fn *const build, void *const ctx) {
+    n->sched_build = build;
+    n->sched_ctx = ctx;
+}
+
 static inline uint8_t _iotdata_node_sched_slot(const uint8_t ri, const uint8_t j) {
     return (uint8_t)(ri * (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX + j);
 }
@@ -943,7 +1198,7 @@ static inline uint32_t _iotdata_node_sched_due_in(const iotdata_node_t *const n,
             return UINT32_MAX; /* a rule with no cadence says never, and never is a value */
         /* THE FIRST ONE CARRIES THE PHASE, and every one after it inherits it for free, because a
            firing stamps the instant it actually went. */
-        const uint32_t every = (uint32_t)r->period_m * 60000u + (_iotdata_node_sched_stamped(n, slot) ? 0u : n->sched_jitter_ms);
+        const uint32_t every = (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS + (_iotdata_node_sched_stamped(n, slot) ? 0u : n->sched_jitter_ms);
         return (since >= every) ? 0u : (every - since);
     }
     case IOTDATA_NODE_TRIGGER_ON_CHANGE:
@@ -952,7 +1207,7 @@ static inline uint32_t _iotdata_node_sched_due_in(const iotdata_node_t *const n,
             return UINT32_MAX; /* nothing has happened: not waiting, not late */
         if (!_iotdata_node_sched_stamped(n, slot))
             return 0u; /* never emitted, so there is no floor to serve */
-        const uint32_t floor_ms = (uint32_t)r->period_m * 60000u;
+        const uint32_t floor_ms = (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS;
         return (since >= floor_ms) ? 0u : (floor_ms - since);
     }
     default:
@@ -1173,9 +1428,23 @@ static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uin
                 continue;
             const uint8_t slot = _iotdata_node_sched_slot(ri, j);
             /* THE BUILDER DOES THE REST, and it is the subject's own -- this layer hands over a
-               scope and asks. `specific` reaches it once the dispatch carries it (X1); until then a
-               rule that narrows by category still schedules correctly and reports in full. */
-            if (_iotdata_node_sched_emit(n, set->report[ri].subject, (uint8_t)r->scope, now_ms)) {
+               scope and asks. The dispatch CAN carry a selection now, so `specific` is no longer
+               blocked on plumbing; what it is blocked on is a per-subject answer to how a rule's
+               two u16 fields project onto a selection string, and that is not uniform. Projecting
+               them blindly would break SETTINGS, whose selection is a LIST OF KEYS: a rule with
+               scope 0 and specific 0 would arrive as three zero bytes and read as "the station
+               three times", silently dropping the rules from every scheduled settings report. So
+               the scope byte alone goes through, exactly as before, until each subject says what
+               its rule should select. */
+            /* AND ONE SUBJECT'S SCOPE MUST NOT GO THROUGH AT ALL, which is E3's finding sitting in
+               live code: a scope byte is a SELECTOR, and RECEIVE's scope is a window LENGTH in
+               seconds -- so a 300-second window truncates to 44 and would be read as a selector.
+               Nothing has read it yet because RECEIVE has no builder (H1), which is exactly why it
+               is worth closing now rather than when H1 walks into it: this passes NOTHING for that
+               subject instead of something wrong, and RECEIVE's producer reads the length from
+               iotdata_node_settings_window_s(), where the name carries the unit. */
+            const uint8_t select = (set->report[ri].subject == (uint8_t)IOTDATA_NODE_TLV_RECEIVE) ? 0u : (uint8_t)r->scope;
+            if (_iotdata_node_sched_emit(n, set->report[ri].subject, select, now_ms)) {
                 n->sched_last_ms[ri][j] = now_ms;
                 n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
                 n->sched_tries[ri][j] = 0;

@@ -25,6 +25,17 @@
 #define IOTDATA_NODE_CONTROL_TARGETS_MAX 8
 #endif
 
+/* How many content objects one request may name -- the CONTENT selection's set (§15). Bounded here
+   and NOT in the wire codec, which walks the ids where they lie and so needs no maximum at all:
+   this is the bound on the ARGS STRUCT, which is a fixed-size thing a console fills from argv. The
+   same number as the targets above, for the same human reason rather than any wire one -- a set
+   somebody types is a handful, and the question with no ids is what asking about more of them is
+   for. Naming more than fit is REFUSED, never truncated: a silently shortened selection answers a
+   different question from the one that was asked, and answers it in the affirmative. */
+#ifndef IOTDATA_NODE_CONTROL_CONTENTS_MAX
+#define IOTDATA_NODE_CONTROL_CONTENTS_MAX 8
+#endif
+
 /*
  * THE MQTT MANAGEMENT CHANNEL. Requests arrive on one flat topic; everything a station has to say
  * goes out under a subtree, at <prefix>/manage/from/<station>, keyed the same way the telemetry
@@ -60,6 +71,7 @@ typedef enum {
     IOTDATA_NODE_CONTROL_ARG_FIXED,            /* a u8 the command itself fixes (enable = 1, disable = 0) */
     IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS,     /* a u8 from "scope", read as STATUS_SCOPE_* (which groups) */
     IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER,     /* a u8 from "scope", read as FILTER_SCOPE_* (which entries) */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT,    /* { u8 scope, u24 id ... } -- CONTENT's scope, and optionally a set of objects */
     IOTDATA_NODE_CONTROL_ARG_STATION,          /* { u16 station, u8 action } -- the action fixed by the command */
     IOTDATA_NODE_CONTROL_ARG_STATION_ACTION,   /* { u16 station, u8 action } -- the action named in the request */
     IOTDATA_NODE_CONTROL_ARG_REPORTS,          /* not one key: every report that can be asked for */
@@ -134,8 +146,16 @@ typedef struct {
     uint16_t station;      /* the station a mesh command acts ON, which is not the target */
     uint8_t scope_status;  /* STATUS_SCOPE_* bits; 0 = every group */
     uint8_t scope_filter;  /* FILTER_SCOPE_*; ALL when unsaid */
+    uint8_t scope_content; /* CONTENT_SCOPE_*; ITEMS when unsaid, which is the unqualified question */
     uint8_t action;        /* FILTERS_BLOCK / _ALLOW / _NONE */
     uint32_t content;      /* a content id: 24 bits, 0 when unsaid (and 0x000xxx is unaddressable) */
+    /* AND THE SET, for the one argument kind that takes one: CONTENT's selection may name several
+       objects (§15). `content` is simply the first of them, exactly as `target` is the first of
+       `targets`, so every command that wants one id reads what it always read and this array is
+       the general case. These are IDS, not bytes -- nothing here holds content. */
+    uint32_t contents[IOTDATA_NODE_CONTROL_CONTENTS_MAX];
+    uint8_t contents_count;
+    bool contents_overflow; /* the request named more than fit: refused, not truncated */
     /* A MANIFEST's fields, and they are exactly the ones the bytes cannot say: a node authoring an
        entry reads the size and the gross hash out of its own store, so there is nothing here that
        could be mistyped into a wrong offer. INDEFINITE is the default expiry rather than zero
@@ -228,7 +248,7 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "stat", _REQ(IOTDATA_NODE_TLV_STATUS), IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
     { "conf", _REQ(IOTDATA_NODE_TLV_CONFIG), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "diag", _REQ(IOTDATA_NODE_TLV_DIAGNOSTICS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "cont", _REQ(IOTDATA_NODE_TLV_CONTENT), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "cont", _REQ(IOTDATA_NODE_TLV_CONTENT), IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
     /* SETTINGS WAS MISSING FROM HERE, which meant the one TLV that configures the protocol could not
        be ASKED for -- a manager could only see a node's schedule as a side effect of `reports`, and
        could not see it at all on a node whose other builders were refusing. Half of H6; the other
@@ -352,6 +372,27 @@ static inline bool iotdata_node_control_build(iotdata_kvr_t *const kv, const iot
             v[n++] = want;
         break;
     }
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT:
+        /*
+         * THE SCOPE BYTE GOES WHENEVER AN ID FOLLOWS, even when it is zero, because an id's
+         * MEANING is its position: the builder reads the selection as [scope][id:u24]* and a
+         * dropped leading zero would slide every id one byte left and make the first two bytes of
+         * the first one read as a scope and a part of an id. The STATUS case above can omit a zero
+         * because nothing follows it.
+         *
+         * With no ids and the ITEMS scope, nothing goes at all -- the empty selection, which the
+         * seam defines as "everything" and which is exactly what `cont` with no words means.
+         */
+        if (a->contents_count > 0u) {
+            v[n++] = a->scope_content;
+            for (uint8_t ci = 0; ci < a->contents_count; ci++) {
+                v[n++] = (uint8_t)(a->contents[ci] >> 16);
+                v[n++] = (uint8_t)(a->contents[ci] >> 8);
+                v[n++] = (uint8_t)a->contents[ci];
+            }
+        } else if (a->scope_content != 0u)
+            v[n++] = a->scope_content;
+        break;
     case IOTDATA_NODE_CONTROL_ARG_STATION:
     case IOTDATA_NODE_CONTROL_ARG_STATION_ACTION:
         v[n++] = (uint8_t)(a->station >> 8);
@@ -588,6 +629,32 @@ static inline bool _iotdata_node_control_argv_args(const iotdata_node_control_co
             return false;
         args->scope_filter = iotdata_node_control_scope_filter(argv[first]);
         return true;
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT:
+        /* POSITIONAL: [<scope>] [<id> ...], and an id cannot be typed without the scope -- not a
+           parser convenience but the wire's shape, since the scope byte is what puts the first id
+           at the offset the builder reads it from.
+           ONE WORD PER ID, which is how a console says a list: `cont items 1a2b3c 4d5e6f`. Too
+           many is a PARSE FAILURE rather than a truncation, so the answer a selection gets is
+           always the one that was asked for. */
+        if (n == 0)
+            return true;
+        if (!iotdata_node_content_scope_is_valid(argv[first]))
+            return false;
+        args->scope_content = iotdata_node_content_scope_from_name(argv[first]);
+        if (n - 1 > (int)IOTDATA_NODE_CONTROL_CONTENTS_MAX)
+            return false;
+        for (int ai = first + 1; ai < argc; ai++) {
+            if (!_iotdata_node_control_is_content(argv[ai]))
+                return false;
+            /* A ZERO IS NOT AN ID AND SO IS NOT A SELECTION -- 0 is "unsaid" in every medium that
+               reaches this struct, and §4 leaves it unassignable, so typing it asks the unqualified
+               question rather than a question about nothing. */
+            const uint32_t cid = iotdata_node_control_content(argv[ai]);
+            if (cid != 0u)
+                args->contents[args->contents_count++] = cid;
+        }
+        args->content = args->contents[0];
+        return true;
     case IOTDATA_NODE_CONTROL_ARG_CONTENT:
         if (n != 1 || !_iotdata_node_control_is_content(argv[first]))
             return false;
@@ -693,6 +760,8 @@ static inline const char *iotdata_node_control_argv_help(const iotdata_node_cont
         return " [all|manual|auto]";
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS:
         return " [node|mesh]";
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT:
+        return " [items|manifests] [id ...]";
     case IOTDATA_NODE_CONTROL_ARG_CONTENT:
         return " <id>";
     case IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE:
@@ -806,6 +875,47 @@ static inline uint8_t _iotdata_node_control_json_targets(const cJSON *const j, u
     return n;
 }
 
+/* ONE content id, however JSON spelled it. A STRING is read the way the console reads a word --
+   bare hex -- so that `{"cmd":"content-delete","content":"1a2b3c"}` and `content delete 1a2b3c`
+   name one file. A number is accepted too and is then plainly decimal, which is what JSON means by
+   a number. Anything else, or nothing, is 0: unsaid. */
+static inline uint32_t _iotdata_node_control_json_content(const cJSON *const j) {
+    if (cJSON_IsString(j) && j->valuestring != NULL)
+        return iotdata_node_control_content(j->valuestring);
+    if (cJSON_IsNumber(j) && j->valuedouble >= 0.0 && j->valuedouble <= 16777215.0)
+        return (uint32_t)j->valuedouble;
+    return 0u;
+}
+
+/* The CONTENT selection's ids: an ARRAY, or a single value for the one-object question, which are
+   the same two spellings `target` takes above and for the same reason -- asking about one object is
+   the common case and must not have to be written as a list of one.
+   A ZERO IS DROPPED rather than stored, because 0 is "unsaid" everywhere this struct is filled from
+   and §4 leaves it unassignable, so `"content":0` asks the unqualified question. NO DE-DUPLICATION,
+   unlike the targets above: a repeated target would send the same frame twice, while a repeated id
+   costs three bytes and changes no answer -- the codec that reads them says so. */
+static inline uint8_t _iotdata_node_control_json_contents(const cJSON *const j, uint32_t *const out, const uint8_t max, bool *const overflow) {
+    uint8_t n = 0;
+    *overflow = false;
+    if (cJSON_IsArray(j)) {
+        const cJSON *e = NULL;
+        cJSON_ArrayForEach(e, j) {
+            const uint32_t id = _iotdata_node_control_json_content(e);
+            if (id == 0u)
+                continue;
+            if (n < max)
+                out[n++] = id;
+            else
+                *overflow = true; /* silently dropping an object the caller named is not an option */
+        }
+        return n;
+    }
+    const uint32_t id = _iotdata_node_control_json_content(j);
+    if (id != 0u)
+        out[n++] = id;
+    return n;
+}
+
 static inline const iotdata_node_control_command_t *iotdata_node_control_from_json(const cJSON *const root, iotdata_node_control_args_t *const args) {
     if (root == NULL || args == NULL)
         return NULL;
@@ -826,15 +936,12 @@ static inline const iotdata_node_control_command_t *iotdata_node_control_from_js
     const char *const scope = _iotdata_node_control_json_str(root, "scope");
     args->scope_status = iotdata_node_control_scope_status(scope);
     args->scope_filter = iotdata_node_control_scope_filter(scope);
+    args->scope_content = iotdata_node_content_scope_from_name(scope);
     args->action = iotdata_node_control_action(_iotdata_node_control_json_str(root, "action"));
-    /* A content id as a JSON STRING, read the same way the console reads it -- bare hex -- so that
-       `{"cmd":"content-delete","content":"1a2b3c"}` and `content delete 1a2b3c` name one file. A
-       number is accepted too and is then plainly decimal, which is what JSON means by a number. */
-    const cJSON *const jcontent = cJSON_GetObjectItem(root, "content");
-    if (cJSON_IsString(jcontent) && jcontent->valuestring != NULL)
-        args->content = iotdata_node_control_content(jcontent->valuestring);
-    else if (cJSON_IsNumber(jcontent) && jcontent->valuedouble >= 0.0 && jcontent->valuedouble <= 16777215.0)
-        args->content = (uint32_t)jcontent->valuedouble;
+    /* A content id, or a LIST of them for the one command that takes a set (§15) -- `content` is
+       simply the first, exactly as `target` is the first of `targets`. */
+    args->contents_count = _iotdata_node_control_json_contents(cJSON_GetObjectItem(root, "content"), args->contents, IOTDATA_NODE_CONTROL_CONTENTS_MAX, &args->contents_overflow);
+    args->content = args->contents[0];
     /* A MANIFEST's fields BY NAME, which is the medium that wants them that way -- a console types
        them positionally because four optional words in a row is still readable, and a request
        written by a program should not have to count commas. Each keeps the console's default when
