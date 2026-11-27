@@ -149,13 +149,12 @@ static void test_console(void) {
         /* MORE THAN FIT IS REFUSED, not truncated -- a selection cut down to size would be answered
            in full, and the answer would describe a question nobody asked. */
         char *many[2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1];
-        many[0] = (char *)(uintptr_t) "cont";
-        many[1] = (char *)(uintptr_t) "items";
+        many[0] = (char *)(uintptr_t)"cont";
+        many[1] = (char *)(uintptr_t)"items";
         for (size_t i = 0; i < (size_t)IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1u; i++)
-            many[2 + i] = (char *)(uintptr_t) "1a2b3c";
+            many[2 + i] = (char *)(uintptr_t)"1a2b3c";
         iotdata_node_control_args_t ma;
-        CHECK(iotdata_node_control_from_argv(2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX, many, &ma, NULL) != NULL && ma.contents_count == IOTDATA_NODE_CONTROL_CONTENTS_MAX,
-              "as many ids as fit parse");
+        CHECK(iotdata_node_control_from_argv(2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX, many, &ma, NULL) != NULL && ma.contents_count == IOTDATA_NODE_CONTROL_CONTENTS_MAX, "as many ids as fit parse");
         CHECK(iotdata_node_control_from_argv(2 + IOTDATA_NODE_CONTROL_CONTENTS_MAX + 1, many, &ma, NULL) == NULL, "and one more does not parse at all");
     }
 
@@ -272,6 +271,17 @@ static void test_media_agree(void) {
         { "{\"cmd\":\"diag-bbox-enable\"}", 3, { "diag", "bbox", "enable" } },
         { "{\"cmd\":\"stat\",\"scope\":\"mesh\"}", 2, { "stat", "mesh" } },
         { "{\"cmd\":\"vers\"}", 1, { "vers" } },
+        /* A KEY SELECTION, which is the one argument whose words belong to the SUBJECT rather than
+           to this layer -- so the two media resolving it to the same bytes is what proves the
+           resolution happens in one place (the key table) and not twice. A JSON STRING and a JSON
+           ARRAY are both accepted, for the reason `target` and `content` already are. */
+        { "{\"cmd\":\"vers\",\"keys\":\"serial\"}", 2, { "vers", "serial" } },
+        { "{\"cmd\":\"vers\",\"keys\":\"serial,image\"}", 3, { "vers", "serial", "image" } },
+        { "{\"cmd\":\"vers\",\"keys\":[\"serial\",\"image\"]}", 3, { "vers", "serial", "image" } },
+        /* and the spelling rule is the key table's: case and -/_ do not matter, through either */
+        { "{\"cmd\":\"vers\",\"keys\":\"SERIAL\"}", 2, { "vers", "Serial" } },
+        { "{\"cmd\":\"sett\",\"keys\":\"station\"}", 2, { "sett", "station" } },
+        { "{\"cmd\":\"sett\"}", 1, { "sett" } },
         /* THE OFFERS HALF, which is the one place the two media take the same fields in different
            SHAPES: a console reads four optional words positionally, a request names them. Identical
            bytes is the only thing that keeps those two readings honest. */
@@ -300,7 +310,7 @@ static void test_media_agree(void) {
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         cJSON *const root = cJSON_Parse(cases[i].json);
         iotdata_node_control_args_t ja, ca;
-        const iotdata_node_control_command_t *const jc = iotdata_node_control_from_json(root, &ja);
+        const iotdata_node_control_command_t *const jc = iotdata_node_control_encode_json(root, &ja);
         char *v[8];
         for (int k = 0; k < cases[i].argc; k++)
             v[k] = (char *)(uintptr_t)cases[i].argv[k];
@@ -353,8 +363,7 @@ static void test_content_request_bytes(void) {
         /* A SET IS THE SAME BYTES, REPEATED, with no count and no separator: the length says how
            many, which is the one arithmetic that cannot disagree with the payload. */
         { IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 2u, { 0x1a2b3cu, 0x4d5e6fu }, 8u, { IOTDATA_NODE_TLV_CONTENT, 0x00u, 0x1au, 0x2bu, 0x3cu, 0x4du, 0x5eu, 0x6fu }, "two ids, back to back, in the order given" },
-        { IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 3u, { 0x1a2b3cu, 0x4d5e6fu, 0x001005u }, 11u,
-          { IOTDATA_NODE_TLV_CONTENT, 0x01u, 0x1au, 0x2bu, 0x3cu, 0x4du, 0x5eu, 0x6fu, 0x00u, 0x10u, 0x05u }, "and three in the other scope" },
+        { IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, 3u, { 0x1a2b3cu, 0x4d5e6fu, 0x001005u }, 11u, { IOTDATA_NODE_TLV_CONTENT, 0x01u, 0x1au, 0x2bu, 0x3cu, 0x4du, 0x5eu, 0x6fu, 0x00u, 0x10u, 0x05u }, "and three in the other scope" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         iotdata_node_control_args_t a = { 0 };
@@ -385,7 +394,7 @@ static void test_report(void) {
 
     iotdata_kvr_init(&kv, buf, sizeof(buf));
     const iotdata_node_control_report_t plain = { .actions = NULL, .actions_count = 0 };
-    CHECK(iotdata_node_control_pack(&kv, &plain) > 0, "packed");
+    CHECK(iotdata_node_control_encode(&kv, &plain, NULL, 0) > 0, "packed");
     /* the seven every node answers */
     uint8_t seen = 0;
     size_t cur = 0;
@@ -401,7 +410,7 @@ static void test_report(void) {
        with a scope bit, so the inventory must carry STATUS_REQUEST and nothing table-shaped. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
     const iotdata_node_control_report_t meshy = { .actions = own, .actions_count = (uint8_t)(sizeof(own) / 2u) };
-    CHECK(iotdata_node_control_pack(&kv, &meshy) > 0, "packed");
+    CHECK(iotdata_node_control_encode(&kv, &meshy, NULL, 0) > 0, "packed");
     bool status = false, mine = false, reboot = false;
     cur = 0;
     while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen)) {
@@ -420,7 +429,151 @@ static void test_report(void) {
        node claiming less than it can do, which is a worse lie than claiming more */
     uint8_t small[4];
     iotdata_kvr_init(&kv, small, sizeof(small));
-    CHECK(iotdata_node_control_pack(&kv, &meshy) == -1, "a short buffer is an error");
+    CHECK(iotdata_node_control_encode(&kv, &meshy, NULL, 0) == -1, "a short buffer is an error");
+
+    /* AND THE INVENTORY NARROWS BY KEY, because it has two halves gathered from different places:
+       REQUEST is what you may ASK this node for, CONTROL is what you may TELL it to do. TABLE 2b
+       used to say an inventory has no parts; it has exactly two. */
+    for (int half = 0; half < 2; half++) {
+        const uint8_t want = half ? (uint8_t)IOTDATA_NODE_CONTROL_CONTROL : (uint8_t)IOTDATA_NODE_CONTROL_REQUEST;
+        iotdata_kvr_init(&kv, buf, sizeof(buf));
+        CHECK(iotdata_node_control_encode(&kv, &meshy, &want, 1) > 0, half ? "the verbs alone pack" : "the askables alone pack");
+        uint8_t other = 0, ours = 0;
+        cur = 0;
+        while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen))
+            (key == want) ? ours++ : other++;
+        CHECK(ours > 0 && other == 0, half ? "and carry CONTROL entries and nothing else" : "and carry REQUEST entries and nothing else");
+    }
+    /* A KEY THIS SUBJECT HAS NOTHING FOR IS AN EMPTY ANSWER, not a refusal: the question was
+       understood. (0x02 is not a CONTROL key; it is in the same reserved space every subject has.) */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_control_encode(&kv, &meshy, (const uint8_t[]){ 0x02 }, 1) == 0, "a key the inventory has nothing for gives an empty report, not an error");
+}
+
+/* WHAT A QUALIFIED REQUEST PUTS ON THE AIR. `[ VERSION ][ SERIAL ]` is the shape iotdata_node.h
+   has documented since the CONTROL keys were written, and until 2026-11-26 no medium could build
+   it and no node could read it. The bytes are asserted literally because that sentence in the
+   header is the specification: one key byte after the subject, in the order they were named, and
+   NOTHING at all when nothing was named. */
+static void test_version_request_bytes(void) {
+    printf("a VERSION request carries [subject][key...], and nothing when no key was named\n");
+    const iotdata_node_control_command_t *const c = iotdata_node_control_find("vers");
+    CHECK(c != NULL && c->arg == IOTDATA_NODE_CONTROL_ARG_KEYS, "`vers` takes a key list");
+    if (c == NULL)
+        return;
+
+    uint8_t buf[32];
+    iotdata_kvr_t kv;
+    iotdata_node_control_args_t a;
+    char *v[8];
+    size_t cur;
+    uint8_t key, vlen;
+    const uint8_t *val;
+
+#define BUILD(argc_, ...) \
+    do { \
+        const char *const words[] = { __VA_ARGS__ }; \
+        for (int k = 0; k < (argc_); k++) \
+            v[k] = (char *)(uintptr_t)words[k]; \
+        iotdata_kvr_init(&kv, buf, sizeof(buf)); \
+        const iotdata_node_control_command_t *const cc = iotdata_node_control_from_argv((argc_), v, &a, NULL); \
+        if (cc != NULL) \
+            (void)iotdata_node_control_build(&kv, cc, &a); \
+        cur = 0; \
+    } while (0)
+
+    BUILD(1, "vers");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_CONTROL_REQUEST && vlen == 1 && val[0] == IOTDATA_NODE_TLV_VERSION,
+          "`vers` is the subject alone -- byte for byte the request it was before keys existed");
+
+    BUILD(2, "vers", "serial");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_VERSION && val[1] == IOTDATA_NODE_VERSION_SERIAL,
+          "`vers serial` is [VERSION][SERIAL], which is the sentence the header already contained");
+
+    BUILD(3, "vers", "serial", "image");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 3 && val[1] == IOTDATA_NODE_VERSION_SERIAL && val[2] == IOTDATA_NODE_VERSION_IMAGE, "and two keys are two bytes, in the order they were typed");
+
+    /* A WORD THAT IS NOT A KEY DOES NOT PARSE, and says WHICH word. Dropping it would ask a
+       narrower question that comes back answered in full confidence -- the same failure a
+       truncated content selection would be, one layer up. */
+    BUILD(2, "vers", "mesh");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "`vers mesh` does not parse: `mesh` is another subject's word");
+    CHECK(strcmp(a.keys_unknown, "mesh") == 0, "and the word itself comes back, because `one of your keys is wrong` answers nothing");
+    BUILD(2, "vers", "3");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "nor does a bare key NUMBER -- these are names, so `vers 3` is not the serial by accident");
+
+    /* TOO MANY IS REFUSED, NOT TRUNCATED, for the reason the contents bound gives. */
+    {
+        char *many[2 + IOTDATA_NODE_CONTROL_KEYS_MAX + 1];
+        iotdata_node_control_args_t ma;
+        many[0] = (char *)(uintptr_t)"vers";
+        for (int k = 1; k <= (int)IOTDATA_NODE_CONTROL_KEYS_MAX + 1; k++)
+            many[k] = (char *)(uintptr_t)"serial";
+        CHECK(iotdata_node_control_from_argv(1 + (int)IOTDATA_NODE_CONTROL_KEYS_MAX, many, &ma, NULL) != NULL && ma.keys_count == IOTDATA_NODE_CONTROL_KEYS_MAX, "as many keys as the struct holds parse");
+        CHECK(iotdata_node_control_from_argv(2 + (int)IOTDATA_NODE_CONTROL_KEYS_MAX, many, &ma, NULL) == NULL && ma.keys_overflow, "and one more does not parse at all");
+    }
+
+    /* THE OTHER SUBJECT THAT TAKES ONE, whose builder has read a key list since it was written. */
+    BUILD(2, "sett", "station");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_SETTINGS && val[1] == IOTDATA_NODE_SETTINGS_STATION, "`sett station` asks for the station id without the schedule behind it");
+
+    /* STATUS IS THE ONE WITH BOTH, so its request is `[scope][key]*' and the SCOPE BYTE GOES
+       WHENEVER A KEY FOLLOWS -- even a zero one -- because a key's meaning is its position. */
+    BUILD(1, "stat");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 1 && val[0] == IOTDATA_NODE_TLV_STATUS, "`stat` alone is the subject by itself, as it always was");
+    BUILD(2, "stat", "mesh");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_STATUS && val[1] == IOTDATA_NODE_STATUS_SCOPE_MESH,
+          "`stat mesh` is the scope alone -- byte for byte what it sent before keys existed");
+    BUILD(3, "stat", "mesh", "mesh-cost");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 3 && val[0] == IOTDATA_NODE_TLV_STATUS && val[1] == IOTDATA_NODE_STATUS_SCOPE_MESH && val[2] == IOTDATA_NODE_STATUS_MESH_COST,
+          "`stat mesh mesh-cost` is subject, scope, then the key");
+    BUILD(2, "stat", "uptime-s");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "a key with NO scope in front of it does not parse: the wire puts the scope first and there is nowhere else to read it");
+    BUILD(3, "stat", "mesh", "serial");
+    CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL && strcmp(a.keys_unknown, "serial") == 0, "and another subject's key is refused by name, as everywhere else");
+
+    /* CONFIG IS THE SUBJECT WHOSE UNIT IS NOT A KEY: its rows are [id:12][type:4][value], so a
+       selection is a list of TWELVE-BIT IDS in two bytes each. `[scope][id:u16]*`. */
+    BUILD(1, "conf");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 1 && val[0] == IOTDATA_NODE_TLV_CONFIG, "`conf` alone is the subject by itself, as it always was");
+    BUILD(2, "conf", "written");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_CONFIG && val[1] == IOTDATA_NODE_CONFIG_SCOPE_WRITTEN, "`conf written` is the scope alone");
+    BUILD(3, "conf", "all", "0x104");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 4 && val[0] == IOTDATA_NODE_TLV_CONFIG && val[1] == IOTDATA_NODE_CONFIG_SCOPE_ALL && val[2] == 0x01u && val[3] == 0x04u,
+          "`conf all 0x104` carries the scope and then the id BIG-ENDIAN -- and the zero scope goes, because an id's meaning is its position");
+    BUILD(4, "conf", "all", "0x104", "261");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 6 && val[4] == 0x01u && val[5] == 0x05u, "and a second row, typed in decimal, because an id is an id either way");
+    BUILD(3, "conf", "all", "0x1000");
+    CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL, "an id past the twelve-bit space does not parse: refused, not clamped");
+    BUILD(3, "conf", "all", "sample-interval");
+    CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL, "nor does a row NAME -- those live in the application's table, which this layer cannot see");
+    BUILD(2, "conf", "0x104");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "and an id with no scope in front of it does not parse, as for STATUS");
+
+    /* THE INVENTORY'S TWO HALVES, over the wire. */
+    BUILD(2, "ctrl", "request");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_CONTROL && val[1] == IOTDATA_NODE_CONTROL_REQUEST, "`ctrl request` asks for what this node can be ASKED for");
+    BUILD(2, "ctrl", "control");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_CONTROL && val[1] == IOTDATA_NODE_CONTROL_CONTROL, "and `ctrl control` for what it can be TOLD to do");
+
+    /* VARIANT, NORMALISED: its builder reads a key LIST now, so the word travels as the KEY and not
+       as the WANT mask it used to be read as. `[VARIANT][0x01]` was WANT_ENTRY and answered with
+       the wrong one of the two; it is NAMES, and this is the assertion that says so. */
+    BUILD(2, "vari", "names");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_VARIANT && val[1] == IOTDATA_NODE_VARIANT_NAMES, "`vari names` asks for the NAMES key, which is byte 0x01 and not the mask 0x02");
+    /* AND THE ENTRY KEY IS SPELT `variant', not `entry' -- its keydef says so, and the keydef is the
+       only vocabulary. Worth a second look: the CONSTANT is ..._VARIANT_ENTRY and every doc table in
+       iotdata_node.h calls it ENTRY, so `vari variant` is the one word in here that does not read
+       like what it means. Renaming the keydef is a one-word change to a user-facing string, so it is
+       not made in passing. */
+    BUILD(2, "vari", "variant");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 2 && val[0] == IOTDATA_NODE_TLV_VARIANT && val[1] == IOTDATA_NODE_VARIANT_ENTRY,
+          "and `vari variant` the ENTRY key, which is byte 0x00 -- unsayable while 0 meant a mask of nothing");
+    BUILD(1, "vari");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && vlen == 1 && val[0] == IOTDATA_NODE_TLV_VARIANT, "while an unqualified `vari` names no key at all -- which VARIANT alone reads as ENTRY, not as everything");
+    BUILD(2, "vari", "serial");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "and another subject's word is still refused: `serial` is VERSION's, not VARIANT's");
+#undef BUILD
 }
 
 int main(void) {
@@ -431,6 +584,7 @@ int main(void) {
     test_every_command_builds();
     test_media_agree();
     test_content_request_bytes();
+    test_version_request_bytes();
     test_report();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

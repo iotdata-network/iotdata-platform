@@ -45,7 +45,7 @@
 #include "d_module_filestore.h" /* the seam: content.h is written against it */
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
-#include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
+#include "iotdata_node_partial.h"          /* the inventory builder pages, so it names iotdata_node_partial_t */
 #include "iotdata_node_content_manifest.h" /* the offers half: content_control.h speaks it too */
 #include "d_module_otaslot.h"
 #include "iotdata_node_content_ota.h"
@@ -736,7 +736,7 @@ static void test_offer_words(void) {
     CHECK(aired.calls == 1, "once");
     CHECK(aired.audience == 0x057Du, "to the station the request named");
     iotdata_content_manifest_t w;
-    CHECK(iotdata_content_manifest_parse(aired.val, aired.len, &w), "and what went out is a MANIFEST");
+    CHECK(iotdata_content_manifest_decode(aired.val, aired.len, &w), "and what went out is a MANIFEST");
     CHECK(w.id == 0x0537a1u && w.size == sizeof(a) && w.hash == crc, "for that content, as described");
     CHECK(w.generation == 1u, "with the first origination spent on it");
 
@@ -772,7 +772,7 @@ static void test_offer_words(void) {
     said_reset();
     const uint8_t id_a1[3] = { 0x05u, 0x37u, 0xa1u };
     CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_REVOKE, id_a1, 3u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "it is revoked");
-    CHECK(iotdata_content_manifest_parse(aired.val, aired.len, &w) && w.expiry_m == IOTDATA_CONTENT_EXPIRY_REVOKED, "the frame that went out is a zero expiry");
+    CHECK(iotdata_content_manifest_decode(aired.val, aired.len, &w) && w.expiry_m == IOTDATA_CONTENT_EXPIRY_REVOKED, "the frame that went out is a zero expiry");
     CHECK(w.id == 0x0537a1u, "for that id");
     uint32_t total = 0u, held = 0u;
     CHECK(!iotdata_node_content_stat(&store, 0x0537a1u, &total, &held), "and the bytes are gone");
@@ -804,7 +804,7 @@ static void test_offer_words_refuse_honestly(void) {
        indefinitely. */
     uint8_t frame[64];
     const iotdata_content_manifest_t heard = { .id = 0x0601a1u, .size = 64u, .hash = 5u, .sig_id = 0x0601a2u, .expiry_m = 600u, .name = "somebody else's" };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &heard);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &store, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "we know of it");
     said_reset();
     const uint8_t adv_heard[] = { 0x06u, 0x01u, 0xa1u, 0x0Fu, 0xFFu };

@@ -139,10 +139,10 @@ int main(void) {
     img[at++] = (uint8_t)gone;
     img[at++] = 0x00;
     img[at++] = 0x05;
-    at += iotdata_node_config_encode(IOTDATA_NODE_CFG_IX_TRIM_MV, img + at, sizeof(img) - at);
+    at += iotdata_node_config_encode_row(IOTDATA_NODE_CFG_IX_TRIM_MV, img + at, sizeof(img) - at);
     iotdata_node_config_defaults();
     for (size_t i = 0; i < at;) {
-        const size_t n = iotdata_node_config_decode(img + i, at - i);
+        const size_t n = iotdata_node_config_decode_row(img + i, at - i);
         if (n == 0)
             break;
         i += n;
@@ -185,7 +185,7 @@ int main(void) {
     {
         uint8_t wire[IOTDATA_NODE_CONFIG_IMAGE_MAX];
         iotdata_node_partial_t p = { 0 };
-        const int n = iotdata_node_config_pack(wire, sizeof(wire), &p);
+        const int n = iotdata_node_config_encode(wire, sizeof(wire), &p, NULL, 0);
         CHECK(n > 0 && p.chunk == IOTDATA_NODE_CFG_COUNT, "every row is in the report, local ones included");
     }
 

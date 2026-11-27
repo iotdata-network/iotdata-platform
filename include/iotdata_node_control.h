@@ -36,6 +36,33 @@
 #define IOTDATA_NODE_CONTROL_CONTENTS_MAX 8
 #endif
 
+/* How many KEYS one request may name -- the selection every kvr subject takes (iotdata_node.h, "A
+   SELECTION IS A LIST OF KEYS"). Sixteen, and DELIBERATELY NOT IOTDATA_NODE_SELECT_KEYS_MAX, which
+   it WAS until the rule encoding became a key WINDOW (2026-11-26). The two bounds have different
+   reasons: a RULE's is the width of one fixed field in a persisted record, a REQUEST's is the
+   frame. Aliasing them meant the day the rule field changed shape every request silently halved,
+   which is backwards -- a request must be able to say BY HAND more than a rule can say by window,
+   never the same. Naming more than fit is REFUSED rather than truncated, for the reason the
+   contents bound gives: a shortened selection answers a different question in the affirmative. */
+/* How many CONFIG ROWS one request may name. CONFIG's addressing unit is a twelve-bit ROW ID in two
+   bytes, not an 8-bit key -- it is not a kvr at all -- so this is its own bound and its own array.
+   Eight, the same human number the contents bound is, and for the same reason: a request naming
+   more rows than this wants the whole table. */
+#ifndef IOTDATA_NODE_CONTROL_CONFIGS_MAX
+#define IOTDATA_NODE_CONTROL_CONFIGS_MAX 8
+#endif
+
+#ifndef IOTDATA_NODE_CONTROL_KEYS_MAX
+#define IOTDATA_NODE_CONTROL_KEYS_MAX 16
+#endif
+
+/* How long a key NAME this struct will echo back when it was not one. The longest the key tables
+   carry today is "content_chunks_wanted" at 21, so this holds the whole of a real name and clips
+   only a typed word longer than any real one -- which is already an answer. */
+#ifndef IOTDATA_NODE_CONTROL_KEY_NAME_MAX
+#define IOTDATA_NODE_CONTROL_KEY_NAME_MAX 24
+#endif
+
 /*
  * THE MQTT MANAGEMENT CHANNEL. Requests arrive on one flat topic; everything a station has to say
  * goes out under a subtree, at <prefix>/manage/from/<station>, keyed the same way the telemetry
@@ -67,17 +94,20 @@
 /* What a command does with the request's arguments. The kind is a property of the COMMAND, not of
    the medium, which is what lets one table serve all of them. */
 typedef enum {
-    IOTDATA_NODE_CONTROL_ARG_NONE,             /* a flag: the key present, no value */
-    IOTDATA_NODE_CONTROL_ARG_FIXED,            /* a u8 the command itself fixes (enable = 1, disable = 0) */
-    IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS,     /* a u8 from "scope", read as STATUS_SCOPE_* (which groups) */
-    IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER,     /* a u8 from "scope", read as FILTER_SCOPE_* (which entries) */
-    IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT,    /* { u8 scope, u24 id ... } -- CONTENT's scope, and optionally a set of objects */
-    IOTDATA_NODE_CONTROL_ARG_STATION,          /* { u16 station, u8 action } -- the action fixed by the command */
-    IOTDATA_NODE_CONTROL_ARG_STATION_ACTION,   /* { u16 station, u8 action } -- the action named in the request */
-    IOTDATA_NODE_CONTROL_ARG_REPORTS,          /* not one key: every report that can be asked for */
-    IOTDATA_NODE_CONTROL_ARG_CONTENT,          /* u24 content id -- §4's width, which is not a station's */
-    IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE, /* { u24 content id, u16 station } -- who an offer is for */
-    IOTDATA_NODE_CONTROL_ARG_MANIFEST,         /* a whole offer: see the note by ARG_MANIFEST below */
+    IOTDATA_NODE_CONTROL_ARG_NONE,              /* a flag: the key present, no value */
+    IOTDATA_NODE_CONTROL_ARG_FIXED,             /* a u8 the command itself fixes (enable = 1, disable = 0) */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS,      /* a u8 from "scope", read as STATUS_SCOPE_* (which groups) */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS, /* { u8 scope, u8 key ... } -- STATUS's groups, then fields within them */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS,  /* { u8 scope, u16 id ... } -- CONFIG's all/written, then rows by id */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER,      /* a u8 from "scope", read as FILTER_SCOPE_* (which entries) */
+    IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT,     /* { u8 scope, u24 id ... } -- CONTENT's scope, and optionally a set of objects */
+    IOTDATA_NODE_CONTROL_ARG_KEYS,              /* { u8 key ... } -- the subject's own keys, by name; none means every key */
+    IOTDATA_NODE_CONTROL_ARG_STATION,           /* { u16 station, u8 action } -- the action fixed by the command */
+    IOTDATA_NODE_CONTROL_ARG_STATION_ACTION,    /* { u16 station, u8 action } -- the action named in the request */
+    IOTDATA_NODE_CONTROL_ARG_REPORTS,           /* not one key: every report that can be asked for */
+    IOTDATA_NODE_CONTROL_ARG_CONTENT,           /* u24 content id -- §4's width, which is not a station's */
+    IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE,  /* { u24 content id, u16 station } -- who an offer is for */
+    IOTDATA_NODE_CONTROL_ARG_MANIFEST,          /* a whole offer: see the note by ARG_MANIFEST below */
 } iotdata_node_control_arg_t;
 
 /* How long a name a MANIFEST command may carry. It is NOT the row's bound: a node truncates to
@@ -104,8 +134,13 @@ typedef enum {
  * and REPORTS, which is not one pair but one per reportable type.
  */
 #define _IOTDATA_NODE_CONTROL_PAIR_MAX          (2u + 2u + 9u + IOTDATA_NODE_CONTROL_CONTENT_NAME_MAX + 1u) /* key, vlen, subject, action, the fixed fields, the name, its NUL */
+#define _IOTDATA_NODE_CONTROL_KEYS_MAX          (2u + 1u + IOTDATA_NODE_CONTROL_KEYS_MAX)                   /* key, vlen, subject, one byte per key asked for */
 #define _IOTDATA_NODE_CONTROL_REPORTS_MAX       (3u * IOTDATA_NODE_TLV_SYSTEM_COUNT)                        /* key, vlen, subject -- once per reportable type */
-#define IOTDATA_NODE_CONTROL_BUILD_MAX          ((_IOTDATA_NODE_CONTROL_PAIR_MAX > _IOTDATA_NODE_CONTROL_REPORTS_MAX) ? _IOTDATA_NODE_CONTROL_PAIR_MAX : _IOTDATA_NODE_CONTROL_REPORTS_MAX)
+/* THE WIDEST OF THE THREE SHAPES, written as a fold rather than as the one that happens to win
+   today -- which is the whole lesson of the two staleness stories above: the manifest leads now,
+   the key list is a third shape, and whichever grows next does so without an edit here. */
+#define _IOTDATA_NODE_CONTROL_MAX2              ((_IOTDATA_NODE_CONTROL_PAIR_MAX > _IOTDATA_NODE_CONTROL_KEYS_MAX) ? _IOTDATA_NODE_CONTROL_PAIR_MAX : _IOTDATA_NODE_CONTROL_KEYS_MAX)
+#define IOTDATA_NODE_CONTROL_BUILD_MAX          ((_IOTDATA_NODE_CONTROL_MAX2 > _IOTDATA_NODE_CONTROL_REPORTS_MAX) ? _IOTDATA_NODE_CONTROL_MAX2 : _IOTDATA_NODE_CONTROL_REPORTS_MAX)
 
 #define IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST 0xFF
 
@@ -156,6 +191,24 @@ typedef struct {
     uint32_t contents[IOTDATA_NODE_CONTROL_CONTENTS_MAX];
     uint8_t contents_count;
     bool contents_overflow; /* the request named more than fit: refused, not truncated */
+    /* THE KEY SELECTION, for the subjects whose selection is a list of their own keys. These are
+       KEY NUMBERS, already resolved from whatever words the medium used -- the resolution is
+       iotdata_node_tlv_key_from_name() against the SUBJECT's table, so a word is checked against
+       the one vocabulary that can contain it and `vers mesh` is refused rather than sent. Empty is
+       the unqualified request, which is what every medium builds when nothing was named. */
+    /* CONFIG's rows, by id. Its own array because its unit is two bytes wide -- see CONFIGS_MAX. */
+    uint8_t scope_config;
+    uint16_t configs[IOTDATA_NODE_CONTROL_CONFIGS_MAX];
+    uint8_t configs_count;
+    bool configs_overflow;
+    uint8_t keys[IOTDATA_NODE_CONTROL_KEYS_MAX];
+    uint8_t keys_count;
+    bool keys_overflow; /* likewise refused, not truncated */
+    /* THE FIRST WORD THAT WAS NOT A KEY, or empty. A word is kept rather than a flag because the
+       operator's next question is always which one -- `vers serail` and `vers mesh` are a typo and
+       a category error, and "one of your keys is wrong" answers neither. Empty means every word
+       resolved, which is also what an unqualified request looks like. */
+    char keys_unknown[IOTDATA_NODE_CONTROL_KEY_NAME_MAX + 1];
     /* A MANIFEST's fields, and they are exactly the ones the bytes cannot say: a node authoring an
        entry reads the size and the gross hash out of its own store, so there is nothing here that
        could be mistyped into a wrong offer. INDEFINITE is the default expiry rather than zero
@@ -241,19 +294,25 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     /* --- the system TLVs, one request each --------------------------------------------------
        RECEIVE is here now. Under the old scheme its derived key was 0x00, which REBOOT already
        had, so "when are you next reachable?" was a question the protocol could not ask. */
-    { "recv", _REQ(IOTDATA_NODE_TLV_RECEIVE), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "vers", _REQ(IOTDATA_NODE_TLV_VERSION), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "vari", _REQ(IOTDATA_NODE_TLV_VARIANT), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "ctrl", _REQ(IOTDATA_NODE_TLV_CONTROL), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "stat", _REQ(IOTDATA_NODE_TLV_STATUS), IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
-    { "conf", _REQ(IOTDATA_NODE_TLV_CONFIG), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "recv", _REQ(IOTDATA_NODE_TLV_RECEIVE), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    /* VERSION TAKES A KEY LIST (2026-11-26): `vers` is the whole identity and `vers serial image`
+       is two keys of it, which is the question this header's CONTROL section has promised since it
+       was written ("Now it is [ VERSION ][ SERIAL ]") and nothing could ask. */
+    { "vers", _REQ(IOTDATA_NODE_TLV_VERSION), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    { "vari", _REQ(IOTDATA_NODE_TLV_VARIANT), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    { "ctrl", _REQ(IOTDATA_NODE_TLV_CONTROL), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    { "stat", _REQ(IOTDATA_NODE_TLV_STATUS), IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
+    { "conf", _REQ(IOTDATA_NODE_TLV_CONFIG), IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS, 0 },
     { "diag", _REQ(IOTDATA_NODE_TLV_DIAGNOSTICS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "cont", _REQ(IOTDATA_NODE_TLV_CONTENT), IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
     /* SETTINGS WAS MISSING FROM HERE, which meant the one TLV that configures the protocol could not
        be ASKED for -- a manager could only see a node's schedule as a side effect of `reports`, and
        could not see it at all on a node whose other builders were refusing. Half of H6; the other
        half is `sett-set`, which is a WRITE and therefore not a verb (see ctrl_settings_build). */
-    { "sett", _REQ(IOTDATA_NODE_TLV_SETTINGS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    /* AND SO DOES SETTINGS, which needed nothing but this line: its builder has read a key list
+       since it was written, and until now no medium could produce one. `sett station` is the
+       commissioning answer without the schedule behind it. */
+    { "sett", _REQ(IOTDATA_NODE_TLV_SETTINGS), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
     { "reports", 0, 0, 0, IOTDATA_NODE_CONTROL_ARG_REPORTS, 0 }, /* every report, in type order */
 
     /* --- node control ------------------------------------------------------------------------ */
@@ -393,6 +452,42 @@ static inline bool iotdata_node_control_build(iotdata_kvr_t *const kv, const iot
         } else if (a->scope_content != 0u)
             v[n++] = a->scope_content;
         break;
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS:
+        /* `[scope][id:u16]*', big-endian ids. THE SCOPE BYTE GOES WHENEVER AN ID FOLLOWS, zero or
+           not, for the reason CONTENT's and STATUS's do: an id's meaning is its position. */
+        if (a->configs_count > 0u) {
+            v[n++] = a->scope_config;
+            for (uint8_t ci = 0; ci < a->configs_count && ci < (uint8_t)IOTDATA_NODE_CONTROL_CONFIGS_MAX; ci++) {
+                v[n++] = (uint8_t)(a->configs[ci] >> 8);
+                v[n++] = (uint8_t)a->configs[ci];
+            }
+        } else if (a->scope_config != 0u)
+            v[n++] = a->scope_config;
+        break;
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS:
+        /* `[scope][key]*' -- the shape the ARG_KEYS note below predicted a subject with BOTH would
+           need. STATUS is that subject: six groups over forty keys.
+           THE SCOPE BYTE GOES WHENEVER A KEY FOLLOWS, even when it is zero, for exactly the reason
+           CONTENT's does: a key's MEANING is its position, so a dropped leading zero would slide
+           every key one byte left and the first would be read as the scope. With no keys the zero
+           is omittable again, which is what `stat' with no words has always sent. */
+        if (a->keys_count > 0u) {
+            v[n++] = a->scope_status;
+            for (uint8_t ki = 0; ki < a->keys_count && ki < (uint8_t)IOTDATA_NODE_CONTROL_KEYS_MAX; ki++)
+                v[n++] = a->keys[ki];
+        } else if (a->scope_status != 0u)
+            v[n++] = a->scope_status;
+        break;
+    case IOTDATA_NODE_CONTROL_ARG_KEYS:
+        /* ONE BYTE PER KEY, IN THE ORDER THEY WERE NAMED, and no leading anything: the subjects
+           that take this selection are the ones with no scope vocabulary of their own, so the keys
+           start where the selection starts. A subject with both would put its scope first --
+           `[scope][key]*`, CONTENT's shape -- and would need its own arg kind to say so.
+           NOTHING GOES WHEN NOTHING WAS NAMED, which is the unqualified request and is exactly
+           what `vers` with no words has always sent. */
+        for (uint8_t ki = 0; ki < a->keys_count && ki < (uint8_t)IOTDATA_NODE_CONTROL_KEYS_MAX; ki++)
+            v[n++] = a->keys[ki];
+        break;
     case IOTDATA_NODE_CONTROL_ARG_STATION:
     case IOTDATA_NODE_CONTROL_ARG_STATION_ACTION:
         v[n++] = (uint8_t)(a->station >> 8);
@@ -478,22 +573,32 @@ typedef struct {
     uint8_t actions_count;  /* the number of PAIRS, not of bytes */
 } iotdata_node_control_report_t;
 
-static inline int iotdata_node_control_pack(iotdata_kvr_t *const kv, const iotdata_node_control_report_t *const r) {
+/* AN INVENTORY HAS TWO HALVES, which is why this takes a selection like every other kvr subject
+   (2026-11-26). TABLE 2b said CONTROL's scope was "none defined (an inventory has no parts)" and
+   that was wrong in the same way VERSION's row was wrong: `REQUEST` is what you may ASK this node
+   for and `CONTROL` is what you may TELL it to do, they are gathered from different places, and a
+   manager that wants one does not want the other. `ctrl request` is now that question. */
+static inline int iotdata_node_control_encode(iotdata_kvr_t *const kv, const iotdata_node_control_report_t *const r, const uint8_t *const sel, const size_t sellen) {
     if (kv == NULL || r == NULL)
         return -1;
+    const bool want_request = iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_CONTROL_REQUEST);
+    const bool want_control = iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_CONTROL_CONTROL);
     /* The inventory is literally a list of the messages you could send: each entry is the VALUE of
        a REQUEST or a CONTROL, in the encoding it would take on the wire. That is more informative
        than the old list of key flags, which could say a node took diagnostics commands but never
        which -- and it needs no second format to describe the first. */
-    for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
-        if (iotdata_node_tlv_is_reportable(type))
-            iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_REQUEST, &type, 1);
-    static const uint8_t node_actions[] = { IOTDATA_NODE_ACTION_NODE_REBOOT, IOTDATA_NODE_ACTION_NODE_RESET };
-    for (size_t i = 0; i < sizeof(node_actions) / sizeof(node_actions[0]); i++)
-        iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, (uint8_t[2]){ IOTDATA_NODE_SUBJECT_NODE, node_actions[i] }, (uint8_t)2);
-    /* whatever the device adds of its own, in the same (subject, action) shape */
-    for (uint8_t i = 0; i < r->actions_count; i++)
-        iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, r->actions + (size_t)i * 2u, 2);
+    if (want_request)
+        for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
+            if (iotdata_node_tlv_is_reportable(type))
+                iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_REQUEST, &type, 1);
+    if (want_control) {
+        static const uint8_t node_actions[] = { IOTDATA_NODE_ACTION_NODE_REBOOT, IOTDATA_NODE_ACTION_NODE_RESET };
+        for (size_t i = 0; i < sizeof(node_actions) / sizeof(node_actions[0]); i++)
+            iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, (uint8_t[2]){ IOTDATA_NODE_SUBJECT_NODE, node_actions[i] }, (uint8_t)2);
+        /* whatever the device adds of its own, in the same (subject, action) shape */
+        for (uint8_t i = 0; i < r->actions_count; i++)
+            iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, r->actions + (size_t)i * 2u, 2);
+    }
     return kv->overflow ? -1 : (int)kv->len;
 }
 
@@ -589,6 +694,18 @@ static inline bool _iotdata_node_control_is_scope_status(const char *const s) {
 /* A content id is typed in hex far more often than in decimal -- §4's allocation is
    (station << 12) | counter, which is only legible as hex -- so a bare `1a2b3c` is read as hex and
    an explicit `0x`/`0` prefix still means what C says it means. */
+/* A CONFIG ROW ID, hex or decimal, bounded by the id space -- the same shape as a station and a
+   content id above, and for the same reason: these come off a command line and must be refused
+   rather than clamped. NOT a row NAME: those live in the application's table, which this file
+   cannot see (see the ARG_SCOPE_CONFIG_IDS parser). */
+static inline bool _iotdata_node_control_is_config(const char *const s) {
+    if (s == NULL || s[0] == '\0')
+        return false;
+    char *end = NULL;
+    const unsigned long v = strtoul(s, &end, (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 16 : 10);
+    return end != NULL && *end == '\0' && v <= (unsigned long)IOTDATA_NODE_CONFIG_ID_MAX;
+}
+
 static inline bool _iotdata_node_control_is_content(const char *const s) {
     if (s == NULL || s[0] == '\0')
         return false;
@@ -654,6 +771,75 @@ static inline bool _iotdata_node_control_argv_args(const iotdata_node_control_co
                 args->contents[args->contents_count++] = cid;
         }
         args->content = args->contents[0];
+        return true;
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS:
+        /* THE SCOPE FIRST AND THEN ROW IDS: `conf all 0x104 0x105'.
+         *
+         * NUMBERS AND NOT NAMES, WHICH IS NOT AN OVERSIGHT. Every other selection in this file
+           resolves WORDS, because its vocabulary lives in the protocol header and this file can see
+           it. CONFIG's row names cannot: they are the application's X-macro table, compiled into
+           the app and invisible from here -- which is the same fact that keeps CONFIG's system key
+           half reserved and empty. A console standing on the device resolves names through
+           iotdata_node_console_config; a request assembled HERE can only carry the id. */
+        if (n == 0)
+            return true;
+        if (!iotdata_node_config_scope_is_name(argv[first]))
+            return false;
+        args->scope_config = iotdata_node_config_scope_from_name(argv[first]);
+        if (n - 1 > (int)IOTDATA_NODE_CONTROL_CONFIGS_MAX) {
+            args->configs_overflow = true;
+            return false;
+        }
+        for (int ai = first + 1; ai < argc; ai++) {
+            if (!_iotdata_node_control_is_config(argv[ai]))
+                return false; /* not a row id: refused, not read as the unqualified question */
+            args->configs[args->configs_count++] = (uint16_t)strtoul(argv[ai], NULL, (argv[ai][0] == '0' && (argv[ai][1] == 'x' || argv[ai][1] == 'X')) ? 16 : 10);
+        }
+        return true;
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS:
+        /* THE SCOPE FIRST AND THEN KEYS: `stat node supply-mv'. The scope is required before any
+           key, because the wire puts it first and a key list with no scope in front of it would be
+           read as a scope plus a short list. Naming no words at all is still the whole report. */
+        if (n == 0)
+            return true;
+        if (!_iotdata_node_control_is_scope_status(argv[first]))
+            return false;
+        args->scope_status = iotdata_node_control_scope_status(argv[first]);
+        if (n - 1 > (int)IOTDATA_NODE_CONTROL_KEYS_MAX) {
+            args->keys_overflow = true;
+            return false;
+        }
+        for (int ai = first + 1; ai < argc; ai++) {
+            const int key = iotdata_node_tlv_key_from_name(c->subject, argv[ai]);
+            if (key < 0) {
+                (void)snprintf(args->keys_unknown, sizeof(args->keys_unknown), "%.*s", (int)(sizeof(args->keys_unknown) - 1u), argv[ai]);
+                return false;
+            }
+            args->keys[args->keys_count++] = (uint8_t)key;
+        }
+        return true;
+    case IOTDATA_NODE_CONTROL_ARG_KEYS:
+        /* ONE WORD PER KEY, in the SUBJECT's own vocabulary: `vers serial image`. A word that is
+           not one of that subject's keys is a PARSE FAILURE and not a key number, which is what
+           keeps the longest-match loop honest -- and what stops `vers 3` meaning the serial by
+           accident. The names are the ones the key table carries, so they are the same words the
+           answer comes back under. */
+        if (n > (int)IOTDATA_NODE_CONTROL_KEYS_MAX) {
+            args->keys_overflow = true;
+            return false;
+        }
+        for (int ai = first; ai < argc; ai++) {
+            const int key = iotdata_node_tlv_key_from_name(c->subject, argv[ai]);
+            if (key < 0) {
+                /* CLIPPED ON PURPOSE AND SAID SO: `%.*s` rather than `%s`, because a word longer
+                   than any real key name is already an answer -- and because a bare `%s` into a
+                   fixed buffer is a truncation the compiler is right to refuse (the gateway builds
+                   with -Werror=format-truncation). */
+                (void)snprintf(args->keys_unknown, sizeof(args->keys_unknown), "%.*s", (int)(sizeof(args->keys_unknown) - 1u), argv[ai]);
+                return false;
+            }
+            args->keys[args->keys_count++] = (uint8_t)key;
+        }
         return true;
     case IOTDATA_NODE_CONTROL_ARG_CONTENT:
         if (n != 1 || !_iotdata_node_control_is_content(argv[first]))
@@ -760,6 +946,10 @@ static inline const char *iotdata_node_control_argv_help(const iotdata_node_cont
         return " [all|manual|auto]";
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS:
         return " [node|mesh]";
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS:
+        return " [node|mesh] [key ...]";
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS:
+        return " [all|written] [id ...]";
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT:
         return " [items|manifests] [id ...]";
     case IOTDATA_NODE_CONTROL_ARG_CONTENT:
@@ -768,9 +958,39 @@ static inline const char *iotdata_node_control_argv_help(const iotdata_node_cont
         return " <id> [station]";
     case IOTDATA_NODE_CONTROL_ARG_MANIFEST:
         return " <id> <sig-id|self> [name] [minutes|indefinite] [encoding-hex]";
+    case IOTDATA_NODE_CONTROL_ARG_KEYS:
+        /* THE SHAPE HERE AND THE WORDS SEPARATELY, because the words are the SUBJECT's and this
+           returns a literal: iotdata_node_control_keys_help() renders them from the key table, so
+           a console can print them without this header holding a second copy of the vocabulary. */
+        return " [key ...]";
     default:
         return "";
     }
+}
+
+/* THE KEY NAMES A COMMAND WILL ACCEPT, pipe-separated, straight out of the key table -- so the
+   words a usage line offers and the words the parser resolves cannot drift. Empty for a command
+   that takes no key list, which is what lets a caller print it unconditionally. */
+static inline const char *iotdata_node_control_keys_help(const iotdata_node_control_command_t *const c, char *const out, const size_t size) {
+    size_t at = 0;
+    if (out == NULL || size == 0u)
+        return "";
+    out[0] = '\0';
+    if (c == NULL || (c->arg != IOTDATA_NODE_CONTROL_ARG_KEYS && c->arg != IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS))
+        return out;
+    size_t count = 0;
+    const iotdata_node_keydef_t *const tbl = iotdata_node_tlv_keys(c->subject, &count);
+    for (size_t i = 0; tbl != NULL && i < count; i++) {
+        if (tbl[i].name == NULL)
+            continue;
+        const int n = snprintf(out + at, size - at, "%s%s", (at > 0u) ? " | " : "", tbl[i].name);
+        if (n < 0 || (size_t)n >= size - at) {
+            out[at] = '\0'; /* what does not fit is dropped WHOLE: half a key name is not a word */
+            break;
+        }
+        at += (size_t)n;
+    }
+    return out;
 }
 
 static inline const iotdata_node_control_command_t *iotdata_node_control_from_argv(const int argc, char **const argv, iotdata_node_control_args_t *const args, int *const consumed) {
@@ -894,6 +1114,33 @@ static inline uint32_t _iotdata_node_control_json_content(const cJSON *const j) 
    and §4 leaves it unassignable, so `"content":0` asks the unqualified question. NO DE-DUPLICATION,
    unlike the targets above: a repeated target would send the same frame twice, while a repeated id
    costs three bytes and changes no answer -- the codec that reads them says so. */
+/* CONFIG'S ROWS, BY ID, from JSON: an array of ids, or one id. Numbers OR hex strings, because a
+   manager writing by hand types 0x104 and a program emits 260 -- the same latitude every other id
+   field here allows. 0 is not a row id and so reads as "unsaid", exactly as a content id does. */
+static inline uint8_t _iotdata_node_control_json_configs(const cJSON *const j, uint16_t *const out, const uint8_t max, bool *const overflow) {
+    uint8_t n = 0;
+    *overflow = false;
+    if (j == NULL)
+        return 0;
+    if (cJSON_IsArray(j)) {
+        const cJSON *e = NULL;
+        cJSON_ArrayForEach(e, j) {
+            const uint32_t id = _iotdata_node_control_json_content(e);
+            if (id == 0u || id > (uint32_t)IOTDATA_NODE_CONFIG_ID_MAX)
+                continue;
+            if (n < max)
+                out[n++] = (uint16_t)id;
+            else
+                *overflow = true;
+        }
+        return n;
+    }
+    const uint32_t id = _iotdata_node_control_json_content(j);
+    if (id != 0u && id <= (uint32_t)IOTDATA_NODE_CONFIG_ID_MAX)
+        out[n++] = (uint16_t)id;
+    return n;
+}
+
 static inline uint8_t _iotdata_node_control_json_contents(const cJSON *const j, uint32_t *const out, const uint8_t max, bool *const overflow) {
     uint8_t n = 0;
     *overflow = false;
@@ -916,7 +1163,84 @@ static inline uint8_t _iotdata_node_control_json_contents(const cJSON *const j, 
     return n;
 }
 
-static inline const iotdata_node_control_command_t *iotdata_node_control_from_json(const cJSON *const root, iotdata_node_control_args_t *const args) {
+/* THE KEY SELECTION, HOWEVER JSON SPELLED IT -- an ARRAY of names, or ONE STRING holding several
+ * separated by commas or spaces. Both, because both are natural and neither is wrong: a program
+ * composing a request writes a list, and a person pasting one writes what they would have typed at
+ * a console. `{"keys":"serial"}` and `{"keys":["serial"]}` are the same question.
+ *
+ * RESOLVED AGAINST THE COMMAND'S SUBJECT, which is why this takes the command: a key name means
+ * nothing on its own. "image" is a VERSION key and also a STATUS key with a different number, and
+ * "mesh" is neither. Without the subject this would have to guess, which is exactly the shape of
+ * the `scope` member above -- read into all three scope vocabularies at once because the command
+ * was not known yet -- and that is survivable for three one-byte scopes and not for nine key
+ * tables.
+ *
+ * A WORD THAT IS NOT A KEY STOPS THE READ and is reported, rather than being skipped: a selection
+ * with a word dropped out of it is a narrower question that will be answered as though it were the
+ * one asked. */
+static inline uint8_t _iotdata_node_control_json_keys(const cJSON *const j, const iotdata_node_control_command_t *const c, uint8_t *const out, const uint8_t max, bool *const overflow, char *const unknown, const size_t unknownsize) {
+    uint8_t n = 0;
+    *overflow = false;
+    /* ONLY FOR THE COMMANDS THAT TAKE KEYS, which is the same forgiveness a stray `scope` member
+       already gets: it is read into three fields above and ignored by whichever arg kind the
+       command turns out to have. Without this check `{"cmd":"vari","keys":"names"}` would resolve
+       (VARIANT has a key called `names`) and then be dropped by ARG_NONE without a word, which is
+       the one outcome worth avoiding -- and `{"cmd":"boot","keys":...}` would be REFUSED for a
+       word that was never going to mean anything. */
+    if (j == NULL || c == NULL || (c->arg != IOTDATA_NODE_CONTROL_ARG_KEYS && c->arg != IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS))
+        return 0;
+    const uint8_t subject = c->subject;
+    if (cJSON_IsArray(j)) {
+        const cJSON *e = NULL;
+        cJSON_ArrayForEach(e, j) {
+            if (!cJSON_IsString(e) || e->valuestring == NULL)
+                continue;
+            const int key = iotdata_node_tlv_key_from_name(subject, e->valuestring);
+            if (key < 0) {
+                (void)snprintf(unknown, unknownsize, "%.*s", (int)(unknownsize - 1u), e->valuestring);
+                return 0;
+            }
+            if (n >= max) {
+                *overflow = true;
+                return 0;
+            }
+            out[n++] = (uint8_t)key;
+        }
+        return n;
+    }
+    if (!cJSON_IsString(j) || j->valuestring == NULL)
+        return 0;
+    /* ONE STRING, SPLIT HERE. Copied first because the words are NUL-terminated in place and the
+       cJSON tree is the caller's; a parser that edits what it was handed is a parser that works
+       once. A word too long for the buffer is a word that is not a key, which is what the clip
+       makes it. */
+    char buf[(IOTDATA_NODE_CONTROL_KEY_NAME_MAX + 1u) * IOTDATA_NODE_CONTROL_KEYS_MAX];
+    (void)snprintf(buf, sizeof(buf), "%s", j->valuestring);
+    for (char *at = buf; *at != '\0';) {
+        while (*at == ',' || *at == ' ' || *at == '\t')
+            at++;
+        if (*at == '\0')
+            break;
+        char *const word = at;
+        while (*at != '\0' && *at != ',' && *at != ' ' && *at != '\t')
+            at++;
+        if (*at != '\0')
+            *at++ = '\0';
+        const int key = iotdata_node_tlv_key_from_name(subject, word);
+        if (key < 0) {
+            (void)snprintf(unknown, unknownsize, "%.*s", (int)(unknownsize - 1u), word);
+            return 0;
+        }
+        if (n >= max) {
+            *overflow = true;
+            return 0;
+        }
+        out[n++] = (uint8_t)key;
+    }
+    return n;
+}
+
+static inline const iotdata_node_control_command_t *iotdata_node_control_encode_json(const cJSON *const root, iotdata_node_control_args_t *const args) {
     if (root == NULL || args == NULL)
         return NULL;
     /* ZEROED AND DEFAULTED FIRST, exactly as iotdata_node_control_from_argv does it. This used to
@@ -937,6 +1261,8 @@ static inline const iotdata_node_control_command_t *iotdata_node_control_from_js
     args->scope_status = iotdata_node_control_scope_status(scope);
     args->scope_filter = iotdata_node_control_scope_filter(scope);
     args->scope_content = iotdata_node_content_scope_from_name(scope);
+    args->scope_config = iotdata_node_config_scope_from_name(scope);
+    args->configs_count = _iotdata_node_control_json_configs(cJSON_GetObjectItem(root, "rows"), args->configs, IOTDATA_NODE_CONTROL_CONFIGS_MAX, &args->configs_overflow);
     args->action = iotdata_node_control_action(_iotdata_node_control_json_str(root, "action"));
     /* A content id, or a LIST of them for the one command that takes a set (§15) -- `content` is
        simply the first, exactly as `target` is the first of `targets`. */
@@ -964,7 +1290,13 @@ static inline const iotdata_node_control_command_t *iotdata_node_control_from_js
         args->content_sig = iotdata_node_control_content(jsig->valuestring);
     else if (cJSON_IsNumber(jsig) && jsig->valuedouble >= 0.0 && jsig->valuedouble <= 16777215.0)
         args->content_sig = (uint32_t)jsig->valuedouble;
-    return iotdata_node_control_find(_iotdata_node_control_json_str(root, "cmd"));
+    /* THE COMMAND IS FOUND BEFORE THE LAST ARGUMENT RATHER THAN AS THE RETURN, because the key
+       selection cannot be read without it -- see _iotdata_node_control_json_keys. Everything above
+       is read without knowing the command, which is what the `scope` member's three assignments
+       are: this is the first argument whose vocabulary belongs to the subject. */
+    const iotdata_node_control_command_t *const c = iotdata_node_control_find(_iotdata_node_control_json_str(root, "cmd"));
+    args->keys_count = _iotdata_node_control_json_keys(cJSON_GetObjectItem(root, "keys"), c, args->keys, (uint8_t)IOTDATA_NODE_CONTROL_KEYS_MAX, &args->keys_overflow, args->keys_unknown, sizeof(args->keys_unknown));
+    return c;
 }
 
 #endif /* !IOTDATA_NO_JSON */

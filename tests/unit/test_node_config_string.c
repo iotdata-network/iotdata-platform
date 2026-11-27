@@ -124,7 +124,7 @@ int main(void) {
     {
         uint8_t wire[IOTDATA_NODE_CONFIG_IMAGE_MAX];
         iotdata_node_partial_t p = { 0 };
-        const int n = iotdata_node_config_pack(wire, sizeof(wire), &p);
+        const int n = iotdata_node_config_encode(wire, sizeof(wire), &p, NULL, 0);
         CHECK(n > 0 && !p.more && p.chunk == IOTDATA_NODE_CFG_COUNT, "the whole table packs, strings included");
         /* find the MQTT_CLIENT record and check its shape */
         size_t at = 0;

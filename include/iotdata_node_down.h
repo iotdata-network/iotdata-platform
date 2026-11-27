@@ -512,8 +512,8 @@ static inline iotdata_node_down_slot_t *_iotdata_node_down_slot_obtain(iotdata_n
  * frame has just been delivered to by the rebroadcast itself. A broadcast is never presumed
  * delivered that way -- there is no window for the broadcast id.
  */
-static inline iotdata_node_down_ev_t iotdata_node_down_offer_topic(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps,
-                                                                   const uint32_t topic, const uint32_t now_ms) {
+static inline iotdata_node_down_ev_t iotdata_node_down_offer_topic(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps, const uint32_t topic,
+                                                                   const uint32_t now_ms) {
 
     const uint32_t hash = iotdata_node_down_hash(buf, len);
     iotdata_node_down_station_t *st = iotdata_node_down_station_find(ds, target);
@@ -588,9 +588,9 @@ static inline uint32_t iotdata_node_down_topic_of(const uint8_t type, const uint
     uint8_t kind = 0xFFu;
     if (type != (uint8_t)IOTDATA_NODE_TLV_CONTENT || val == NULL)
         return 0u;
-    if (!iotdata_content_header_parse(val, vlen, &kind, NULL, NULL) || kind != (uint8_t)IOTDATA_CONTENT_MANIFEST)
+    if (!iotdata_content_header_decode(val, vlen, &kind, NULL, NULL) || kind != (uint8_t)IOTDATA_CONTENT_MANIFEST)
         return 0u;
-    if (!iotdata_content_manifest_parse(val, vlen, &m) || m.expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED)
+    if (!iotdata_content_manifest_decode(val, vlen, &m) || m.expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED)
         return 0u;
     return m.id;
 }
@@ -599,8 +599,7 @@ static inline uint32_t iotdata_node_down_topic_of(const uint8_t type, const uint
    or a report is not a re-statement of anything, so there is nothing to count it against and the
    dedup keys on the frame's own hash as it always has. Kept as the plain name because it is the
    common case and because every caller that does not care should not have to say so. */
-static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps,
-                                                             const uint32_t now_ms) {
+static inline iotdata_node_down_ev_t iotdata_node_down_offer(iotdata_node_down_t *const ds, const uint16_t target, const uint8_t *const buf, const size_t len, const buffer_handle_t frame, const uint32_t bps, const uint32_t now_ms) {
     return iotdata_node_down_offer_topic(ds, target, buf, len, frame, bps, 0u, now_ms);
 }
 
@@ -676,10 +675,7 @@ static inline void _iotdata_node_down_sent_record(const iotdata_node_down_t *con
         int best = -1, rank_best = 0;
         for (int k = 0; k < IOTDATA_NODE_DOWN_SENT_SLOTS; k++) {
             const iotdata_node_down_sent_t *const c = &st->sent[k];
-            const int rank = (c->hash == 0u && c->topic == 0u)                              ? 4
-                             : _iotdata_node_down_older(now_ms, c->sent_ms, ds->repeat_ms)  ? 3
-                             : (c->count == 0u)                                             ? 2
-                                                                                            : 1;
+            const int rank = (c->hash == 0u && c->topic == 0u) ? 4 : _iotdata_node_down_older(now_ms, c->sent_ms, ds->repeat_ms) ? 3 : (c->count == 0u) ? 2 : 1;
             if (best < 0 || rank > rank_best || (rank == rank_best && (int32_t)(c->sent_ms - st->sent[best].sent_ms) < 0)) {
                 best = k;
                 rank_best = rank;

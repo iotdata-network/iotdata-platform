@@ -109,7 +109,7 @@ int main(void) {
     iotdata_node_config_defaults();
     uint8_t wire[IOTDATA_NODE_CONFIG_IMAGE_MAX];
     iotdata_node_partial_t p = { 0 };
-    const int n = iotdata_node_config_pack(wire, sizeof(wire), &p);
+    const int n = iotdata_node_config_encode(wire, sizeof(wire), &p, NULL, 0);
     CHECK(n > 0 && !p.more, "the whole table fits one frame");
     CHECK(p.total == IOTDATA_NODE_CFG_COUNT && p.chunk == IOTDATA_NODE_CFG_COUNT, "and says so");
     { /* hand-build a two-record write: hysteresis 20, forward-suppress 2 */

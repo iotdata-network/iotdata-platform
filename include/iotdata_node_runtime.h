@@ -36,10 +36,25 @@
 // window has got to). A sensor has one node; a simulator has one per virtual sensor, each with its
 // own window, so the simulated fleet behaves like a real one rather than all waking together.
 //
+// THE CONTEXT POINTER IS NOT OPTIONAL, which is a tree-wide rule and not this module's: a node
+// module is largely a class, its first argument is the `this` of that class, and a NULL `this` is
+// not a state a caller gets to CHOOSE. So every function below ASSERTS it and none of them guard
+// it, and the owner carries the other half of the same rule -- if your pointer may be NULL, do not
+// call that pointer's functions. Guards stay where a NULL is a real CONFIGURATION rather than a
+// mistake: `n->cfg` on a node nobody attached (the gateway's and the relay's own node layers never
+// do), a `state` with nowhere to persist, a table an application never registered. And they stay on
+// the arguments AFTER the first, which are a caller's data rather than its identity.
+//
 // NO PERSISTENCE YET. The periods below are compile-time, and the window state lives whereever the
 // caller puts iotdata_node_t -- RTC memory on a deep-sleeping sensor, plain RAM on a simulator. When
 // config persistence arrives these become settable through CONFIG and this comment goes away.
 //
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#include <assert.h>
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #ifndef IOTDATA_NODE_RECEIVE_EVERY_S
@@ -58,7 +73,7 @@
    declared before this file is read -- so it is asserted instead. A node WITH a settings block and
    one without must wake on the same schedule; they disagreed once, and the configured value turned
    out not to be the one anybody had read. Override one of these and the build says so. */
-_Static_assert((unsigned)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M * (unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S == (unsigned)IOTDATA_NODE_RECEIVE_EVERY_S,
+_Static_assert((unsigned)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M *(unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S == (unsigned)IOTDATA_NODE_RECEIVE_EVERY_S,
                "IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M and IOTDATA_NODE_RECEIVE_EVERY_S must describe the same cadence");
 /* AND THE UNIT ITSELF IS CHECKED, which is what makes it a constant rather than a comment: the two
    forms of "a period is minutes" must agree, or every cadence in the tree is wrong by 1000. */
@@ -72,7 +87,7 @@ _Static_assert((unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS == (unsigned)IOTDA
 
 /* The app adds its own STATUS keys -- battery, temperature, whatever it has. Called with the
    builder mid-flight, so it just appends. */
-/* Fill in what is true of this device; iotdata_node_status_pack does the encoding. The app used to
+/* Fill in what is true of this device; iotdata_node_status_encode does the encoding. The app used to
    write keys into the payload itself, which is how three nodes came to emit three subsets of the
    same list in three orders. */
 typedef void (*iotdata_node_status_fn)(uint16_t station, iotdata_node_status_t *out);
@@ -121,7 +136,7 @@ typedef size_t (*iotdata_node_diag_fn)(size_t *cursor, char *out, size_t outsize
    that expands it -- the same reason the variant and control seams are function pointers.
    Build packs the table (resuming from `partial`); apply takes a record stream that arrived over the
    air and returns whether it committed, setting `reboot_out` when a written row demands one. */
-typedef int (*iotdata_node_config_build_fn)(uint8_t *buf, size_t size, iotdata_node_partial_t *partial);
+typedef int (*iotdata_node_config_build_fn)(uint8_t *buf, size_t size, iotdata_node_partial_t *partial, const uint8_t *sel, size_t sellen);
 typedef bool (*iotdata_node_config_apply_fn)(const uint8_t *buf, size_t len, bool *reboot_out);
 
 /* HOW A DUE REPORT GOES OUT, and the one seam the scheduler needs. The scheduler's job is WHEN; WHAT
@@ -135,7 +150,13 @@ typedef bool (*iotdata_node_config_apply_fn)(const uint8_t *buf, size_t len, boo
 /* NOW_MS IS THE PASS'S AND THE EMITTER MUST NOT READ ONE OF ITS OWN -- the same rule, for the same
    reason, as every other handler in this header. The relay's report path stamps its air pacing from
    it; the gateway's ignores it. */
-typedef bool (*iotdata_node_schedule_report_fn)(void *ctx, uint8_t subject, uint8_t scope, uint32_t now_ms);
+/* IT CARRIES A SELECTION AND NOT A SCOPE BYTE, for the reason the BUILD seam below already gives
+   for the same change: a byte cannot hold one. VERSION's rule asks for a set of keys and SETTINGS'
+   for another, and a one-byte scope could carry at most one of each -- so the rule's projection
+   (_iotdata_node_sched_select) produces the same `sel`/`sellen` string a REQUEST arrives as, and
+   the scheduled path and the asked path are then the same path. An empty selection is everything,
+   as everywhere else. */
+typedef bool (*iotdata_node_schedule_report_fn)(void *ctx, uint8_t subject, const uint8_t *sel, uint8_t sellen, uint32_t now_ms);
 
 /* WHAT A NODE ANSWERS, one entry per reportable TLV type (X1).
  *
@@ -165,13 +186,18 @@ typedef bool (*iotdata_node_schedule_report_fn)(void *ctx, uint8_t subject, uint
  * NO SELECTION MEANS EVERYTHING, which is why sellen 0 is not an error: it is the common case, and
  * it is what every caller not answering an explicit request passes.
  *
- * Each subject reads the string its own way, and the vocabularies are in TABLE 2 of iotdata_node.h:
+ * Each subject reads the string its own way, and the vocabularies are in TABLE 2a of iotdata_node.h:
  *
  *   STATUS    sel[0] = the group bitmask         CONFIG   sel[0] = ALL or WRITTEN
  *   VARIANT   sel[0] = the WANT bitmask          CONTENT  sel[0] = the scope, then u24 ids
- *   SETTINGS  a LIST of SETTINGS keys            VERSION / CONTROL / DIAGNOSTICS   ignored
+ *   SETTINGS  a LIST of SETTINGS keys            VERSION  a LIST of VERSION keys
+ *   CONTROL / DIAGNOSTICS   ignored
  *
- * so a subject wanting only a scope reads iotdata_node_select_scope() and is done.
+ * so a subject wanting only a scope reads iotdata_node_select_scope() and is done, and a subject
+ * selecting by KEY asks iotdata_node_select_has_key() per key and is done -- which is the general
+ * shape for a kvr subject (iotdata_node.h, "A SELECTION IS A LIST OF KEYS"). VERSION joined
+ * SETTINGS there on 2026-11-26; VARIANT is owed, because its builder still reads sel[0] as the
+ * WANT mask rather than as the key list this header's own VARIANT section documents.
  */
 typedef int (*iotdata_node_build_fn)(void *ctx, uint8_t *buf, size_t size, const uint8_t *sel, uint8_t sellen, iotdata_node_partial_t *partial);
 
@@ -179,7 +205,7 @@ typedef int (*iotdata_node_build_fn)(void *ctx, uint8_t *buf, size_t size, const
    is a single scope byte reads, and which keeps "absent" and "zero" the same answer on purpose:
    both mean "all of it", so a caller never has to decide which one it meant. */
 static inline uint8_t iotdata_node_select_scope(const uint8_t *const sel, const uint8_t sellen) {
-    return (sel != NULL && sellen > 0u) ? sel[0] : 0u;
+    return sel && sellen > 0 ? sel[0] : 0u;
 }
 
 typedef struct {
@@ -212,7 +238,7 @@ typedef struct {
        leaves both NULL and answers a CONFIG request with an empty report, which is an answer. */
     iotdata_node_config_build_fn config_build;
     iotdata_node_config_apply_fn config_apply;
-    /* Optional: just the rows the last write named (iotdata_node_config_pack_written), which is what
+    /* Optional: just the rows the last write named (iotdata_node_config_encode_written), which is what
        a write is answered with. Absent, the answer is the whole table, as it always was. */
     int (*config_build_written)(uint8_t *buf, size_t size);
 
@@ -307,7 +333,7 @@ typedef struct {
     uint32_t sched_clock_ms;
     uint32_t sched_seen_ms;
     bool sched_clock_begun;
-    bool sched_idle;         /* nothing is scheduled at all: do not wake for it */
+    bool sched_idle; /* nothing is scheduled at all: do not wake for it */
     bool sched_begun;
     /* CONSECUTIVE REFUSALS, PER RULE. Per rule and not per node, because one subject's refusals must
        not abandon another subject's owed report -- and because an unbuildable subject would
@@ -352,29 +378,40 @@ typedef struct {
    sleep, so a sleeping node would otherwise keep the pointer the PREVIOUS boot left, which reads
    as correct right up until the binary underneath it changes. */
 static inline void iotdata_node_attach(iotdata_node_t *const n, const iotdata_node_params_t *const cfg) {
+    assert(n);
     n->cfg = cfg;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline const iotdata_node_params_t *iotdata_node_params(const iotdata_node_t *const n) {
+    assert(n);
     return n->cfg;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* AN UNATTACHED NODE IS A REAL CONFIGURATION AND NOT A HYPOTHETICAL ONE: the gateway's and the
+   relay's own node layers never call iotdata_node_attach(), which is exactly why
+   iotdata_node_value_room() below takes a packet size rather than a node. So `cfg` absent answers
+   zero -- no window, which for a node that was never told about one is the truth. */
 static inline uint16_t iotdata_node_window_s(const iotdata_node_t *const n) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    return cfg->settings ? iotdata_node_settings_window_s(cfg->settings) : cfg->receive_window_s;
+    assert(n);
+    if (n->cfg)
+        return n->cfg->settings ? iotdata_node_settings_window_s(n->cfg->settings) : n->cfg->receive_window_s;
+    return 0u;
 }
 
 static inline uint32_t iotdata_node_window_every_s(const iotdata_node_t *const n) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    return cfg->settings ? iotdata_node_settings_interval_s(cfg->settings) : cfg->receive_every_s;
+    assert(n);
+    if (n->cfg)
+        return n->cfg->settings ? iotdata_node_settings_interval_s(n->cfg->settings) : n->cfg->receive_every_s;
+    return 0u; /* and 0 already means never, so this needs no sentinel of its own */
 }
 
 static inline uint32_t iotdata_node_window_ms(const iotdata_node_t *const n) {
+    assert(n);
     return (uint32_t)iotdata_node_window_s(n) * 1000u; /* u16 seconds is 18.2h at the top, nowhere near a wrap */
 }
 
@@ -384,6 +421,7 @@ static inline uint32_t iotdata_node_window_ms(const iotdata_node_t *const n) {
    field; what matters is that an absurd one cannot wrap round into a frantic one. 0 is still 0,
    and still means never. */
 static inline uint32_t iotdata_node_window_every_ms(const iotdata_node_t *const n) {
+    assert(n);
     const uint32_t every_s = iotdata_node_window_every_s(n);
     return (every_s > 0xFFFFFFFFu / 1000u) ? 0xFFFFFFFFu : every_s * 1000u;
 }
@@ -424,8 +462,10 @@ static inline size_t iotdata_node_value_room(const size_t packet, const bool pag
 }
 
 static inline size_t iotdata_node_packet_budget(const iotdata_node_t *const n) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    const size_t want = (cfg->packet_max != 0u) ? (size_t)cfg->packet_max : (size_t)IOTDATA_MAX_PACKET_SIZE;
+    assert(n);
+    /* NO PARAMETERS IS THE SAME ANSWER AS packet_max == 0 -- the protocol's own maximum -- which is
+       what the line below already does with an attached node that named no limit. */
+    const size_t want = (n->cfg && n->cfg->packet_max) ? (size_t)n->cfg->packet_max : (size_t)IOTDATA_MAX_PACKET_SIZE;
     return want < (size_t)IOTDATA_MAX_PACKET_SIZE ? want : (size_t)IOTDATA_MAX_PACKET_SIZE;
 }
 
@@ -448,14 +488,18 @@ static inline size_t iotdata_node_packet_budget(const iotdata_node_t *const n) {
    only on a cold boot; but the store has to be told about the block on EVERY boot or it has
    nothing to flush or load. An always-on node calls init alone and never notices the difference. */
 static inline bool iotdata_node_bind(iotdata_node_t *const n, iotdata_node_state_t *const state, const uint32_t tag) {
+    assert(n);
     n->state = state;
-    return iotdata_node_state_insert(state, tag, 1u, &n->sequence, sizeof(n->sequence), NULL);
+    if (state)
+        return iotdata_node_state_insert(state, tag, 1u, &n->sequence, sizeof(n->sequence), NULL);
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_init(iotdata_node_t *const n, const uint16_t station, iotdata_node_state_t *const state, const uint32_t tag) {
+    assert(n);
     *n = (iotdata_node_t){ .station = station };
     (void)iotdata_node_bind(n, state, tag);
 }
@@ -464,39 +508,47 @@ static inline void iotdata_node_init(iotdata_node_t *const n, const uint16_t sta
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline uint16_t iotdata_node_station(const iotdata_node_t *const n) {
+    assert(n);
     return n->station;
 }
 
 static inline bool iotdata_node_station_restore(iotdata_node_t *const n, const iotdata_node_settings_t *const s) {
-    if (!n || !s)
-        return false;
-    const uint16_t station = iotdata_node_settings_station(s);
-    if (station == n->station || station == 0u || station >= IOTDATA_STATION_MAX)
-        return false;
-    n->station = station;
-    return true;
+    assert(n);
+    if (s) {
+        const uint16_t station = iotdata_node_settings_station(s);
+        if (station == n->station || station == 0u || station >= IOTDATA_STATION_MAX)
+            return false;
+        n->station = station;
+        return true;
+    }
+    return false;
 }
 
 static inline bool iotdata_node_station_adopt(iotdata_node_t *const n, const uint16_t station) {
-    if (!n || station == n->station || station == 0u || station >= IOTDATA_STATION_MAX)
-        return false;
-    n->station = station;
-    n->sequence = 0;
-    if (n->state)
-        (void)iotdata_node_state_flush(n->state);
-    return true;
+    assert(n);
+    if (station != n->station && station != 0u && station < IOTDATA_STATION_MAX) {
+        n->station = station;
+        n->sequence = 0;
+        if (n->state)
+            (void)iotdata_node_state_flush(n->state);
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline uint16_t iotdata_node_sequence(const iotdata_node_t *const n) {
+    assert(n);
     return n->sequence;
 }
 
 static inline void iotdata_node_sequence_used(iotdata_node_t *const n) {
+    assert(n);
     n->sequence = iotdata_sequence_next(n->sequence);
-    iotdata_node_state_touch(n->state);
+    if (n->state)
+        iotdata_node_state_touch(n->state);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -505,26 +557,75 @@ static inline void iotdata_node_sequence_used(iotdata_node_t *const n) {
 /* Account for time passing. Returns true when a window has become due, at which point the next
    frame this node sends should carry a RECEIVE TLV. */
 static inline bool iotdata_node_window_advance(iotdata_node_t *const n, const uint32_t delta_ms) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    if (cfg->receive_always)
-        return false;
-    const uint32_t every_ms = iotdata_node_window_every_ms(n);
-    if (every_ms == 0)
-        return false;
-    if (n->window_pending)
-        return true; /* already due and not yet advertised */
-    n->elapsed_ms += delta_ms;
-    if (n->elapsed_ms < every_ms)
-        return false;
-    n->window_pending = true;
-    return true;
+    assert(n);
+    if (n->cfg && !n->cfg->receive_always) {
+        const uint32_t every_ms = iotdata_node_window_every_ms(n);
+        if (every_ms) {
+            if (n->window_pending)
+                return true; /* already due and not yet advertised */
+            n->elapsed_ms += delta_ms;
+            if (n->elapsed_ms >= every_ms) {
+                n->window_pending = true;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
+/* HOW LONG UNTIL THE RECEIVE WINDOW OPENS, in SECONDS, or false when there is nothing to say.
+ *
+ * THIS IS WHAT MAKES A RECEIVE REPORT WORTH ASKING FOR: "when can I reach you?" is the one question
+ * a manager cannot answer from any other subject, and DELAY_S is the answer -- not open now, open
+ * in X. The meaning is the ADVERT's, unchanged: a stated delay is how long a holder should wait
+ * before sending, and an ABSENT delay means now.
+ *
+ * NO CLOCK ARGUMENT, deliberately. `elapsed_ms` is maintained by iotdata_node_window_advance() and
+ * already includes slept time (iotdata_node_schedule_elapsed()), so the answer is a subtraction
+ * over state the node keeps rather than a second opinion about what time it is -- which is the same
+ * rule every other reader in this header follows.
+ *
+ * FOUR CASES, AND THREE OF THEM SAY NOTHING:
+ *   receive_always      listening continuously: there is no delay to state.
+ *   window open         listening right now: likewise.
+ *   window pending      due, and the next frame carries the advert: a delay would be stale.
+ *   interval 0          NEVER opens one, which is legal and deliberate (iotdata_node_settings.h).
+ *
+ * THE LAST ONE IS A KNOWN AMBIGUITY and is named rather than papered over: absent reads as "now",
+ * so a node that never opens a window is indistinguishable here from one that is open. Saying
+ * DELAY_S_MAX instead would be a worse lie -- a manager would wait two days for nothing. The honest
+ * fix is a key that says "never", which is RECEIVE's own vocabulary question (E2/U2) and not this
+ * function's to invent.
+ *
+ * AND A FIFTH CASE THAT IS NOT A CORNER: NO PARAMETERS AT ALL. A node LAYER -- the gateway's, the
+ * relay's -- keeps its state in its own struct and never calls iotdata_node_attach(), which the
+ * dispatch above says in as many words, so its inner node has cfg == NULL and none of this window
+ * machinery runs on it. Those nodes are always-on routers with no receive window to describe, so
+ * "nothing to say" is not a guard against a crash, it is the right answer. (It is also a guard
+ * against a crash: reading cfg->receive_always there is what a NULL deref looks like, and it is
+ * what the relay's suite caught the moment this function was first written without it.) */
+static inline bool iotdata_node_window_delay_s(const iotdata_node_t *const n, uint32_t *const out) {
+    assert(n);
+    if (n->cfg && out)
+        if (!n->cfg->receive_always && !n->window_open && !n->window_pending) {
+            const uint32_t every_ms = iotdata_node_window_every_ms(n);
+            if (every_ms && n->elapsed_ms < every_ms) {
+                *out = (every_ms - n->elapsed_ms) / 1000u;
+                return true;
+            }
+        }
+    return false;
+}
+
+/* THE SAME FOUR CASES AS window_delay_s ABOVE, and for the same reason it gives in as many words:
+   an unattached node has no window machinery and must answer rather than fault. */
 static inline bool iotdata_node_window_pending(const iotdata_node_t *const n) {
+    assert(n);
     return n->window_pending;
 }
 
 static inline void iotdata_node_window_begin(iotdata_node_t *const n, const uint32_t now_ms) {
+    assert(n);
     n->window_pending = false;
     n->window_open = true;
     n->window_end_ms = now_ms + iotdata_node_window_ms(n);
@@ -533,11 +634,12 @@ static inline void iotdata_node_window_begin(iotdata_node_t *const n, const uint
 }
 
 static inline bool iotdata_node_window_active(const iotdata_node_t *const n, const uint32_t now_ms) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    return cfg->receive_always || (n->window_open && (int32_t)(n->window_end_ms - now_ms) > 0);
+    assert(n);
+    return n->cfg && (n->cfg->receive_always || (n->window_open && (int32_t)(n->window_end_ms - now_ms) > 0));
 }
 
 static inline void iotdata_node_window_end(iotdata_node_t *const n) {
+    assert(n);
     n->window_open = false;
 }
 
@@ -547,63 +649,65 @@ static inline void iotdata_node_window_end(iotdata_node_t *const n) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_add_str(iotdata_kvr_t *const kv, const uint8_t key, const char *const s) {
-    if (s && *s != '\0')
+    if (kv && s && *s != '\0')
         iotdata_kvr_add_str(kv, key, s);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_receive_append(const iotdata_node_t *const n, iotdata_encoder_t *const enc) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    uint8_t kv[16]; /* duration 4 + types 6 + delay 6: all three fit, so the advert cannot truncate */
-    /* 0 = unstated = "listening, for anything", which is the whole truth for an always-on node.
-     *
-     * NO DELAY EITHER, and that is a decision rather than an omission: this node advertises when its
-     * window is open or about to be, so the countdown is zero. A node that wanted to state a future
-     * window -- transmit at noon, listen in the evening -- would pass it here, but it must not until
-     * the holder side acts on it (iotdata_node_down.h holds such a window rather than serving it). */
-    /* THE KIND MASK COMES FROM THE RULE, which is what makes it manageable: a node advertises what
-       its own RECEIVE rule says its windows are for, so narrowing one is a SETTINGS write over the
-       air rather than a firmware change (U2). 0 -- every node's default -- states nothing and costs
-       no bytes.
-       THE DELAY IS STILL 0, AND THAT IS THE RECORDED STATE rather than an omission: letting an
-       application state one is the producer half of a FUTURE IMPLEMENTATION (NOTES_NODE §3.1), and
-       it is not worth having without the holder half -- a stated delay is held until the next snoop
-       rather than woken for, so it would cost a delivery instead of earning one. A node that wants
-       to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
-    const size_t kvlen = iotdata_node_receive_build(kv, sizeof(kv), cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u,
-                                                    (cfg->settings != NULL) ? iotdata_node_settings_kinds(cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
-    return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, kv, (uint8_t)kvlen) == IOTDATA_OK;
+    assert(n);
+    if (n->cfg && enc) {
+        uint8_t kv[16]; /* duration 4 + types 6 + delay 6: all three fit, so the advert cannot truncate */
+        /* 0 = unstated = "listening, for anything", which is the whole truth for an always-on node.
+         *
+         * NO DELAY EITHER, and that is a decision rather than an omission: this node advertises when its
+         * window is open or about to be, so the countdown is zero. A node that wanted to state a future
+         * window -- transmit at noon, listen in the evening -- would pass it here, but it must not until
+         * the holder side acts on it (iotdata_node_down.h holds such a window rather than serving it). */
+        /* THE KIND MASK COMES FROM THE RULE, which is what makes it manageable: a node advertises what
+        its own RECEIVE rule says its windows are for, so narrowing one is a SETTINGS write over the
+        air rather than a firmware change (U2). 0 -- every node's default -- states nothing and costs
+        no bytes.
+        THE DELAY IS STILL 0, AND THAT IS THE RECORDED STATE rather than an omission: letting an
+        application state one is the producer half of a FUTURE IMPLEMENTATION (NOTES_NODE §3.1), and
+        it is not worth having without the holder half -- a stated delay is held until the next snoop
+        rather than woken for, so it would cost a delivery instead of earning one. A node that wants
+        to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
+        const size_t kvlen = iotdata_node_receive_build(kv, sizeof(kv), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
+        return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, kv, (uint8_t)kvlen) == IOTDATA_OK;
+    }
+    return false;
 }
 
 static inline bool iotdata_node_receive_announce(iotdata_node_t *const n) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    if (!cfg->tx)
-        return false;
-    size_t len = 0;
-    if (iotdata_encode_begin(&n->_encoder, n->_packet, iotdata_node_packet_budget(n), 0, n->station, n->sequence) != IOTDATA_OK)
-        return false;
-    if (!iotdata_node_receive_append(n, &n->_encoder))
-        return false;
-    if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK)
-        return false;
-    iotdata_node_sequence_used(n);
-    return cfg->tx(n->_packet, len);
+    assert(n);
+    if (n->cfg && n->cfg->tx) {
+        size_t len = 0;
+        if (iotdata_encode_begin(&n->_encoder, n->_packet, iotdata_node_packet_budget(n), 0, n->station, n->sequence) == IOTDATA_OK && iotdata_node_receive_append(n, &n->_encoder) && iotdata_encode_end(&n->_encoder, &len) == IOTDATA_OK) {
+            iotdata_node_sequence_used(n);
+            return n->cfg->tx(n->_packet, len);
+        }
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_build_version(const iotdata_node_t *const n, uint8_t *const buf, const size_t size) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    return iotdata_node_version_pack(&kv, &(const iotdata_node_version_t){ .caps = cfg->caps });
+static inline int iotdata_node_build_version(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
+    assert(n);
+    if (n->cfg) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        return iotdata_node_version_encode(&kv, &(const iotdata_node_version_t){ .caps = n->cfg->caps }, sel, sellen);
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_build_variant(uint8_t *const buf, const size_t size, const uint8_t want, iotdata_node_partial_t *const p) {
-    return iotdata_node_variant_pack(buf, size, want, p);
+static inline int iotdata_node_build_variant(__attribute__((unused)) const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
+    return iotdata_node_variant_encode(buf, size, sel, sellen, p);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -635,74 +739,88 @@ static inline int iotdata_node_build_variant(uint8_t *const buf, const size_t si
    store pointer and an app would only be copying a fact out of it. A node with no store answers
    NONE, which is an answer rather than a silence. */
 static inline bool _iotdata_node_persist_status(const iotdata_node_state_t *const st, uint8_t *const out) {
-    if (out == NULL)
-        return false;
-    *out = (st == NULL || st->ds == NULL) ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_NONE
-           : !iotdata_node_state_fits(st) ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OVERSIZE
-           : (st->stat_failed > 0u)       ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_FAILING
-                                          : (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OK;
-    return true;
+    if (out) {
+        *out = st && st->ds ? (!iotdata_node_state_fits(st) ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OVERSIZE
+                               : (st->stat_failed > 0u)     ? (uint8_t)IOTDATA_NODE_STATUS_PERSIST_FAILING
+                                                            : (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OK)
+                            : (uint8_t)IOTDATA_NODE_STATUS_PERSIST_NONE;
+        return true;
+    }
+    return false;
 }
 
-static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t scope, iotdata_node_partial_t *const p) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    const uint32_t cursor = (p != NULL) ? p->cursor : 0u;
-    uint8_t ti = (uint8_t)(cursor >> 16), ri = (uint8_t)(cursor & 0xFFFFu);
-    uint8_t packed = 0;
-    bool more = false;
-    if (cursor == 0u) {
-        iotdata_node_status_t s = { 0 };
-        if (cfg->status)
-            cfg->status(n->station, &s); /* the app knows its own uptime, battery, heap */
-        /* THE CONTENT VOLUME, from the module rather than from the app, and after it for the reason
-           the persistence health is after it: this layer holds the pointer and the app would only
-           be copying facts back out of it (§15). */
-        if (cfg->status_content)
-            cfg->status_content(&s.content);
-        s.has_image = iotdata_node_firmware_image_status(&s.image);
-        s.has_persist = _iotdata_node_persist_status(cfg->state, &s.persist);
-        if (iotdata_node_status_pack(&kv, &s, scope) < 0)
-            return -1;
-    }
-    if (cfg->table_count != NULL && cfg->table_row != NULL)
-        while (ti < IOTDATA_NODE_STATUS_TABLE_COUNT && !more) {
-            const iotdata_node_status_table_t *const t = &iotdata_node_status_tables[ti];
-            if ((scope & t->scope) != 0) {
-                const uint8_t count = cfg->table_count(t->entry);
-                for (; ri < count; ri++) {
-                    if (kv.len + 2u + (size_t)t->width > size) {
-                        more = true;
-                        break;
-                    }
-                    uint8_t row[IOTDATA_NODE_STATUS_ENTRY_MAX] = { 0 };
-                    if (cfg->table_row(t->entry, ri, row)) {
-                        iotdata_kvr_add(&kv, t->entry, row, t->width);
-                        packed++;
+static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        /* `[scope][key]*', which is the shape STATUS has because it is the subject with BOTH: its six
+        GROUPS are a coarser unit than its forty KEYS, and a rule narrows by the coarser one (the
+        scheduler projects a scope byte and no keys, so `keylen' is 0 and nothing below narrows).
+        A request may give neither, the scope alone, or the scope and then keys. */
+        const uint8_t scope = (sellen > 0u) ? sel[0] : 0u;
+        const uint8_t *const keys = (sellen > 1u) ? sel + 1 : NULL;
+        const size_t keylen = (sellen > 1u) ? (size_t)(sellen - 1u) : 0u;
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        const uint32_t cursor = p ? p->cursor : 0u;
+        uint8_t ti = (uint8_t)(cursor >> 16), ri = (uint8_t)(cursor & 0xFFFFu);
+        uint8_t packed = 0;
+        bool more = false;
+        if (cursor == 0u) {
+            iotdata_node_status_t s = { 0 };
+            if (n->cfg->status)
+                n->cfg->status(n->station, &s); /* the app knows its own uptime, battery, heap */
+            /* THE CONTENT VOLUME, from the module rather than from the app, and after it for the reason
+            the persistence health is after it: this layer holds the pointer and the app would only
+            be copying facts back out of it (§15). */
+            if (n->cfg->status_content)
+                n->cfg->status_content(&s.content);
+            s.has_image = iotdata_node_firmware_image_status(&s.image);
+            s.has_persist = _iotdata_node_persist_status(n->cfg->state, &s.persist);
+            if (iotdata_node_status_encode(&kv, &s, scope, keys, keylen) < 0)
+                return -1;
+        }
+        if (n->cfg->table_count && n->cfg->table_row)
+            while (ti < IOTDATA_NODE_STATUS_TABLE_COUNT && !more) {
+                const iotdata_node_status_table_t *const t = &iotdata_node_status_tables[ti];
+                /* A TABLE IS ONE KEY, so a key list narrows the row walk exactly as it narrows the
+                scalars: `stat all node-peers-entry' is the rows without the forty fields around them. */
+                if ((scope & t->scope) && iotdata_node_select_has_key(keys, keylen, t->entry)) {
+                    const uint8_t count = n->cfg->table_count(t->entry);
+                    for (; ri < count; ri++) {
+                        if (kv.len + 2u + (size_t)t->width > size) {
+                            more = true;
+                            break;
+                        }
+                        uint8_t row[IOTDATA_NODE_STATUS_ENTRY_MAX] = { 0 };
+                        if (n->cfg->table_row(t->entry, ri, row)) {
+                            iotdata_kvr_add(&kv, t->entry, row, t->width);
+                            packed++;
+                        }
                     }
                 }
+                /* ADVANCED ONLY WHEN A TABLE FINISHED, which is why this is not the loop's own
+                increment any more: an increment runs when the inner loop BREAKS as well as when it
+                completes, so a page that stopped mid-table had `ri` reset to 0 under it and the
+                cursor said "this table, first row" every single time. The report then re-sent its
+                first page for as long as the caller kept asking. Nothing caught it because every
+                table in this tree happens to fit one frame -- it was the CONTENT table, spanning a
+                store and a set of offers, that did not, and that table has since become a summary
+                (§15). The fix stays, and so does the note: the next table to outgrow a frame would
+                walk into this again, and the tables that are left are tables of stations. */
+                if (!more) {
+                    ti++;
+                    ri = 0;
+                }
             }
-            /* ADVANCED ONLY WHEN A TABLE FINISHED, which is why this is not the loop's own
-               increment any more: an increment runs when the inner loop BREAKS as well as when it
-               completes, so a page that stopped mid-table had `ri` reset to 0 under it and the
-               cursor said "this table, first row" every single time. The report then re-sent its
-               first page for as long as the caller kept asking. Nothing caught it because every
-               table in this tree happens to fit one frame -- it was the CONTENT table, spanning a
-               store and a set of offers, that did not, and that table has since become a summary
-               (§15). The fix stays, and so does the note: the next table to outgrow a frame would
-               walk into this again, and the tables that are left are tables of stations. */
-            if (!more) {
-                ti++;
-                ri = 0;
-            }
+        if (p) {
+            p->chunk = packed;
+            p->more = more;
+            p->cursor = more ? (uint32_t)(((uint32_t)ti << 16) | ri) : 0u; /* ti is still the table that did not finish */
         }
-    if (p != NULL) {
-        p->chunk = packed;
-        p->more = more;
-        p->cursor = more ? (uint32_t)(((uint32_t)ti << 16) | ri) : 0u; /* ti is still the table that did not finish */
+        if (!kv.overflow)
+            return (int)kv.len;
     }
-    return kv.overflow ? -1 : (int)kv.len;
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -711,84 +829,147 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
    WRITTEN is the rows a write named, which is what the write is answered with. */
 /* the scope constants are the PROTOCOL's: see IOTDATA_NODE_CONFIG_SCOPE_* in iotdata_node.h */
 
-static inline int iotdata_node_build_config(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t scope, iotdata_node_partial_t *const partial) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    if (scope == IOTDATA_NODE_CONFIG_SCOPE_WRITTEN && cfg->config_build_written)
-        return cfg->config_build_written(buf, size);
-    if (cfg->config_build)
-        return cfg->config_build(buf, size, partial);
-    return 0;
+static inline int iotdata_node_build_config(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const partial) {
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        /* `[scope][id:u16]*' -- the same shape STATUS and CONTENT have, at CONFIG's own unit width. Its
+        rows are not kvr pairs and have no 8-bit key: a row is addressed by a TWELVE-BIT id, so the
+        selection is a list of u16s. The SCOPE still comes first and still means ALL or WRITTEN.
+        The scheduler projects a scope byte and no ids, so a rule behaves exactly as it always did. */
+        const uint8_t scope = (sellen > 0u) ? sel[0] : (uint8_t)IOTDATA_NODE_CONFIG_SCOPE_ALL;
+        const uint8_t *const ids = (sellen > 1u) ? sel + 1 : NULL;
+        const size_t idlen = (sellen > 1u) ? (size_t)(sellen - 1u) : 0u;
+        /* WRITTEN IGNORES THE IDS, and says so rather than appearing to honour them: the answer to a
+        write is "the rows the write named", which is already a selection -- a second one over the
+        top of it could only ever narrow it to nothing or to what it already is. */
+        if (scope == IOTDATA_NODE_CONFIG_SCOPE_WRITTEN && n->cfg->config_build_written)
+            return n->cfg->config_build_written(buf, size);
+        if (n->cfg->config_build)
+            return n->cfg->config_build(buf, size, partial, ids, idlen);
+        return 0;
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_build_control(const iotdata_node_t *const n, uint8_t *const buf, const size_t size) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    /* an end device keeps no mesh tables */
-    return iotdata_node_control_pack(&kv, &(const iotdata_node_control_report_t){ .actions = cfg->control_actions, .actions_count = cfg->control_actions_count });
+static inline int iotdata_node_build_control(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
+    assert(n);
+    if (n->cfg) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        /* an end device keeps no mesh tables */
+        return iotdata_node_control_encode(&kv, &(const iotdata_node_control_report_t){ .actions = n->cfg->control_actions, .actions_count = n->cfg->control_actions_count }, sel, sellen);
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline int iotdata_node_build_diagnostics(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, iotdata_node_partial_t *const p) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    uint8_t packed = 0;
-    bool more = false;
-    if (cfg->diag) {
-        static char rec[IOTDATA_NODE_DIAG_RECORD_MAX]; // XXX
-        size_t cursor = 0, reclen;
-        iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAG_BLACKBOX);
-        while ((reclen = cfg->diag(&cursor, rec, sizeof(rec))) > 0) {
-            if (reclen > 255u || kv.len + 2u + reclen > size) {
-                more = true; /* what does not fit waits for the next request */
-                break;
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        uint8_t packed = 0;
+        bool more = false;
+        if (n->cfg->diag) {
+            static char rec[IOTDATA_NODE_DIAG_RECORD_MAX]; // XXX
+            size_t cursor = 0, reclen;
+            iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAG_BLACKBOX);
+            while ((reclen = n->cfg->diag(&cursor, rec, sizeof(rec))) > 0) {
+                if (reclen > 255u || kv.len + 2u + reclen > size) {
+                    more = true; /* what does not fit waits for the next request */
+                    break;
+                }
+                iotdata_kvr_add(&kv, IOTDATA_NODE_DIAGNOSTICS_DATA, rec, (uint8_t)reclen);
+                packed++;
             }
-            iotdata_kvr_add(&kv, IOTDATA_NODE_DIAGNOSTICS_DATA, rec, (uint8_t)reclen);
-            packed++;
         }
+        if (p) {
+            p->chunk = packed;
+            p->more = more;
+            p->total = (uint8_t)(p->index + packed + (more ? 1u : 0u));
+        }
+        if (!kv.overflow)
+            return (int)kv.len;
     }
-    if (p) {
-        p->chunk = packed;
-        p->more = more;
-        p->total = (uint8_t)(p->index + packed + (more ? 1u : 0u));
-    }
-    return kv.overflow ? -1 : (int)kv.len;
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline int iotdata_node_build_settings(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    if (cfg->settings)
-        return iotdata_node_settings_pack(&kv, cfg->settings, sel, sellen);
-    return kv.overflow ? -1 : (int)kv.len;
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        if (n->cfg->settings)
+            return iotdata_node_settings_encode(n->cfg->settings, &kv, sel, sellen);
+        if (!kv.overflow)
+            return (int)kv.len;
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* RECEIVE IS THE ONE DELIBERATE HOLE, and finding out why is most of what X1 bought.
+/* RECEIVE WAS THE ONE DELIBERATE HOLE, AND H1 IS NOW CLOSED (2026-11-26) -- but only because the
+ * scheduler half went in with it, which is the whole reason it stayed open.
  *
- * It looks like a three-line entry: iotdata_node_receive_build() has always packed the advert, and
- * node-tlvs.md said as much ("RECEIVE's builder already exists and becomes an entry"). Wiring it
- * made the relay stop reporting STATUS on its period, which is how the real shape turned up --
- * iotdata_node_settings.h says it plainly: "RECEIVE's rule IS the window: its period is how often
- * the window opens, its scope is how long it stays open". The record in the rules table is a
- * WINDOW SPECIFICATION that iotdata_node_settings_window_s() and _interval_s() read as config. It
- * is not a request to emit anything, and its default period is the same six hours as STATUS's --
- * so a builder turns every node's window spec into a periodic report that also takes the one frame
- * a tick that STATUS wanted.
+ * WHAT WENT WRONG LAST TIME, kept because it is the reason this file looks the way it does: wiring
+ * a builder here alone made the relay stop reporting STATUS on its period.
+ * iotdata_node_settings.h says why plainly -- "RECEIVE's rule IS the window: its period is how
+ * often the window opens, its scope is how long it stays open". The record in the rules table is a
+ * WINDOW SPECIFICATION that iotdata_node_settings_window_s() and _interval_s() read as CONFIG. It
+ * is not a request to emit anything, and its default period is the same six hours as STATUS's, so
+ * a builder turned every node's window spec into a periodic report that also took the one frame a
+ * tick that STATUS wanted.
  *
- * So answering a REQUEST for RECEIVE and firing RECEIVE's rule are two different changes, and only
- * the first is wanted. That is H1, with the scheduler side it turns out to need, and it belongs to
- * RECEIVE's own walk step beside the accepted-types question (E2/U2) rather than being smuggled in
- * here. Until then the hole has a NAME: iotdata_node_build_missing() returns exactly RECEIVE, the
- * tests assert exactly RECEIVE, and a tenth reportable type cannot arrive unnoticed. */
+ * ANSWERING A REQUEST AND FIRING A RULE ARE TWO DIFFERENT THINGS, and only the first was ever
+ * wanted. So the builder is here and the rule is skipped in the scheduler --
+ * _iotdata_node_sched_is_specification() in iotdata_node_schedule.h, which is the half that was
+ * missing. Before it, RECEIVE's rule DID fire, failed for want of a builder, and burned the
+ * eight-refusal give-up budget on every boot of every node.
+ *
+ * WHAT IT HONESTLY HAS TO SAY, which is two of its four keys and not four:
+ *
+ *   DURATION_S  the configured window length. iotdata_node_window_s() is the one true reader.
+ *   KINDS       the content kinds this node will accept in a window -- the rule's `specific`.
+ *   DELAY_S     HOW LONG UNTIL THE WINDOW OPENS -- the point of the whole report, and the one
+ *               question no other subject answers: "when can I reach you?".
+ *               iotdata_node_window_delay_s() above, which also says when there is nothing to say.
+ *   TYPES       NOTHING TO SAY: no per-node accepted-types mask is stored anywhere. That is E2/U2,
+ *               still open, and the advert passes 0 for the same reason.
+ *
+ * ABSENT IS MEANINGFUL and this is where a key selection earns its keep: `recv types` comes back as
+ * a RECEIVE report with ZERO pairs, which says "understood, and I have nothing for that" -- where
+ * silence or a refusal would not. */
+static inline int iotdata_node_build_receive(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const size_t sellen) {
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_RECEIVE_DURATION_S)) {
+            /* 0 IS NOT A DURATION, it is "unstated", which a holder reads as the system default -- so a
+            node that listens CONTINUOUSLY says nothing here rather than saying zero. */
+            const uint16_t duration_s = n->cfg->receive_always ? 0u : iotdata_node_window_s(n);
+            if (duration_s)
+                iotdata_kvr_add_u16(&kv, IOTDATA_NODE_RECEIVE_DURATION_S, duration_s);
+        }
+        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_RECEIVE_KINDS) && n->cfg->settings) {
+            const uint16_t kinds = iotdata_node_settings_kinds(n->cfg->settings);
+            if (kinds != (uint16_t)IOTDATA_CONTENT_KINDS_ANY)
+                iotdata_kvr_add_u16(&kv, IOTDATA_NODE_RECEIVE_KINDS, kinds);
+        }
+        uint32_t delay_s = 0;
+        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_RECEIVE_DELAY_S) && iotdata_node_window_delay_s(n, &delay_s))
+            iotdata_kvr_add_u32(&kv, IOTDATA_NODE_RECEIVE_DELAY_S, (delay_s > (uint32_t)IOTDATA_NODE_RECEIVE_DELAY_S_MAX) ? (uint32_t)IOTDATA_NODE_RECEIVE_DELAY_S_MAX : delay_s);
+        if (!kv.overflow)
+            return (int)kv.len;
+    }
+    return -1;
+}
 
 /* CONTENT: THE INVENTORY, and an EMPTY ANSWER when no module is installed -- empty being a real
    answer rather than a placeholder, which this header says for CONFIG ("answers a CONFIG request
@@ -802,13 +983,17 @@ static inline int iotdata_node_build_settings(const iotdata_node_t *const n, uin
    WIRED 2026-11-25 with §15's step 4, and it had to be: this layer's STATUS now reports the VOLUME
    of what a node holds, so leaving the inventory a stub would have had one subject describing
    content that the subject whose job it is denied having. */
-static inline int iotdata_node_build_content(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen,
-                                             iotdata_node_partial_t *const partial) {
-    if (n->cfg->content_inventory != NULL)
-        return n->cfg->content_inventory(buf, size, sel, sellen, partial);
-    iotdata_kvr_t kv;
-    iotdata_kvr_init(&kv, buf, size);
-    return kv.overflow ? -1 : (int)kv.len;
+static inline int iotdata_node_build_content(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const partial) {
+    assert(n);
+    if (n->cfg && buf && size > 0) {
+        if (n->cfg->content_inventory)
+            return n->cfg->content_inventory(buf, size, sel, sellen, partial);
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        if (!kv.overflow)
+            return (int)kv.len;
+    }
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -826,9 +1011,11 @@ static inline int iotdata_node_build_content(const iotdata_node_t *const n, uint
  * empty answer is an answer, so there is no reportable type a node legitimately cannot answer.
  */
 static inline iotdata_node_build_fn iotdata_node_build_entry(const iotdata_node_t *const n, const uint8_t type) {
-    if (!iotdata_node_tlv_is_reportable(type) || type >= (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT)
-        return NULL;
-    return (n->sched_build != NULL) ? n->sched_build[type] : NULL;
+    assert(n);
+    if (iotdata_node_tlv_is_reportable(type) && type < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT)
+        if (n->sched_build)
+            return n->sched_build[type];
+    return NULL;
 }
 
 /* Every reportable type this node cannot answer, as a bitmask over the type numbers. 0 is a
@@ -836,57 +1023,65 @@ static inline iotdata_node_build_fn iotdata_node_build_entry(const iotdata_node_
    this is what stops a tenth reportable type being added with nowhere to land. */
 static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n);
 
-static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_t type, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen,
-                                     iotdata_node_partial_t *const partial) {
-    if (!iotdata_node_tlv_is_reportable(type))
-        return -1;
-    if (n->sched_build != NULL) {
-        const iotdata_node_build_fn fn = (type < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT) ? n->sched_build[type] : NULL;
-        return (fn != NULL) ? fn(n->sched_ctx, buf, size, sel, sellen, partial) : -1;
+static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_t type, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const partial) {
+    assert(n);
+    if (iotdata_node_tlv_is_reportable(type)) {
+        if (n->sched_build) {
+            if (type < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT && n->sched_build[type])
+                return n->sched_build[type](n->sched_ctx, buf, size, sel, sellen, partial);
+        } else {
+            /* NEITHER A LAYER'S TABLE NOR THIS HEADER'S PARAMETERS, which is a node nothing can answer for:
+            the builders below all read iotdata_node_params_t, and a node layer of its own never attaches
+            one (its parameters live in its own state). Refusing beats faulting -- and it is worth saying
+            that this is the shape of a MISSING iotdata_node_build_attach(), not of a node with nothing
+            to report. */
+            if (n->cfg)
+                /* NO SCOPE BYTE HERE ANY MORE, and its absence is the normalisation finishing (2026-11-26):
+                every subject below now takes the SELECTION itself, so there is nothing left for this layer
+                to flatten. The ones with a scope of their own -- STATUS, CONFIG -- read it from sel[0] in
+                their own builders, where the vocabulary lives; this dispatch no longer needs to know which
+                subjects those are. iotdata_node_select_scope() stays for a layer that wants the adaptation,
+                but this header has stopped being one of them. */
+                switch (type) {
+                case IOTDATA_NODE_TLV_RECEIVE:
+                    return iotdata_node_build_receive(n, buf, size, sel, sellen); /* H1, closed -- a REQUEST is answered, the RULE never fires */
+                case IOTDATA_NODE_TLV_VERSION:
+                    /* A KEY LIST, STRAIGHT THROUGH, as SETTINGS' is -- see the seam's note above */
+                    return iotdata_node_build_version(n, buf, size, sel, sellen);
+                case IOTDATA_NODE_TLV_VARIANT:
+                    return iotdata_node_build_variant(n, buf, size, sel, sellen, partial); /* A KEY LIST, STRAIGHT THROUGH, as VERSION's and SETTINGS' are */
+                case IOTDATA_NODE_TLV_STATUS:
+                    return iotdata_node_build_status(n, buf, size, sel, sellen, partial);
+                case IOTDATA_NODE_TLV_CONFIG:
+                    return iotdata_node_build_config(n, buf, size, sel, sellen, partial);
+                case IOTDATA_NODE_TLV_CONTROL:
+                    return iotdata_node_build_control(n, buf, size, sel, sellen);
+                case IOTDATA_NODE_TLV_DIAGNOSTICS:
+                    return iotdata_node_build_diagnostics(n, buf, size, partial);
+                case IOTDATA_NODE_TLV_CONTENT:
+                    return iotdata_node_build_content(n, buf, size, sel, sellen, partial);
+                case IOTDATA_NODE_TLV_SETTINGS:
+                    /* STRAIGHT THROUGH, because SETTINGS' selection was always a LIST of keys rather than a
+                    scope -- this is the hand adaptation the seam change removed. */
+                    return iotdata_node_build_settings(n, buf, size, sel, sellen);
+                default:
+                    return -1; /* unreachable while the table above covers the reportable set */
+                }
+        }
     }
-    /* NEITHER A LAYER'S TABLE NOR THIS HEADER'S PARAMETERS, which is a node nothing can answer for:
-       the builders below all read iotdata_node_params_t, and a node layer of its own never attaches
-       one (its parameters live in its own state). Refusing beats faulting -- and it is worth saying
-       that this is the shape of a MISSING iotdata_node_build_attach(), not of a node with nothing
-       to report. */
-    if (n->cfg == NULL)
-        return -1;
-    const uint8_t scope = iotdata_node_select_scope(sel, sellen);
-    switch (type) {
-    /* IOTDATA_NODE_TLV_RECEIVE: the deliberate hole -- see above */
-    case IOTDATA_NODE_TLV_VERSION:
-        return iotdata_node_build_version(n, buf, size);
-    case IOTDATA_NODE_TLV_VARIANT:
-        return iotdata_node_build_variant(buf, size, scope, partial);
-    case IOTDATA_NODE_TLV_STATUS:
-        return iotdata_node_build_status(n, buf, size, scope, partial);
-    case IOTDATA_NODE_TLV_CONFIG:
-        return iotdata_node_build_config(n, buf, size, scope, partial);
-    case IOTDATA_NODE_TLV_CONTROL:
-        return iotdata_node_build_control(n, buf, size);
-    case IOTDATA_NODE_TLV_DIAGNOSTICS:
-        return iotdata_node_build_diagnostics(n, buf, size, partial);
-    case IOTDATA_NODE_TLV_CONTENT:
-        return iotdata_node_build_content(n, buf, size, sel, sellen, partial);
-    case IOTDATA_NODE_TLV_SETTINGS:
-        /* STRAIGHT THROUGH, because SETTINGS' selection was always a LIST of keys rather than a
-           scope -- this is the hand adaptation the seam change removed. */
-        return iotdata_node_build_settings(n, buf, size, sel, sellen);
-    default:
-        return -1; /* unreachable while the table above covers the reportable set */
-    }
+    return -1;
 }
 
 /* Defined after the dispatch because it asks it the question: for a layer with its own table the
    entry is the answer, and for this header's own the switch above is exhaustive by construction,
    so only an attached table can have holes. */
 static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n) {
+    assert(n);
     uint16_t missing = 0;
-    if (n->sched_build == NULL)
-        return 0;
-    for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
-        if (iotdata_node_tlv_is_reportable(t) && iotdata_node_build_entry(n, t) == NULL)
-            missing = (uint16_t)(missing | (uint16_t)(1u << t));
+    if (!n->sched_build)
+        for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
+            if (iotdata_node_tlv_is_reportable(t) && !iotdata_node_build_entry(n, t))
+                missing = (uint16_t)(missing | (uint16_t)(1u << t));
     return missing;
 }
 
@@ -906,43 +1101,43 @@ static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n)
  * itself -- so a paged report goes out on the application's own transmit cadence, one chunk a
  * cycle. */
 static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint8_t type, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const partial) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    if (!cfg->tx)
-        return false;
-    iotdata_node_partial_begin(partial, n->sequence);
-    /* THE VALUE ROOM, not the packet budget (X2) -- and `partial != NULL` is the test for whether a
-       PARTIAL may ride along, decided BEFORE the builder runs because the builder needs the number.
-       A report handed a partial it then does not need spends 6 bytes it could have used, which is
-       the right way round: the other way round is a report that cannot be encoded. */
-    const size_t budget = iotdata_node_packet_budget(n);
-    const size_t room = iotdata_node_value_room(budget, partial != NULL);
-    const int kvlen = iotdata_node_build(n, type, n->_kvbuf, room < sizeof(n->_kvbuf) ? room : sizeof(n->_kvbuf), sel, sellen, partial);
-    if (kvlen < 0) {
-        n->stat_reports_failed++;
-        return false;
-    }
-    size_t len = 0;
-    if (iotdata_encode_begin(&n->_encoder, n->_packet, budget, 0, n->station, n->sequence) != IOTDATA_OK) {
-        n->stat_reports_failed++;
-        return false;
-    }
-    if (iotdata_node_partial_needed(partial) && !iotdata_node_partial_emit(&n->_encoder, partial)) {
-        n->stat_reports_failed++;
-        return false;
-    }
-    if (iotdata_encode_tlv(&n->_encoder, type, n->_kvbuf, (uint8_t)kvlen) != IOTDATA_OK) {
-        n->stat_reports_failed++;
-        return false;
-    }
-    if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK) {
-        n->stat_reports_failed++;
-        return false;
-    }
-    n->stat_reports++;
-    if (cfg->tx(n->_packet, len)) {
-        iotdata_node_sequence_used(n);      /* only now: the rule is that a refused frame consumes nothing */
-        iotdata_node_partial_sent(partial); /* only now: a refused frame must not skip its records */
-        return true;
+    assert(n);
+    if (n->cfg && n->cfg->tx) {
+        iotdata_node_partial_begin(partial, n->sequence);
+        /* THE VALUE ROOM, not the packet budget (X2) -- and `partial != NULL` is the test for whether a
+        PARTIAL may ride along, decided BEFORE the builder runs because the builder needs the number.
+        A report handed a partial it then does not need spends 6 bytes it could have used, which is
+        the right way round: the other way round is a report that cannot be encoded. */
+        const size_t budget = iotdata_node_packet_budget(n);
+        const size_t room = iotdata_node_value_room(budget, partial != NULL);
+        const int kvlen = iotdata_node_build(n, type, n->_kvbuf, room < sizeof(n->_kvbuf) ? room : sizeof(n->_kvbuf), sel, sellen, partial);
+        if (kvlen < 0) {
+            n->stat_reports_failed++;
+            return false;
+        }
+        size_t len = 0;
+        if (iotdata_encode_begin(&n->_encoder, n->_packet, budget, 0, n->station, n->sequence) != IOTDATA_OK) {
+            n->stat_reports_failed++;
+            return false;
+        }
+        if (iotdata_node_partial_needed(partial) && !iotdata_node_partial_emit(&n->_encoder, partial)) {
+            n->stat_reports_failed++;
+            return false;
+        }
+        if (iotdata_encode_tlv(&n->_encoder, type, n->_kvbuf, (uint8_t)kvlen) != IOTDATA_OK) {
+            n->stat_reports_failed++;
+            return false;
+        }
+        if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK) {
+            n->stat_reports_failed++;
+            return false;
+        }
+        n->stat_reports++;
+        if (n->cfg->tx(n->_packet, len)) {
+            iotdata_node_sequence_used(n);      /* only now: the rule is that a refused frame consumes nothing */
+            iotdata_node_partial_sent(partial); /* only now: a refused frame must not skip its records */
+            return true;
+        }
     }
     return false;
 }
@@ -957,7 +1152,7 @@ static inline bool iotdata_node_report_select(iotdata_node_t *const n, const uin
 /* The same, for the subjects whose selection is one scope byte. 0 stays "all of it" and travels as
    NO selection, which is the same answer by the seam's own rule. */
 static inline bool iotdata_node_report_scoped(iotdata_node_t *const n, const uint8_t type, const uint8_t scope) {
-    return iotdata_node_report_select(n, type, (scope != 0u) ? &scope : NULL, (scope != 0u) ? 1u : 0u);
+    return iotdata_node_report_select(n, type, scope ? &scope : NULL, scope ? 1u : 0u);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -969,187 +1164,105 @@ static inline bool iotdata_node_report(iotdata_node_t *const n, const uint8_t ty
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE KV BLOCK COMES OFF THE AIR, so an absent one is a driver with nothing to hand over rather
+   than a programming error -- and `reboot_out` is genuinely optional: a caller that cannot reboot
+   has no use for it. */
 static inline void iotdata_node_process_config(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, bool *const reboot_out) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    n->stat_commands++;
-    if (cfg->config_apply)
-        (void)cfg->config_apply(kv, kvlen, reboot_out);
-    (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_CONFIG_SCOPE_WRITTEN); /* what it named, not the table */
+    assert(n);
+    if (n->cfg && kv) {
+        n->stat_commands++;
+        if (n->cfg->config_apply)
+            (void)n->cfg->config_apply(kv, kvlen, reboot_out);
+        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_CONFIG_SCOPE_WRITTEN); /* what it named, not the table */
+    }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_process_control(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms, bool *const reboot_out) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    size_t cur = 0;
-    uint8_t key, vlen;
-    const uint8_t *val;
-    while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
-        /* REQUEST: [subject][selection...]. A subject that is a TLV type is answered by a report of
-           that type, and THE SELECTION GOES THROUGH VERBATIM -- it used to be read here, as one
-           byte, for STATUS alone, which is why no other subject could be asked a narrowed question
-           over the air. What the bytes mean is the subject's, so this layer does not look at them:
-           an empty tail is "all of it" and a subject that has no vocabulary ignores whatever came. */
-        if (key == IOTDATA_NODE_CONTROL_REQUEST && vlen >= 1) {
-            const uint8_t subject = val[0];
-            /* counted a request only once it is one we can answer: NODE and MESH have nothing to
-               report, and a subject we do not implement is unknown rather than serviced */
-            if (iotdata_node_tlv_is_reportable(subject)) {
-                n->stat_requests++;
-                (void)iotdata_node_report_select(n, subject, (vlen > 1u) ? val + 1 : NULL, (uint8_t)(vlen - 1u));
-            } else
-                n->stat_unknown++;
-        } else if (key == IOTDATA_NODE_CONTROL_CONTROL && vlen >= 2) { /* CONTROL: [subject][action][args...] */
-            const uint8_t subject = val[0], action = val[1];
-            const uint8_t *const args = (vlen > 2) ? val + 2 : NULL, arglen = (uint8_t)(vlen - 2);
-            if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_REBOOT) {
-                n->stat_commands++;
-                if (reboot_out)
-                    *reboot_out = true;
-            } else if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_ROLLBACK) {
-                if (iotdata_node_firmware_rollback_possible())
-                    (void)iotdata_node_firmware_rollback(); /* does not return when it works */
-                n->stat_refused++;
-                n->refusal = "no fallback image to roll back to";
-            } else {
-                /* not ours: offer it to the app before giving up. A mesh command reaching a node with
-                no mesh lands here and is correctly counted unknown. */
-                const char *reason = NULL;
-                switch (cfg->control ? cfg->control(n->station, subject, action, args, arglen, now_ms, &reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN) {
-                case IOTDATA_NODE_CONTROL_RESULT_DONE:
+    assert(n);
+    if (n->cfg && kv) {
+        size_t cur = 0;
+        uint8_t key, vlen;
+        const uint8_t *val;
+        while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
+            /* REQUEST: [subject][selection...]. A subject that is a TLV type is answered by a report of
+            that type, and THE SELECTION GOES THROUGH VERBATIM -- it used to be read here, as one
+            byte, for STATUS alone, which is why no other subject could be asked a narrowed question
+            over the air. What the bytes mean is the subject's, so this layer does not look at them:
+            an empty tail is "all of it" and a subject that has no vocabulary ignores whatever came. */
+            if (key == IOTDATA_NODE_CONTROL_REQUEST && vlen >= 1) {
+                const uint8_t subject = val[0];
+                /* counted a request only once it is one we can answer: NODE and MESH have nothing to
+                report, and a subject we do not implement is unknown rather than serviced */
+                if (iotdata_node_tlv_is_reportable(subject)) {
+                    n->stat_requests++;
+                    (void)iotdata_node_report_select(n, subject, (vlen > 1u) ? val + 1 : NULL, (uint8_t)(vlen - 1u));
+                } else
+                    n->stat_unknown++;
+            } else if (key == IOTDATA_NODE_CONTROL_CONTROL && vlen >= 2) { /* CONTROL: [subject][action][args...] */
+                const uint8_t subject = val[0], action = val[1];
+                const uint8_t *const args = (vlen > 2) ? val + 2 : NULL, arglen = (uint8_t)(vlen - 2);
+                if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_REBOOT) {
                     n->stat_commands++;
-                    break;
-                case IOTDATA_NODE_CONTROL_RESULT_REFUSED:
+                    if (reboot_out)
+                        *reboot_out = true;
+                } else if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_ROLLBACK) {
+                    if (iotdata_node_firmware_rollback_possible())
+                        (void)iotdata_node_firmware_rollback(); /* does not return when it works */
                     n->stat_refused++;
-                    n->refusal = reason ? reason : "refused, without saying why";
-                    break;
-                default:
-                    n->stat_unknown++; /* skipped, not fatal: an older node meeting a newer manager */
-                    break;
+                    n->refusal = "no fallback image to roll back to";
+                } else {
+                    /* not ours: offer it to the app before giving up. A mesh command reaching a node with
+                    no mesh lands here and is correctly counted unknown. */
+                    const char *reason = NULL;
+                    switch (n->cfg->control ? n->cfg->control(n->station, subject, action, args, arglen, now_ms, &reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN) {
+                    case IOTDATA_NODE_CONTROL_RESULT_DONE:
+                        n->stat_commands++;
+                        break;
+                    case IOTDATA_NODE_CONTROL_RESULT_REFUSED:
+                        n->stat_refused++;
+                        n->refusal = reason ? reason : "refused, without saying why";
+                        break;
+                    default:
+                        n->stat_unknown++; /* skipped, not fatal: an older node meeting a newer manager */
+                        break;
+                    }
                 }
-            }
-        } else
-            n->stat_unknown++; /* a proprietary key, or one from a newer manager: skipped, not fatal */
+            } else
+                n->stat_unknown++; /* a proprietary key, or one from a newer manager: skipped, not fatal */
+        }
     }
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_process_settings(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, __attribute__((unused)) bool *const reboot_out) {
-    const iotdata_node_params_t *const cfg = n->cfg;
-    n->stat_commands++;
-    if (cfg->settings && iotdata_node_settings_apply(cfg->settings, kv, kvlen)) {
-        (void)iotdata_node_settings_commit(cfg->settings, cfg->state);
-        (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(cfg->settings));
+    assert(n);
+    if (n->cfg && kv) {
+        n->stat_commands++;
+        if (n->cfg->settings && iotdata_node_settings_apply(n->cfg->settings, kv, kvlen)) {
+            (void)iotdata_node_settings_commit(n->cfg->settings, n->cfg->state);
+            (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(n->cfg->settings));
+        }
+        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
     }
-    (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE SCHEDULER -- the OFFERED half of the node protocol, in one place
-//
-// WHAT IT IS FOR. Every node emits reports nobody asked for: an identity at boot, a heartbeat on a
-// period, a notification when something changed. Until now each application carried its own loop for
-// that -- four applications and two node modules, each walking the reportable types itself, two of
-// them with a comment explaining that the cadence must not differ by accident, which is the comment a
-// duplicated rule grows. This is that loop, once.
-//
-// SIBLINGS, NOT A HIERARCHY. The scheduler drives AT_STARTUP and ON_PERIOD, because it holds the
-// clock and the rules. The MODULES drive ON_CHANGE and ON_EVENT, because they are the only ones who
-// know something happened at all. And the state splits the same way:
-//
-//   the MODULE stores WHAT changed      a dirty flag per item, at whatever granularity it chooses.
-//                                       Module-shaped, module-sized, and only it can size it.
-//   the SCHEDULER stores WHEN to emit   per rule, a stamp and a pending bit. Uniform, bounded by
-//                                       the rule table, and nothing to do with meaning.
-//
-// DIRTY FLAGS ARE WHAT MAKE COALESCING WORK, and that is the argument for the split rather than a
-// consequence of it. Three config rows changing inside a one-minute floor must give ONE report
-// naming three rows -- not three reports, and not one naming only the last change. Flags accumulate
-// for free and the subject's BUILDER packs whatever is set when this fires. Module storage gives
-// coalescing; the stamp here gives rate limiting; neither does both.
-//
-// SO NOTHING READS ACROSS THE BOUNDARY. This code never looks at a dirty flag and a module never
-// looks at the clock. Its whole job on firing is: call the builder, and if the frame went, stamp the
-// rule and clear its pending bit.
-//
-// IT KNOWS NUMBERS, NOT MEANINGS. A rule's `specific` is compared and never interpreted. The one
-// case that cannot be is a `specific` that is a THRESHOLD or a LEVEL, and the answer is that the
-// MODULE compares it -- it can read its own rule through iotdata_node_settings_rule_at() -- and
-// reports a plain bit. The comparison that needs meaning happens where the meaning is.
-//
-// ONE EMISSION PER TICK. If three rules fall due together the other two wait for the next tick,
-// which is the same doctrine iotdata_node_report_paged states for paging: at 2.4kbps against a
-// 180ms inter-frame floor, a loop in here is a node colliding with itself. The application's own
-// cadence is the spacing, and this inherits it rather than owning a delay. It is also how the
-// startup burst keeps the gap the applications used to put between its frames by hand.
-//
-// AND A REFUSED FRAME CONSUMES NOTHING, which this file already says about the sequence number: a
-// failed transmit leaves the stamp alone and the pending bit set, or a dropped frame silently
-// becomes a skipped report.
+// THE SCHEDULER MOVED OUT, to iotdata_node_schedule.h (2026-11-26) -- unchanged, and included
+// AFTER this header because it reads the sched_* fields of iotdata_node_t below. The state stayed
+// here; only the behaviour left. What is still here and looks like it: iotdata_node_build_attach()
+// just below, which sets the BUILD TABLE seam (sched_build / sched_ctx) and which the scheduler
+// never touches, and _iotdata_node_persist_status() up with the STATUS builders that use it.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* HOW MANY CONSECUTIVE REFUSALS A RULE IS WORTH. A frame the radio would not take is worth
-   retrying, because a radio that has not finished starting refuses the first attempt and an
-   identity nobody ever hears is worse than a late one. A subject this node cannot BUILD is worth
-   retrying exactly as often, because the two are indistinguishable from here -- and then it has to
-   stop, or an unbuildable rule asks its builder on every pass of the application's loop for ever.
-   Today every node has one: the default settings give RECEIVE a period and nothing anywhere builds
-   a RECEIVE report, because a window is advertised inside an outbound frame rather than reported. */
-#ifndef IOTDATA_NODE_SCHEDULE_TRIES
-#define IOTDATA_NODE_SCHEDULE_TRIES 8
-#endif
-
-/* THE CONTINUOUS CLOCK, derived from whatever the caller's platform clock says. Mutating on
-   purpose: every entry point passes its now_ms through here first, and a second call in the same
-   pass adds nothing, so the conversion costs one subtraction wherever it happens. */
-static inline uint32_t _iotdata_node_sched_now(iotdata_node_t *const n, const uint32_t now_ms) {
-    if (!n->sched_clock_begun) {
-        n->sched_clock_begun = true;
-        n->sched_seen_ms = now_ms;
-        return n->sched_clock_ms;
-    }
-    const uint32_t d = now_ms - n->sched_seen_ms; /* unsigned, so a 49-day wrap is still a span */
-    n->sched_seen_ms = now_ms;
-    if (d <= 0x7FFFFFFFu)
-        n->sched_clock_ms += d;
-    /* else: backwards. The platform clock restarted under us -- which on an ESP32 is what a deep
-       sleep does to esp_timer -- and the sleep itself was added before we went down. */
-    return n->sched_clock_ms;
-}
-
-/* A SPAN THE PLATFORM CLOCK WILL NOT SHOW: a deep sleep, told to the schedule before it happens,
-   exactly as iotdata_node_window_advance() is told the same cycle. An always-on node never calls
-   this and its clock is simply the platform's, offset. */
-static inline void iotdata_node_schedule_elapsed(iotdata_node_t *const n, const uint32_t ms) {
-    if (n != NULL)
-        n->sched_clock_ms += ms;
-}
-
-/* WHOSE RULES. The attached set if there is one, else the node's own through its params -- live, not
-   latched at begin(), so a settings block that is restored from flash after the node is built is
-   still the one the schedule walks. */
-static inline const iotdata_node_settings_t *_iotdata_node_sched_settings(const iotdata_node_t *const n) {
-    return n->sched_settings ? n->sched_settings : (n->cfg ? n->cfg->settings : NULL);
-}
-
-/* WHOSE EMITTER. See iotdata_node_schedule_report_fn. */
-static inline bool _iotdata_node_sched_emit(iotdata_node_t *const n, const uint8_t subject, const uint8_t scope, const uint32_t now_ms) {
-    return n->sched_report ? n->sched_report(n->sched_ctx, subject, scope, now_ms) : iotdata_node_report_scoped(n, subject, scope);
-}
-
-/* Say whose rules and whose emitter, for a node layer that is not this header's. Call it before
-   iotdata_node_schedule_begin(); an end device calls it never. */
-static inline void iotdata_node_schedule_attach(iotdata_node_t *const n, const iotdata_node_settings_t *const settings, const iotdata_node_schedule_report_fn report, void *const ctx) {
-    n->sched_settings = settings;
-    n->sched_report = report;
-    n->sched_ctx = ctx;
-}
-
-/* SAY WHOSE BUILDERS, which is a SEPARATE call from the one above on purpose (X1).
+/* SAY WHOSE BUILDERS, which is a SEPARATE call from iotdata_node_schedule_attach() on purpose
+ * (X1) -- which lives in iotdata_node_schedule.h since the scheduler was lifted out, though
+ * the two still pair: a layer calls both from its begin().
  *
  * The rules and the emitter cannot be known until there are settings to read, so the layers attach
  * those late -- the relay from node_settings_attach(), which "most callers pass NULL". The builders
@@ -1161,315 +1274,9 @@ static inline void iotdata_node_schedule_attach(iotdata_node_t *const n, const i
  * `build` must cover every type iotdata_node_tlv_is_reportable() admits; iotdata_node_build_missing()
  * is the assertion, and an entry that answers emptily is a complete entry. */
 static inline void iotdata_node_build_attach(iotdata_node_t *const n, const iotdata_node_build_fn *const build, void *const ctx) {
+    assert(n);
     n->sched_build = build;
     n->sched_ctx = ctx;
-}
-
-static inline uint8_t _iotdata_node_sched_slot(const uint8_t ri, const uint8_t j) {
-    return (uint8_t)(ri * (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX + j);
-}
-static inline bool _iotdata_node_sched_pending(const iotdata_node_t *const n, const uint8_t slot) {
-    return ((n->sched_pending[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
-}
-static inline void _iotdata_node_sched_pend(iotdata_node_t *const n, const uint8_t slot, const bool on) {
-    if (on)
-        n->sched_pending[slot / 32u] |= (uint32_t)1u << (slot % 32u);
-    else
-        n->sched_pending[slot / 32u] &= ~((uint32_t)1u << (slot % 32u));
-}
-static inline bool _iotdata_node_sched_stamped(const iotdata_node_t *const n, const uint8_t slot) {
-    return ((n->sched_stamped[slot / 32u] >> (slot % 32u)) & 1u) != 0u;
-}
-
-/* WHEN THIS RULE IS NEXT DUE, as a delay from now. 0 means now; UINT32_MAX means never, which is a
-   real answer -- a rule with no pending notification is not waiting for anything. */
-static inline uint32_t _iotdata_node_sched_due_in(const iotdata_node_t *const n, const uint8_t ri, const uint8_t j, const iotdata_node_settings_rule_t *const r, const uint32_t now_ms) {
-    const uint8_t slot = _iotdata_node_sched_slot(ri, j);
-    const uint32_t since = now_ms - n->sched_last_ms[ri][j]; /* unsigned, so a tick wrap is still a span */
-    switch (r->trigger) {
-    case IOTDATA_NODE_TRIGGER_AT_STARTUP: {
-        if (!_iotdata_node_sched_pending(n, slot))
-            return UINT32_MAX; /* sent, and it is once */
-        const uint32_t waited = now_ms - n->sched_begin_ms;
-        return (waited >= n->sched_jitter_ms) ? 0u : (n->sched_jitter_ms - waited);
-    }
-    case IOTDATA_NODE_TRIGGER_ON_PERIOD: {
-        if (r->period_m == 0u)
-            return UINT32_MAX; /* a rule with no cadence says never, and never is a value */
-        /* THE FIRST ONE CARRIES THE PHASE, and every one after it inherits it for free, because a
-           firing stamps the instant it actually went. */
-        const uint32_t every = (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS + (_iotdata_node_sched_stamped(n, slot) ? 0u : n->sched_jitter_ms);
-        return (since >= every) ? 0u : (every - since);
-    }
-    case IOTDATA_NODE_TRIGGER_ON_CHANGE:
-    case IOTDATA_NODE_TRIGGER_ON_EVENT: {
-        if (!_iotdata_node_sched_pending(n, slot))
-            return UINT32_MAX; /* nothing has happened: not waiting, not late */
-        if (!_iotdata_node_sched_stamped(n, slot))
-            return 0u; /* never emitted, so there is no floor to serve */
-        const uint32_t floor_ms = (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS;
-        return (since >= floor_ms) ? 0u : (floor_ms - since);
-    }
-    default:
-        return UINT32_MAX; /* a trigger from a newer manager: not ours to schedule */
-    }
-}
-
-/* The ONE deadline, recomputed after anything that could move it. This is what makes a tick a single
-   comparison instead of a walk of every rule on every pass -- which is nothing on an ESP32 and
-   measurable on the AVR target this library still builds for. */
-static inline void _iotdata_node_sched_rearm(iotdata_node_t *const n, const uint32_t now_ms) {
-    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
-    uint32_t soonest = UINT32_MAX;
-    if (set != NULL)
-        for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++)
-            for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
-                const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
-                if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
-                    break;
-                const uint32_t in = _iotdata_node_sched_due_in(n, ri, j, r, now_ms);
-                if (in < soonest)
-                    soonest = in;
-            }
-    n->sched_idle = (soonest == UINT32_MAX);
-    n->sched_next_ms = n->sched_idle ? now_ms : (now_ms + soonest);
-}
-
-/* Arm the schedule. AT_STARTUP rules become OWED here and stay owed until a frame actually goes --
-   the applications did this with a bitmap and a retry count, and the retry mattered: a radio that
-   has not finished starting refuses the first attempt, and an identity nobody ever hears is worse
-   than a late one.
- *
- * AND EVERY NODE TAKES ITS OWN PLACE IN THE WINDOW. A fleet that lost power together comes back
- * together, so a fixed settle delay would have them all announce in the same second 30 seconds
- * later rather than in the same second immediately -- which is not a fix, it is the same collision
- * moved. STARTUP_BACKOFF_MS is therefore a WINDOW and this is an offset into it, which is what
- * relay_node.h has always done with it by hand. The offset applies to the PERIODIC rules too, as a
- * phase: stamping them all from a common `now` spreads the burst and then re-collides the fleet on
- * every period for ever after. A rule's first period lands a phase late and keeps that phase,
- * because each firing stamps the instant it actually went.
- *
- * `entropy` is the application's -- a MAC word, an esp_random(), whatever it has. The station is
- * mixed in so that a caller with none still spreads a fleet, since adjacent station ids must not
- * give adjacent offsets. */
-/* WHERE A STATION SITS in the startup window. Pure, so a caller can ask before it begins and a test
-   can ask without a clock. The station is MIXED rather than used: adjacent station ids must not give
-   adjacent offsets, or a bench of three consecutive nodes is spread by three milliseconds. */
-static inline uint32_t iotdata_node_schedule_offset_ms(const uint16_t station, const uint32_t entropy) {
-    const uint32_t window = (uint32_t)IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP_BACKOFF_MS;
-    return (window != 0u) ? ((entropy ^ ((uint32_t)station * 2654435761u)) % window) : 0u;
-}
-
-static inline void iotdata_node_schedule_begin(iotdata_node_t *const n, const uint32_t platform_now_ms, const uint32_t entropy) {
-    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
-    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
-    n->sched_begin_ms = now_ms;
-    n->sched_begun = true;
-    n->sched_jitter_ms = iotdata_node_schedule_offset_ms(n->station, entropy);
-    for (size_t i = 0; i < sizeof(n->sched_pending) / sizeof(n->sched_pending[0]); i++)
-        n->sched_pending[i] = n->sched_stamped[i] = 0u;
-    if (set != NULL)
-        for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++)
-            for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
-                n->sched_last_ms[ri][j] = now_ms;
-                n->sched_tries[ri][j] = 0;
-                if (set->report[ri].rule[j].trigger == IOTDATA_NODE_TRIGGER_AT_STARTUP)
-                    _iotdata_node_sched_pend(n, _iotdata_node_sched_slot(ri, j), true);
-            }
-    _iotdata_node_sched_rearm(n, now_ms);
-}
-
-/* WOULD A TICK DO ANYTHING? Asked by a SLEEPY node before it powers a radio, which is the one
-   caller for whom the answer is worth more than the tick: an always-on node simply ticks and gets
-   false. Advances the clock, like every other entry point, so asking is never free but is never
-   more than a subtraction either. */
-static inline bool iotdata_node_schedule_due(iotdata_node_t *const n, const uint32_t platform_now_ms) {
-    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
-    if (_iotdata_node_sched_settings(n) == NULL || !n->sched_begun || n->sched_idle)
-        return false;
-    return (uint32_t)(now_ms - n->sched_next_ms) <= 0x7FFFFFFFu;
-}
-
-/* WHERE THIS NODE SITS in the startup window, for a test that must know and a console that wants to
-   say why nothing has gone out yet. */
-static inline uint32_t iotdata_node_schedule_jitter_ms(const iotdata_node_t *const n) {
-    return n->sched_jitter_ms;
-}
-
-/* WOULD ANY RULE USE A CLASSIFICATION? Asked by a module before it pays to derive one -- which on a
-   sleepy node can mean reading a filename off flash. A module that does not care simply notifies
-   with 0, which matches every rule. */
-static inline bool iotdata_node_schedule_wants(const iotdata_node_t *const n, const uint8_t subject, const uint8_t trigger) {
-    return iotdata_node_settings_rule_of(_iotdata_node_sched_settings(n), subject, trigger) != NULL;
-}
-
-/* A WRITE REASSIGNED THESE SUBJECTS' RULES, so their timing starts again.
- *
- * WHY THIS IS NECESSARY AND NOT HYGIENE: the timing state is a parallel array indexed by a
- * subject's POSITION in the report table, because that is what keeps the persisted image pure
- * policy. A write replaces the rules at those positions -- so without this, a brand-new rule
- * inherits the stamp, the pending bit and the spent retry budget of whatever rule used to sit
- * there. It was seen on a bench: a STATUS period written down from six hours to two fired
- * immediately, because the slot still held a stamp from boot and "more than two minutes have
- * passed" was true of a rule that did not exist when that stamp was taken. Worse is available --
- * an added ON_CHANGE rule inheriting a pending bit fires for an event that happened to a different
- * rule.
- *
- * STAMPED FROM NOW AND NOT PENDING, which is what "new instruction" means: a period runs from the
- * write (with this node's phase, as at boot), a floor has nothing to serve yet, and an AT_STARTUP
- * rule added long after the node came up does NOT fire -- the node did not just start.
- *
- * `mask` is iotdata_node_settings_dirty_take()'s: bit N is subject N. The station's bit is ignored
- * here, since a station id is not a schedule. */
-static inline void iotdata_node_schedule_rules_changed(iotdata_node_t *const n, const uint32_t mask, const uint32_t platform_now_ms) {
-    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
-    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
-    if (set == NULL || mask == 0u)
-        return;
-    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++) {
-        const uint8_t subject = set->report[ri].subject;
-        if (subject >= 31u || ((mask >> subject) & 1u) == 0u)
-            continue;
-        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
-            const uint8_t slot = _iotdata_node_sched_slot(ri, j);
-            n->sched_last_ms[ri][j] = now_ms;
-            n->sched_tries[ri][j] = 0;
-            n->sched_stamped[slot / 32u] &= ~((uint32_t)1u << (slot % 32u));
-            _iotdata_node_sched_pend(n, slot, false);
-        }
-    }
-    _iotdata_node_sched_rearm(n, now_ms);
-}
-
-/* THE MODULE'S ONE CALL. `specific` is what the occurrence was, as a number this layer never
-   interprets: 0 in a RULE means "any", so a module with nothing to classify passes 0 and matches.
-   Takes the PASS's clock and must not read one of its own -- every `now - then` here is an unsigned
-   subtraction, and two milliseconds of the wrong sign is 4.29 billion the right one. */
-static inline void _iotdata_node_sched_notify(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t platform_now_ms, const uint8_t trigger) {
-    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
-    if (set == NULL)
-        return;
-    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
-    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++) {
-        if (set->report[ri].subject != subject)
-            continue;
-        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
-            const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
-            if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
-                break;
-            /* THE WHOLE MATCH, and it knows nothing: 0 is any, otherwise the bits have to overlap */
-            if (r->trigger == trigger && (r->specific == 0u || (r->specific & specific) != 0u))
-                _iotdata_node_sched_pend(n, _iotdata_node_sched_slot(ri, j), true);
-        }
-        break;
-    }
-    _iotdata_node_sched_rearm(n, now_ms);
-}
-
-static inline void iotdata_node_schedule_changed(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t now_ms) {
-    _iotdata_node_sched_notify(n, subject, specific, now_ms, IOTDATA_NODE_TRIGGER_ON_CHANGE);
-}
-
-static inline void iotdata_node_schedule_event(iotdata_node_t *const n, const uint8_t subject, const uint16_t specific, const uint32_t now_ms) {
-    _iotdata_node_sched_notify(n, subject, specific, now_ms, IOTDATA_NODE_TRIGGER_ON_EVENT);
-}
-
-/* THE ONE STATUS FACT THAT IS A THRESHOLD, sampled once a pass and notified only when it MOVES.
- *
- * WHY A SAMPLE AND NOT A CALLBACK: the fact is derived -- it is a comparison between what the state
- * layer holds and what the store will take -- so there is no moment anybody could call us at. It is
- * four possible values and the comparison is two loads, which is cheaper than any mechanism that
- * would avoid it.
- *
- * THE FIRST SAMPLE IS NOT A CHANGE. A node that comes up unable to persist has not just become
- * unable to; the startup report says so if a rule asked for one, and a boot is not an event.
- *
- * CALLED BY EVERY NODE LAYER'S TICK, and it takes the store rather than reading n->cfg->state,
- * because the gateway and the relay keep theirs in their own struct and do not attach params at
- * all. Takes the PASS's clock, like every other notifier. */
-static inline void iotdata_node_status_persist_tick(iotdata_node_t *const n, const iotdata_node_state_t *const state, const uint32_t now_ms) {
-    uint8_t now = 0;
-    if (n == NULL || !_iotdata_node_persist_status(state, &now))
-        return;
-    if (!n->status_persist_known) {
-        n->status_persist_known = true;
-        n->status_persist_last = now;
-        return;
-    }
-    if (now == n->status_persist_last)
-        return;
-    n->status_persist_last = now;
-    /* SCOPED TO THE GROUP THE FACT LIVES IN, so the report that follows is the node's scalars and
-       not every table it keeps -- which on a gateway is a great deal of frame for one byte that
-       moved. The rule's own scope wins when it fires; this is what the notification is ABOUT. */
-    iotdata_node_schedule_changed(n, IOTDATA_NODE_TLV_STATUS, (uint16_t)IOTDATA_NODE_STATUS_SPECIFIC_PERSIST, now_ms);
-}
-
-/* ONE DUE REPORT, OR NONE. Returns true if a frame went. Call it every pass: the common case is one
-   unsigned comparison and a return. */
-static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uint32_t platform_now_ms) {
-    const iotdata_node_settings_t *const set = _iotdata_node_sched_settings(n);
-    /* CONVERTED EVEN WHEN THERE IS NOTHING TO DO, so the clock keeps up with the platform's on a
-       node whose schedule is empty and then is not -- a rule written over the air must not find a
-       clock that stopped advancing an hour ago. */
-    const uint32_t now_ms = _iotdata_node_sched_now(n, platform_now_ms);
-    if (set == NULL || !n->sched_begun || n->sched_idle)
-        return false;
-    if ((uint32_t)(now_ms - n->sched_next_ms) > 0x7FFFFFFFu)
-        return false; /* not yet. An unsigned compare that survives the tick wrap. */
-
-    bool sent = false;
-    for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX && !sent; ri++)
-        for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
-            const iotdata_node_settings_rule_t *const r = &set->report[ri].rule[j];
-            if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
-                break;
-            if (_iotdata_node_sched_due_in(n, ri, j, r, now_ms) != 0u)
-                continue;
-            const uint8_t slot = _iotdata_node_sched_slot(ri, j);
-            /* THE BUILDER DOES THE REST, and it is the subject's own -- this layer hands over a
-               scope and asks. The dispatch CAN carry a selection now, so `specific` is no longer
-               blocked on plumbing; what it is blocked on is a per-subject answer to how a rule's
-               two u16 fields project onto a selection string, and that is not uniform. Projecting
-               them blindly would break SETTINGS, whose selection is a LIST OF KEYS: a rule with
-               scope 0 and specific 0 would arrive as three zero bytes and read as "the station
-               three times", silently dropping the rules from every scheduled settings report. So
-               the scope byte alone goes through, exactly as before, until each subject says what
-               its rule should select. */
-            /* AND ONE SUBJECT'S SCOPE MUST NOT GO THROUGH AT ALL, which is E3's finding sitting in
-               live code: a scope byte is a SELECTOR, and RECEIVE's scope is a window LENGTH in
-               seconds -- so a 300-second window truncates to 44 and would be read as a selector.
-               Nothing has read it yet because RECEIVE has no builder (H1), which is exactly why it
-               is worth closing now rather than when H1 walks into it: this passes NOTHING for that
-               subject instead of something wrong, and RECEIVE's producer reads the length from
-               iotdata_node_settings_window_s(), where the name carries the unit. */
-            const uint8_t select = (set->report[ri].subject == (uint8_t)IOTDATA_NODE_TLV_RECEIVE) ? 0u : (uint8_t)r->scope;
-            if (_iotdata_node_sched_emit(n, set->report[ri].subject, select, now_ms)) {
-                n->sched_last_ms[ri][j] = now_ms;
-                n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
-                n->sched_tries[ri][j] = 0;
-                _iotdata_node_sched_pend(n, slot, false);
-                sent = true;
-                break;
-            }
-            /* REFUSED, so the stamp and the pending bit are both left alone and this is still owed.
-             *
-             * THE GIVE-UP. A refusal is cheap to retry and ruinous to retry for ever, and the two
-             * reasons for one cannot be told apart from here: a radio that would not take the frame
-             * is transient, a subject with no builder never will be. So a rule gets a fixed budget
-             * of consecutive refusals and then its stamp is spent -- which is a NEXT PERIOD for a
-             * periodic rule and an abandonment for a startup one, each of which is the right answer
-             * for its trigger without this code having to know which it is looking at. */
-            if (++n->sched_tries[ri][j] >= (uint8_t)IOTDATA_NODE_SCHEDULE_TRIES) {
-                n->sched_tries[ri][j] = 0;
-                n->sched_last_ms[ri][j] = now_ms;
-                n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
-                _iotdata_node_sched_pend(n, slot, false);
-            }
-        }
-
-    _iotdata_node_sched_rearm(n, now_ms);
-    return sent;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -1477,41 +1284,41 @@ static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uin
 
 /* A frame arrived while our window was open. Returns true if it was a downstream CONTROL for us and we acted on it. */
 static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t *const buf, const size_t len, const uint32_t now_ms, bool *const reboot_out) {
-    if (len < IOTDATA_MIN_PACKET_SIZE)
-        return false;
-
-    const uint8_t variant = (uint8_t)((buf[0] >> 4) & 0x0F);
-    const uint16_t station = (uint16_t)(((uint16_t)(buf[0] & 0x0F) << 8) | buf[1]);
-    const uint16_t sequence = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
-
-    if (variant == IOTDATA_VARIANT_MESH || !iotdata_node_is_down(sequence))
-        return false;
-    if (!iotdata_node_addressed_to(station, n->station))
-        return false;
-    if (iotdata_decode(buf, len, &n->_decoder) != IOTDATA_OK || n->_decoder.tlv_count == 0)
-        return false;
-    n->stat_rx++;
-
+    assert(n);
     bool acted = false;
-    for (uint8_t i = 0; i < n->_decoder.tlv_count; i++) {
-        const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
-        if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONFIG) {
-            iotdata_node_process_config(n, t->raw, t->length, reboot_out);
-            acted = true;
-        } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
-            iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);
-            acted = true;
-        } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_SETTINGS) {
-            iotdata_node_process_settings(n, t->raw, t->length, reboot_out);
-            acted = true;
-        } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTENT && n->cfg->content != NULL) {
-            /* NOT COUNTED AS A COMMAND, because nothing was asked of this node: it has been TOLD
-               what some content IS, and whether it ever wants the bytes is its own decision, taken
-               later and on its own power budget. */
-            n->cfg->content(t->raw, t->length, now_ms);
-            acted = true;
-        } else
-            n->stat_unknown++;
+    if (buf && len >= IOTDATA_MIN_PACKET_SIZE) {
+        const uint8_t variant = (uint8_t)((buf[0] >> 4) & 0x0F);
+        const uint16_t station = (uint16_t)(((uint16_t)(buf[0] & 0x0F) << 8) | buf[1]);
+        const uint16_t sequence = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+
+        if (variant == IOTDATA_VARIANT_MESH || !iotdata_node_is_down(sequence))
+            return false;
+        if (!iotdata_node_addressed_to(station, n->station))
+            return false;
+        if (iotdata_decode(buf, len, &n->_decoder) != IOTDATA_OK || n->_decoder.tlv_count == 0)
+            return false;
+        n->stat_rx++;
+
+        for (uint8_t i = 0; i < n->_decoder.tlv_count; i++) {
+            const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
+            if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONFIG) {
+                iotdata_node_process_config(n, t->raw, t->length, reboot_out);
+                acted = true;
+            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
+                iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);
+                acted = true;
+            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_SETTINGS) {
+                iotdata_node_process_settings(n, t->raw, t->length, reboot_out);
+                acted = true;
+            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTENT && n->cfg->content) {
+                /* NOT COUNTED AS A COMMAND, because nothing was asked of this node: it has been TOLD
+                what some content IS, and whether it ever wants the bytes is its own decision, taken
+                later and on its own power budget. */
+                n->cfg->content(t->raw, t->length, now_ms);
+                acted = true;
+            } else
+                n->stat_unknown++;
+        }
     }
     return acted;
 }

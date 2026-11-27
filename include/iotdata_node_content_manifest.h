@@ -305,13 +305,13 @@ typedef struct {
     uint32_t stat_authored, stat_heard, stat_refreshed, stat_superseded, stat_revoked, stat_expired, stat_advertised;
     /* WHAT THE CAPS DID, counted rather than logged: a run of these is a neighbour behaving badly
        or an advertiser in a loop, and that is a thing to be able to read off a node. */
-    uint32_t stat_capped;  /* an arriving expiry clamped to what this node will honour */
-    uint32_t stat_crowded; /* refused: that originator already has its share of the table */
-    uint32_t stat_tooSoon; /* an origination refused for coming round again too fast */
-    uint32_t stat_stale;   /* an offer dropped because the bytes under it had been replaced */
-    uint32_t stat_foreign; /* an id claimed by the wrong station -- either way round */
+    uint32_t stat_capped;     /* an arriving expiry clamped to what this node will honour */
+    uint32_t stat_crowded;    /* refused: that originator already has its share of the table */
+    uint32_t stat_tooSoon;    /* an origination refused for coming round again too fast */
+    uint32_t stat_stale;      /* an offer dropped because the bytes under it had been replaced */
+    uint32_t stat_foreign;    /* an id claimed by the wrong station -- either way round */
     uint32_t stat_toldEnough; /* an offer the cadence has stopped saying: it reached the cap */
-    uint16_t station;      /* who we are, for §4's allocation; 0 = not told, checks off */
+    uint16_t station;         /* who we are, for §4's allocation; 0 = not told, checks off */
     /* Both mean the node is misdimensioned or is being told nonsense, rather than that something
        went wrong, so they are counted and visible instead of logged once and lost. */
     uint32_t stat_full, stat_refused;
@@ -608,17 +608,17 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
 static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_content_manifest_t *const m, const uint8_t generation, const uint16_t expiry_m, uint8_t *const buf, const size_t size) {
     if (m == NULL || buf == NULL || m->id == 0u)
         return 0u;
-    return iotdata_content_manifest_pack(buf, size,
-                                         &(const iotdata_content_manifest_t){
-                                             .id = m->id,
-                                             .generation = generation,
-                                             .size = m->size,
-                                             .hash = m->hash,
-                                             .sig_id = m->sig_id,
-                                             .expiry_m = expiry_m,
-                                             .encoding = m->encoding,
-                                             .name = m->name,
-                                         });
+    return iotdata_content_manifest_encode(buf, size,
+                                           &(const iotdata_content_manifest_t){
+                                               .id = m->id,
+                                               .generation = generation,
+                                               .size = m->size,
+                                               .hash = m->hash,
+                                               .sig_id = m->sig_id,
+                                               .expiry_m = expiry_m,
+                                               .encoding = m->encoding,
+                                               .name = m->name,
+                                           });
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -716,7 +716,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_manifest_on_wir
     if (id_out != NULL)
         *id_out = 0u;
     iotdata_content_manifest_t w;
-    if (!iotdata_content_manifest_parse(val, vlen, &w)) {
+    if (!iotdata_content_manifest_decode(val, vlen, &w)) {
         if (t != NULL)
             t->stat_refused++;
         return IOTDATA_NODE_CONTENT_ERR_STATE;
@@ -855,7 +855,7 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
 
 static inline size_t iotdata_node_content_manifest_advertise_revoke(const uint32_t id, uint8_t *const buf, const size_t size) {
     const iotdata_content_manifest_t w = { .id = id, .size = 0u, .expiry_m = (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED };
-    return iotdata_content_manifest_pack(buf, size, &w);
+    return iotdata_content_manifest_encode(buf, size, &w);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -878,7 +878,7 @@ static inline int iotdata_node_content_manifests_restore(iotdata_node_content_ma
         const int got = c->backend->meta_read(c->backend->ctx, ids[i], buf, sizeof(buf));
         if (got > 0) {
             iotdata_content_manifest_t w;
-            if (iotdata_content_manifest_parse(buf, (size_t)got, &w) && w.id == ids[i]) {
+            if (iotdata_content_manifest_decode(buf, (size_t)got, &w) && w.id == ids[i]) {
                 /* THE GENERATION CARRIES OVER AND THE REST IS RE-DERIVED. author() re-reads the size and
                    the hash from the store, so passing the stored ones would be pointless -- and passing
                    them would be the bug this is written to avoid. */
@@ -1124,8 +1124,7 @@ static inline uint8_t _iotdata_node_content_manifest_gather(const iotdata_node_c
    the manifest's, which is the opposite of the status row below -- that one took its total strictly
    from the offer, so a file put here by cable reported a size of zero. The store knows how big a
    file it is holding, and saying so costs nothing. 0 still means NOBODY here knows. */
-static inline void _iotdata_node_content_inventory_of(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, const uint32_t id,
-                                                      iotdata_content_inventory_item_t *const e, const uint32_t now_ms) {
+static inline void _iotdata_node_content_inventory_of(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, const uint32_t id, iotdata_content_inventory_item_t *const e, const uint32_t now_ms) {
     const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(t, id);
     uint32_t total = 0u, held = 0u;
     const bool holds = iotdata_node_content_stat(c, id, &total, &held);
@@ -1148,15 +1147,12 @@ static inline void _iotdata_node_content_inventory_of(iotdata_node_content_t *co
     else if (holds && total > 0u && held == total)
         e->state = (uint8_t)IOTDATA_CONTENT_STATE_HOLDING;
 
-    e->flags = (uint8_t)(((m != NULL) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED : 0u) |
-                         ((t != NULL && t->persistent) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_PERSISTENT : 0u));
+    e->flags = (uint8_t)(((m != NULL) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED : 0u) | ((t != NULL && t->persistent) ? (uint8_t)IOTDATA_CONTENT_INVENTORY_FLAG_PERSISTENT : 0u));
 
     /* SINCE THE LAST THING THAT MOVED, which is what makes a stall visible: a transfer's last
        write, or failing that the moment the offer was stated. A settled file has nothing to be
        stale about and reports 0. Signed, for iotdata_node_content_manifest_remaining_m()'s reason. */
-    const int32_t since_ms = fetching                                                            ? (int32_t)(now_ms - c->rx.last_ms)
-                             : (m != NULL && e->state != (uint8_t)IOTDATA_CONTENT_STATE_HOLDING) ? (int32_t)(now_ms - m->stated_ms)
-                                                                                                 : 0;
+    const int32_t since_ms = fetching ? (int32_t)(now_ms - c->rx.last_ms) : (m != NULL && e->state != (uint8_t)IOTDATA_CONTENT_STATE_HOLDING) ? (int32_t)(now_ms - m->stated_ms) : 0;
     const uint32_t since_s = (since_ms <= 0) ? 0u : ((uint32_t)since_ms / 1000u);
     e->since_s = (since_s > 0xFFFFu) ? 0xFFFFu : (uint16_t)since_s;
 }
@@ -1207,8 +1203,8 @@ static inline size_t _iotdata_node_content_manifest_listing(const iotdata_node_c
  * its header -- a node holding nothing says so, which a manager cannot otherwise tell from a node
  * that never replied.
  */
-static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, uint8_t *const buf, const size_t size,
-                                                       const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p, const uint32_t now_ms) {
+static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen,
+                                                       iotdata_node_partial_t *const p, const uint32_t now_ms) {
     if (buf == NULL || size < (size_t)IOTDATA_CONTENT_HEADER_SIZE)
         return -1;
     /* THE SELECTION ARRIVES AS THE BYTES IT TRAVELLED AS -- `[scope][id:u24]*`, verbatim what the
@@ -1226,12 +1222,11 @@ static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *c
     if (scope >= (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_COUNT)
         return -1;
     const bool manifests = (scope == (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS);
-    if (iotdata_content_header_pack(buf, size, (uint8_t)IOTDATA_CONTENT_INVENTORY, scope, iotdata_content_inventory_select_header(sel, sellen)) == 0)
+    if (iotdata_content_header_encode(buf, size, (uint8_t)IOTDATA_CONTENT_INVENTORY, scope, iotdata_content_inventory_select_header(sel, sellen)) == 0)
         return -1;
 
     uint32_t ids[IOTDATA_NODE_CONTENT_TABLE_MAX];
-    const uint8_t n = manifests ? _iotdata_node_content_manifest_gather(t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX)
-                                : _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
+    const uint8_t n = manifests ? _iotdata_node_content_manifest_gather(t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX) : _iotdata_node_content_table_gather(c, t, ids, (uint8_t)IOTDATA_NODE_CONTENT_TABLE_MAX);
     uint8_t packed = 0;
     size_t at = (size_t)IOTDATA_CONTENT_HEADER_SIZE;
     uint32_t i = (p != NULL) ? p->cursor : 0u;
@@ -1258,7 +1253,7 @@ static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *c
         } else {
             iotdata_content_inventory_item_t e;
             _iotdata_node_content_inventory_of(c, t, ids[i], &e, now_ms);
-            w = iotdata_content_inventory_item_pack(&buf[at], size - at, &e);
+            w = iotdata_content_inventory_item_encode(&buf[at], size - at, &e);
         }
         if (w == 0)
             break;
@@ -1295,8 +1290,7 @@ static inline int iotdata_node_content_inventory_build(iotdata_node_content_t *c
  * advertised -- which the old row called "0 of 0" because its total was defined as the offer's.
  * In aggregate that convention would have hidden exactly the transfer somebody is watching.
  */
-static inline void iotdata_node_content_summary(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, iotdata_node_status_content_t *const out,
-                                                const uint32_t now_ms) {
+static inline void iotdata_node_content_summary(iotdata_node_content_t *const c, const iotdata_node_content_manifests_t *const t, iotdata_node_status_content_t *const out, const uint32_t now_ms) {
     if (out == NULL)
         return;
     *out = (iotdata_node_status_content_t){ 0 };

@@ -257,7 +257,7 @@ static inline const char *iotdata_node_ota_codec_name(const uint8_t c) {
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline iotdata_node_ota_status_t iotdata_node_ota_parse(const uint8_t *const buf, const size_t len, iotdata_node_ota_header_t *const out) {
+static inline iotdata_node_ota_status_t iotdata_node_ota_decode(const uint8_t *const buf, const size_t len, iotdata_node_ota_header_t *const out) {
     if (buf == NULL || out == NULL || len < IOTDATA_NODE_OTA_MAGIC_LEN + 2u)
         return IOTDATA_NODE_OTA_ERR_TRUNCATED;
     if (memcmp(buf, IOTDATA_NODE_OTA_MAGIC, IOTDATA_NODE_OTA_MAGIC_LEN) != 0)
@@ -596,7 +596,7 @@ static inline iotdata_node_ota_status_t _iotdata_node_ota_apply_head(iotdata_nod
     const uint32_t want = (held < (uint32_t)sizeof(peek)) ? held : (uint32_t)sizeof(peek);
     if (iotdata_node_content_read(a->store, id, 0u, peek, want) != (int)want)
         return IOTDATA_NODE_OTA_ERR_TRUNCATED;
-    return iotdata_node_ota_parse(peek, (size_t)want, out);
+    return iotdata_node_ota_decode(peek, (size_t)want, out);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

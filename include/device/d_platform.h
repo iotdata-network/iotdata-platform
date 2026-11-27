@@ -28,6 +28,15 @@
 //   D_PERSIST_POOL_SZ_DEFAULT    how big a reset-surviving ring this platform can spare
 //   D_PLATFORM_SUPPLY_FLOOR_LVL  a hardware supply floor is enforced, at this setting
 //
+// A D_ MACRO DOES NOT HAVE TO BE DECLARED HERE. One that belongs to a single d_ module is declared
+// BESIDE THAT MODULE, because it is answered by whoever implements the module and not by the
+// platform shim -- an app can include d_platform_linux.h and still not have a firmware module, and
+// a capability that claimed otherwise would be lying. The ones that live elsewhere:
+//
+//   D_MODULE_VERSION_PROVIDED    d_module_version_<platform>.h  -- somebody answers the VERSION questions
+//   D_FIRMWARE_PROVIDED          d_firmware_<platform>.h        -- somebody answers for the running slot
+//   D_FIRMWARE_SLOTTED           d_firmware_<platform>.h        -- and whether there are slots at all
+//
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 

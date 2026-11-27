@@ -19,7 +19,8 @@
    header -- iotdata_variant_weather_station_defs.h -- which is safe to include
    anywhere. */
 #if defined(IOTDATA_VARIANT_MAPS_INSTALLED) || defined(IOTDATA_VARIANT_MAPS_NOT_INSTALLED)
-#error "iotdata_variant_weather_station.h was included AFTER iotdata.c, so the library has already compiled its variant maps and this suite would be dead weight: include it (or iotdata_variant.h) BEFORE iotdata.c, or include iotdata_variant_weather_station_defs.h if all you need is the indices and flag bits."
+#error \
+    "iotdata_variant_weather_station.h was included AFTER iotdata.c, so the library has already compiled its variant maps and this suite would be dead weight: include it (or iotdata_variant.h) BEFORE iotdata.c, or include iotdata_variant_weather_station_defs.h if all you need is the indices and flag bits."
 #endif
 
 #include "iotdata_variant_weather_station_defs.h"
@@ -28,8 +29,8 @@
  * Configure iotdata for external variant maps, all fields enabled
  * -------------------------------------------------------------------------*/
 
-#define IOTDATA_VARIANT_MAPS             iotdata_variant_suite
-#define IOTDATA_VARIANT_MAPS_COUNT       IOTDATA_VSUITE_COUNT
+#define IOTDATA_VARIANT_MAPS       iotdata_variant_suite
+#define IOTDATA_VARIANT_MAPS_COUNT IOTDATA_VSUITE_COUNT
 
 /* Not selective — all field types compiled in */
 #include "iotdata.h"
@@ -47,7 +48,7 @@
  * alias to IOTDATA_FIELD_BATTERY (enum 0).
  * -------------------------------------------------------------------------*/
 
-#define _VS_NONE                            { IOTDATA_FIELD_NONE, NULL }
+#define _VS_NONE { IOTDATA_FIELD_NONE, NULL }
 
 const iotdata_variant_def_t iotdata_variant_suite[IOTDATA_VSUITE_COUNT] = {
 

@@ -67,8 +67,8 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
     if (!_version_slurp("/proc/device-tree/model", board, sizeof(board)) && !_version_slurp("/sys/class/dmi/id/product_name", board, sizeof(board)))
         board[0] = '\0';
     size_t n = 0;
-    if (size > 0)
-        buf[0] = '\0';
+    if (buf != NULL && size > 0)
+        buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     if (board[0] != '\0') {
         version_append(buf, size, &n, board);
         version_sep(buf, size, &n, '/');
@@ -85,8 +85,8 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
 static inline const char *version_firmware(char *const buf, const size_t size) {
     struct utsname u;
     size_t n = 0;
-    if (size > 0)
-        buf[0] = '\0';
+    if (buf != NULL && size > 0)
+        buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, "linux");
     version_sep(buf, size, &n, '/');
     if (uname(&u) != 0) {
@@ -140,8 +140,8 @@ static inline const char *version_serial(char *const buf, const size_t size) {
     while (*p == '0' && *(p + 1) != '\0')
         p++;
     size_t n = 0;
-    if (size > 0)
-        buf[0] = '\0';
+    if (buf != NULL && size > 0)
+        buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, p[0] != '\0' ? p : "unknown");
     return buf;
 }

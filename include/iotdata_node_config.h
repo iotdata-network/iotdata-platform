@@ -53,22 +53,24 @@
 // RECORD -- id(12) | type(4), one 16-bit word, and it is the SAME shape in the datastore and on the wire.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CONFIG_TYPE_BOOL      0x0
-#define IOTDATA_NODE_CONFIG_TYPE_U8        0x1
-#define IOTDATA_NODE_CONFIG_TYPE_I8        0x2
-#define IOTDATA_NODE_CONFIG_TYPE_U16       0x3
-#define IOTDATA_NODE_CONFIG_TYPE_I16       0x4
-#define IOTDATA_NODE_CONFIG_TYPE_U32       0x5
-#define IOTDATA_NODE_CONFIG_TYPE_I32       0x6
-#define IOTDATA_NODE_CONFIG_TYPE_U64       0x7
-#define IOTDATA_NODE_CONFIG_TYPE_I64       0x8
-#define IOTDATA_NODE_CONFIG_TYPE_FLOAT     0x9
-#define IOTDATA_NODE_CONFIG_TYPE_STRING    0xA
-#define IOTDATA_NODE_CONFIG_TYPE_BLOB      0xB
+#define IOTDATA_NODE_CONFIG_TYPE_BOOL   0x0
+#define IOTDATA_NODE_CONFIG_TYPE_U8     0x1
+#define IOTDATA_NODE_CONFIG_TYPE_I8     0x2
+#define IOTDATA_NODE_CONFIG_TYPE_U16    0x3
+#define IOTDATA_NODE_CONFIG_TYPE_I16    0x4
+#define IOTDATA_NODE_CONFIG_TYPE_U32    0x5
+#define IOTDATA_NODE_CONFIG_TYPE_I32    0x6
+#define IOTDATA_NODE_CONFIG_TYPE_U64    0x7
+#define IOTDATA_NODE_CONFIG_TYPE_I64    0x8
+#define IOTDATA_NODE_CONFIG_TYPE_FLOAT  0x9
+#define IOTDATA_NODE_CONFIG_TYPE_STRING 0xA
+#define IOTDATA_NODE_CONFIG_TYPE_BLOB   0xB
 /* 0xC..0xF spare */
 
-#define IOTDATA_NODE_CONFIG_ID_MAX         0x0FFFu
-#define IOTDATA_NODE_CONFIG_ID_PROPRIETARY 0x0800u /* the upper half of the id space is the vendor's */
+/* IOTDATA_NODE_CONFIG_ID_MAX and _ID_PROPRIETARY MOVED TO iotdata_node.h (2026-11-26), beside
+   CONFIG's scope and for the same reason the scope is there: a row's id space is what goes ON THE
+   WIRE, so it is the protocol's statement and not this module's. The control vocabulary needs it
+   too -- to refuse a row id that cannot exist -- and it cannot see this header. */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -928,7 +930,7 @@ static inline size_t iotdata_node_config_record_read(const uint8_t *const buf, c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline size_t iotdata_node_config_decode(const uint8_t *const buf, const size_t len) {
+static inline size_t iotdata_node_config_decode_row(const uint8_t *const buf, const size_t len) {
     uint16_t id = 0;
     int i = -1;
     iotdata_node_config_value_t v;
@@ -940,7 +942,7 @@ static inline size_t iotdata_node_config_decode(const uint8_t *const buf, const 
 
 /* Append one entry as [id|type][value], big-endian, the same shape the TLV carries. Returns the
    bytes written, or 0 if it does not fit. */
-static inline size_t iotdata_node_config_encode(const int i, uint8_t *const buf, const size_t size) {
+static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const buf, const size_t size) {
     if (i < 0 || i >= (int)IOTDATA_NODE_CFG_COUNT || buf == NULL)
         return 0;
     const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
@@ -978,13 +980,25 @@ static inline size_t iotdata_node_config_encode(const int i, uint8_t *const buf,
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_config_pack(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const p) {
+/* A SELECTION OF ROWS, BY ID, which CONFIG takes like every other subject even though it is not a
+   kvr (2026-11-26). The unit is a ROW ID -- twelve bits, so two bytes on the wire -- and the
+   selection is the list of them, read by iotdata_node_select_has_id16(). An EMPTY selection is
+   every row, which is what a CONFIG request has always meant and what every rule still sends.
+ *
+ * THE TOTAL IS STILL THE WHOLE TABLE'S, not the selection's: `total` is a COMPLETENESS marker for
+   a split answer, so a reader can tell "this is all of it" from "there is more coming". A narrowed
+   request that reported its own narrowed total would say a node has three config rows. */
+static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const p, const uint8_t *const sel, const size_t sellen) {
+    if (buf == NULL)
+        return 0;
     size_t at = 0;
     uint8_t packed = 0;
     bool more = false;
     uint32_t cur = (p != NULL) ? p->cursor : 0u;
     for (; cur < (uint32_t)IOTDATA_NODE_CFG_COUNT; cur++) {
-        const size_t n = iotdata_node_config_encode((int)cur, buf + at, size - at);
+        if (!iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id))
+            continue;
+        const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
         if (n > 0) {
             at += n;
             packed++;
@@ -1030,11 +1044,11 @@ static inline bool iotdata_node_config_apply(const uint8_t *const buf, const siz
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_config_pack_written(uint8_t *const buf, const size_t size) {
+static inline int iotdata_node_config_encode_written(uint8_t *const buf, const size_t size) {
     size_t at = 0;
     for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
         if (_iotdata_node_config_written[i]) {
-            const size_t n = iotdata_node_config_encode(i, buf + at, size - at);
+            const size_t n = iotdata_node_config_encode_row(i, buf + at, size - at);
             if (n == 0)
                 break; /* cannot happen for a write that itself fitted one frame, but never overrun */
             at += n;
@@ -1054,7 +1068,7 @@ static inline bool iotdata_node_config_save(datastore_t *const ds) {
         return false;
     size_t at = 0;
     for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
-        at += iotdata_node_config_encode(i, _iotdata_node_config_buffer + at, sizeof(_iotdata_node_config_buffer) - at);
+        at += iotdata_node_config_encode_row(i, _iotdata_node_config_buffer + at, sizeof(_iotdata_node_config_buffer) - at);
     return datastore_write(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, at);
 }
 
@@ -1067,7 +1081,7 @@ static inline bool iotdata_node_config_load(datastore_t *const ds) {
     size_t len = 0;
     if (datastore_read(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, sizeof(_iotdata_node_config_buffer), &len)) {
         for (size_t at = 0; at < len;) {
-            const size_t n = iotdata_node_config_decode(_iotdata_node_config_buffer + at, len - at);
+            const size_t n = iotdata_node_config_decode_row(_iotdata_node_config_buffer + at, len - at);
             if (n == 0)
                 break;
             at += n;

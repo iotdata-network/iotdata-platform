@@ -49,10 +49,16 @@ test:
 # again with a tighter rule list, which is the only way "no room for another rule" is reachable
 	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_SETTINGS_RULES_MAX=1 test_node_schedule.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule_tight -lm
 	@$(TEST_DIR)/test_node_schedule_tight
+# AND ONCE WITH A WIDER TABLE, which is the only way the pending/stamped bitmaps need more than one
+# 32-bit word. At the default 16 report slots x 2 rules the bitmap is exactly 32 bits, so `slot/32u`
+# always selects word 0 and the word indexing cannot be wrong in a way any test could see -- proved
+# by replacing that index with a literal 0 and watching nothing fail. 24 slots makes it two words.
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_SETTINGS_REPORT_MAX=24 test_node_schedule.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule_wide -lm
+	@$(TEST_DIR)/test_node_schedule_wide
 # JSON ON for this one: -UIOTDATA_NO_JSON and cJSON, because the version header's encoders are
 # only compiled when a project has JSON, and a test that skips them tests nothing.
-	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON -DPLATFORM_LINUX $(TEST_VERSION_DEFS) test_version.c -o $(TEST_DIR)/test_version -lm -lcjson
-	@$(TEST_DIR)/test_version
+	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON -DPLATFORM_LINUX $(TEST_VERSION_DEFS) test_node_version.c -o $(TEST_DIR)/test_node_version -lm -lcjson
+	@$(TEST_DIR)/test_node_version
 # JSON on: the point of this suite is that the two media agree, so it needs both of them.
 # built both ways: the disabled build is the one that used to be a per-app deletion
 	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_on -lm
@@ -112,6 +118,17 @@ test:
 	@$(TEST_DIR)/test_node_config_blocks
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_utils.c -o $(TEST_DIR)/test_node_utils -lm
 	@$(TEST_DIR)/test_node_utils
+# THREE BUILDS, because the header has three configurations and two of them are what a host really
+# is: no provider at all, device/d_firmware_linux.h (a provider that says there are no slots), and a
+# SCRIPTED provider. The third is the one that matters -- the probation clock, the retry and the two
+# mappings into the wire were unreachable from any host suite until the esp_ota_* calls moved down
+# into device/d_firmware_esp32.h, because the whole policy sat inside #if defined(ESP_PLATFORM).
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_firmware.c -o $(TEST_DIR)/test_node_firmware -lm
+	@$(TEST_DIR)/test_node_firmware
+	@$(TEST_CC) $(TEST_CFLAGS) -DFIRMWARE_LINUX test_node_firmware.c -o $(TEST_DIR)/test_node_firmware_linux -lm
+	@$(TEST_DIR)/test_node_firmware_linux
+	@$(TEST_CC) $(TEST_CFLAGS) -DFIRMWARE_FAKE test_node_firmware.c -o $(TEST_DIR)/test_node_firmware_fake -lm
+	@$(TEST_DIR)/test_node_firmware_fake
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_stations.c -o $(TEST_DIR)/test_node_stations -lm
 	@$(TEST_DIR)/test_node_stations
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_console.c -o $(TEST_DIR)/test_node_console -lm
@@ -134,8 +151,13 @@ test:
 	@$(TEST_DIR)/test_node_config_console
 	@$(TEST_CC) $(TEST_CFLAGS) -D_GNU_SOURCE test_node_config_string.c -o $(TEST_DIR)/test_node_config_string -lm
 	@$(TEST_DIR)/test_node_config_string
-	@$(TEST_CC) $(TEST_CFLAGS) -D_GNU_SOURCE test_node_settings_console.c -o $(TEST_DIR)/test_node_settings_console -lm
-	@$(TEST_DIR)/test_node_settings_console
+	@$(TEST_CC) $(TEST_CFLAGS) -D_GNU_SOURCE test_node_console_settings.c -o $(TEST_DIR)/test_node_console_settings -lm
+	@$(TEST_DIR)/test_node_console_settings
+# SETTINGS' OWN SUITE. Until 2026-11-26 this thousand-line header -- where every report's timing
+# comes from -- had no suite of its own: it was covered only sideways, through `sett` above and
+# through the rule table in test_node_schedule.c. This drives the module's own API.
+	@$(TEST_CC) $(TEST_CFLAGS) -D_GNU_SOURCE test_node_settings.c -o $(TEST_DIR)/test_node_settings -lm
+	@$(TEST_DIR)/test_node_settings
 # a device header, which is unusual here: it is testable on the host because its whole seam is one
 # gpio pair and a clock, both of which a test can own outright.
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_interface_cart.c -o $(TEST_DIR)/test_interface_cart -lm

@@ -418,13 +418,22 @@ def command_oneshot(port, cmd, reset=False, timeout=2.0):
     Returns 0 if any command output was captured, else 1. ESP_LOG noise is filtered out."""
     import serial
     try:
-        with serial.Serial(port, 115200, timeout=0.1) as s:
+        # A WRITE TIMEOUT, BECAUSE A WRITE HERE CAN BLOCK FOR EVER. On a CDC-ACM port whose device is
+        # not draining -- asleep, or simply not reading its console -- write() and flush() wait on a
+        # buffer that never empties, and the tool hangs with no output and no error. Measured: it
+        # outlived a 200 s external kill while its own --timeout was 8 s, which reads exactly like a
+        # dead board and is not. Two seconds and an exception is the honest version.
+        with serial.Serial(port, 115200, timeout=0.1, write_timeout=2) as s:
             if reset:
                 try:
                     s.dtr = False
                     s.rts = True
                     time.sleep(0.1)
                     s.rts = False
+                    # AND PUT DTR BACK. It is the host's "I am here" on a CDC port, and leaving it
+                    # deasserted for the rest of the session is half of why the write above blocks.
+                    # The reset pulse needs it low; nothing after the pulse does.
+                    s.dtr = True
                     time.sleep(0.4)  # give the app a moment to come up
                 except OSError:
                     pass
@@ -437,7 +446,28 @@ def command_oneshot(port, cmd, reset=False, timeout=2.0):
             buf = b""
             out = []
             deadline = time.time() + timeout
+            # AFTER A RESET, KEEP OFFERING THE COMMAND UNTIL SOMETHING LISTENS.
+            #
+            # The 0.4 s above is a guess at how long an app takes to come up, and on a node that
+            # does real work at init -- open a datastore, bring up a radio, read sensors -- it is
+            # far too short: the command is written into a device that has no console yet, and the
+            # tool then waits out its whole timeout against a node that was never asked. That reads
+            # exactly like a dead board, which is how it was first diagnosed (wrongly).
+            #
+            # So the command is RE-OFFERED every 250 ms while we wait. A console that comes up late
+            # still hears it, one that is already up answers the first copy, and a node that only
+            # listens for a moment at boot -- which is the point of a startup console window -- gets
+            # asked inside that moment whenever it happens to fall. Harmless to repeat: each copy is
+            # one line, and a second `vers` costs a second answer, not a wrong one.
+            resend_at = time.time() + 0.25 if reset else None
             while time.time() < deadline:
+                if resend_at is not None and not out and time.time() >= resend_at:
+                    try:
+                        s.write(f"{cmd}\n".encode())
+                        s.flush()
+                    except OSError:
+                        pass
+                    resend_at = time.time() + 0.25
                 data = s.read(s.in_waiting or 1)
                 if not data:
                     continue

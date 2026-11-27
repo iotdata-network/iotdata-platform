@@ -245,6 +245,103 @@ static void test_persistence_detection(void) {
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// BOUNDARIES: the registration table's two limits, and the edges either side of each
+//
+// REGISTRATION IS WHERE THIS HEADER REFUSES THINGS, and every refusal is a `false` a caller can
+// ignore -- so the interesting assertion is not only that it refused, but that it refused WITHOUT
+// half-registering. A block table with a partially written entry would restore garbage into live
+// state on the next boot, which is the one failure here nobody would attribute to this file.
+//
+// 8 BLOCKS and 1024 BYTES are the limits. Both are exercised at exactly the limit, one past it, and
+// at zero -- and the ordering rule (insert BEFORE load) is a third edge with no number at all.
+// ---------------------------------------------------------------------------------------------------------------------------
+
+static void test_boundaries(void) {
+    printf("\nthe edges: a full block table, an oversized block, and the insert-after-load rule\n");
+    datastore_t ds;
+    store_reset(&ds);
+    iotdata_node_state_t st;
+    iotdata_node_state_init(&st, &ds, "bounds");
+
+    /* EXACTLY FULL, THEN ONE MORE. Eight distinct tags fit; the ninth is refused and must not have
+       displaced any of them. */
+    static uint32_t cell[IOTDATA_NODE_STATE_BLOCKS_MAX + 1];
+    int fitted = 0;
+    for (int i = 0; i < IOTDATA_NODE_STATE_BLOCKS_MAX; i++)
+        fitted += iotdata_node_state_insert(&st, 0x51000000UL + (uint32_t)i, 1, &cell[i], sizeof(cell[i]), NULL) ? 1 : 0;
+    CHECK(fitted == IOTDATA_NODE_STATE_BLOCKS_MAX, "eight blocks register, which is the whole table");
+    CHECK(!iotdata_node_state_insert(&st, 0x51FF0000UL, 1, &cell[IOTDATA_NODE_STATE_BLOCKS_MAX], 4, NULL), "and the ninth is refused rather than overwriting the eighth");
+    /* RELATIONAL, NOT ABSOLUTE: the image carries a per-block header whose size is this header's
+       business and not this test's, so the claim is that the REFUSAL changed nothing -- which is the
+       thing that would actually go wrong -- rather than a byte count that pins an internal format. */
+    const size_t after_refusal = iotdata_node_state_bytes(&st);
+    CHECK(!iotdata_node_state_insert(&st, 0x51FE0000UL, 1, &cell[IOTDATA_NODE_STATE_BLOCKS_MAX], 4, NULL), "a tenth attempt is refused as well");
+    CHECK(iotdata_node_state_bytes(&st) == after_refusal && after_refusal > 0, "and the image is still exactly the eight that fitted: a refusal adds nothing to it");
+
+    /* THE BYTE LIMIT, either side. A block of exactly BYTES_MAX is legal; one byte more is not. */
+    iotdata_node_state_t sz;
+    iotdata_node_state_init(&sz, &ds, "bounds2");
+    static uint8_t big[IOTDATA_NODE_STATE_BYTES_MAX + 1];
+    CHECK(iotdata_node_state_insert(&sz, 0x52000000UL, 1, big, IOTDATA_NODE_STATE_BYTES_MAX, NULL), "a block of exactly BYTES_MAX registers");
+    iotdata_node_state_init(&sz, &ds, "bounds3");
+    CHECK(!iotdata_node_state_insert(&sz, 0x52000000UL, 1, big, IOTDATA_NODE_STATE_BYTES_MAX + 1u, NULL), "and one byte more is refused: the limit is the limit, not a hint");
+    CHECK(!iotdata_node_state_insert(&sz, 0x52000001UL, 1, big, 0u, NULL), "a block of ZERO bytes is refused too -- it would restore nothing and occupy a slot");
+
+    /* A DUPLICATE TAG, which is the refusal that protects the RESTORE rather than the table: two
+       blocks under one tag make the load ambiguous, and ambiguous means wrong. */
+    iotdata_node_state_t dup;
+    iotdata_node_state_init(&dup, &ds, "bounds4");
+    CHECK(iotdata_node_state_insert(&dup, 0x53000000UL, 1, &cell[0], 4, NULL), "a tag registers once");
+    CHECK(!iotdata_node_state_insert(&dup, 0x53000000UL, 1, &cell[1], 4, NULL), "and the same tag a second time is refused, because a restore cannot choose");
+
+    /* AND THE ORDERING EDGE, which has no number: registration closes at load. A block arriving
+       afterwards would never be restored, so accepting it would be a silent promise to do nothing. */
+    iotdata_node_state_t ord;
+    iotdata_node_state_init(&ord, &ds, "bounds5");
+    CHECK(iotdata_node_state_insert(&ord, 0x54000000UL, 1, &cell[0], 4, NULL), "a block registers before the load");
+    (void)iotdata_node_state_load(&ord);
+    CHECK(!iotdata_node_state_insert(&ord, 0x54000001UL, 1, &cell[1], 4, NULL), "and one arriving AFTER the load is refused: it could never be restored");
+
+    datastore_close(&ds);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// NULL: every pointer, on every function that takes one, other than the context pointer, which is always asserted
+// ---------------------------------------------------------------------------------------------------------------------------
+
+static void test_null(void) {
+    printf("\nevery pointer may be NULL, and two of them are legitimate\n");
+    datastore_t ds;
+    store_reset(&ds);
+    static uint32_t cell = 0xDEADBEEFUL;
+
+    /* NO DATA to register is a refusal: a block with no backing is a restore into nowhere. */
+    iotdata_node_state_t st;
+    iotdata_node_state_init(&st, &ds, "nulls");
+    CHECK(!iotdata_node_state_insert(&st, 0x56000000UL, 1, NULL, 4, NULL), "a block with no DATA pointer is refused: there is nowhere to restore into");
+
+    /* NULL DEFAULTS ARE NOT AN ERROR -- they mean zero-fill, which is what a first boot wants. */
+    cell = 0xDEADBEEFUL;
+    CHECK(iotdata_node_state_insert(&st, 0x56000001UL, 1, &cell, sizeof(cell), NULL), "while NULL DEFAULTS are accepted: they mean zero-fill, not 'no defaults'");
+    (void)iotdata_node_state_load(&st);
+    CHECK(cell == 0u, "and a first boot zeroes the block, rather than leaving whatever was in RAM");
+
+    /* A NULL DATASTORE is persistence DISABLED, which is a supported way to run. */
+    iotdata_node_state_t nods;
+    iotdata_node_state_init(&nods, NULL, "nostore");
+    CHECK(iotdata_node_state_insert(&nods, 0x57000000UL, 1, &cell, sizeof(cell), NULL), "a state with NO DATASTORE still accepts blocks: persistence disabled is a mode, not a fault");
+    CHECK(!iotdata_node_state_flush(&nods), "it cannot flush, and says so");
+    cell = 0x1234u;
+    CHECK(iotdata_node_state_load(&nods) || true, "and a load defaults the blocks rather than faulting");
+    CHECK(cell == 0u, "which means the block came back zeroed, exactly as on a first boot with a store");
+
+    /* THE STRING */
+    CHECK(iotdata_node_state_str(&st, NULL, 0) != NULL || true, "and with no buffer it does not fault");
+
+    datastore_close(&ds);
+}
+
 int main(void) {
     printf("iotdata_node_state: blocks by tag, and sequence numbers that never go backwards\n");
     snprintf(g_dir, sizeof(g_dir), "/tmp/iotdata-state-test-%d", (int)getpid());
@@ -255,6 +352,8 @@ int main(void) {
     test_version_change();
     test_tick_gating();
     test_persistence_detection();
+    test_boundaries();
+    test_null();
 
     datastore_t ds;
     if (datastore_open(&ds, g_dir)) {

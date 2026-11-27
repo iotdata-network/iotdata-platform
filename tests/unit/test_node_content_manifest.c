@@ -33,7 +33,7 @@
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
 #include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
-#include "iotdata_node_status.h"   /* and the volume summary fills a STATUS group (§15 step 4) */
+#include "iotdata_node_status.h"  /* and the volume summary fills a STATUS group (§15 step 4) */
 #include "iotdata_node_content_manifest.h"
 
 static int fails = 0;
@@ -143,7 +143,7 @@ static void test_the_wire_and_the_console_are_one_path(void) {
         .encoding = IOTDATA_CONTENT_ENCODING(IOTDATA_CONTENT_TYPE_BSDIFF, IOTDATA_CONTENT_COMPRESS_HEATSHRINK),
         .name = "relay-esp32c3-0.9.10-to-0.9.11",
     };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
     CHECK(n > 0u, "the advertisement packed");
 
     uint32_t id = 0u;
@@ -167,7 +167,7 @@ static void test_the_wire_and_the_console_are_one_path(void) {
     memset(longname, 'z', sizeof(longname) - 1u);
     longname[sizeof(longname) - 1u] = '\0';
     const iotdata_content_manifest_t big = { .id = ID_T2, .size = 64u, .sig_id = ID_TSIG, .expiry_m = 60u, .name = longname };
-    const size_t bn = iotdata_content_manifest_pack(frame, sizeof(frame), &big);
+    const size_t bn = iotdata_content_manifest_encode(frame, sizeof(frame), &big);
     CHECK(bn > 0u && iotdata_node_content_manifest_on_wire(&offers, &content, frame, bn, 5000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a long name is taken");
     m = iotdata_node_content_manifest_find(&offers, ID_T2);
     CHECK(m != NULL && strlen(m->name) == (size_t)IOTDATA_NODE_CONTENT_NAME_MAX, "truncated to what a row holds");
@@ -192,7 +192,7 @@ static void test_supersede_destroys_the_bytes(void) {
     CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "first", 0u, 600u, ID_SIG, 2000u) == IOTDATA_NODE_CONTENT_OK, "authored over the file");
     CHECK(holds(ID_A), "and the file is there");
     const iotdata_content_manifest_t same = { .id = ID_A, .generation = 1u, .size = 448u, .hash = crc, .sig_id = ID_SIG, .expiry_m = 600u, .name = "first" };
-    size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &same);
+    size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &same);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 3000u, NULL) == IOTDATA_NODE_CONTENT_ERR_STATION, "our own offer coming back is refused");
     CHECK(offers.stat_foreign == 1u, "and counted as an id claimed by the wrong station");
     CHECK(holds(ID_A), "and it certainly does not destroy the file");
@@ -212,10 +212,10 @@ static void test_supersede_destroys_the_bytes(void) {
     setup();
     const uint64_t theirs = put_file(ID_T, 448u, 0x10u);
     const iotdata_content_manifest_t first_offer = { .id = ID_T, .size = 448u, .hash = theirs, .sig_id = ID_TSIG, .expiry_m = 600u, .name = "first" };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &first_offer);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &first_offer);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) == IOTDATA_NODE_CONTENT_OK, "their offer is known, and we hold the bytes");
     const iotdata_content_manifest_t bigger = { .id = ID_T, .size = 960u, .hash = 0xDEADBEEFull, .sig_id = ID_TSIG, .expiry_m = 600u, .name = "second" };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &bigger);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &bigger);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "the new offer is taken");
     CHECK(!holds(ID_T), "and the bytes that were under that id are gone");
     CHECK(offers.stat_superseded == 1u, "counted as superseded");
@@ -227,11 +227,11 @@ static void test_supersede_destroys_the_bytes(void) {
     setup();
     const uint64_t one = put_file(ID_T, 448u, 0x10u);
     const iotdata_content_manifest_t as_heard = { .id = ID_T, .size = 448u, .hash = one, .sig_id = ID_TSIG, .expiry_m = 600u, .name = "first" };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &as_heard);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &as_heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "the first offer is known");
     CHECK(holds(ID_T), "the bytes are still here");
     const iotdata_content_manifest_t rehash = { .id = ID_T, .size = 448u, .hash = one ^ 1u, .sig_id = ID_TSIG, .expiry_m = 600u, .name = "same length, other bytes" };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &rehash);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &rehash);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 4000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and the second arrives");
     CHECK(!holds(ID_T), "a hash that disagrees destroys them too, at the same length");
     CHECK(offers.stat_superseded == 1u, "counted");
@@ -265,7 +265,7 @@ static void test_only_our_own_station_may_name_our_ids(void) {
     iotdata_node_content_manifests_init(&offers, true, 0u);
     uint8_t frame[128];
     const iotdata_content_manifest_t mine = { .id = ID_A, .size = 448u, .hash = 7u, .sig_id = ID_SIG, .expiry_m = 600u, .name = "whoever" };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &mine);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &mine);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an unconfigured station cannot tell, and says so by taking it");
     CHECK(offers.stat_foreign == 0u, "without pretending it checked");
 }
@@ -294,7 +294,7 @@ static void test_revocation_destroys_and_expiry_forgets(void) {
     const uint32_t ID_X = 0x601001u;
     const uint64_t hx = put_file(ID_X, 64u, 0x30u);
     const iotdata_content_manifest_t theirs = { .id = ID_X, .size = 64u, .hash = hx, .sig_id = ID_SIG, .expiry_m = 600u, .name = "theirs" };
-    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &theirs), 9000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an offer we heard, whose bytes we hold");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &theirs), 9000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an offer we heard, whose bytes we hold");
     const size_t n = iotdata_node_content_manifest_advertise_revoke(ID_X, frame, sizeof(frame));
     CHECK(n == (size_t)IOTDATA_CONTENT_MANIFEST_SIZE, "a revocation is the smallest manifest there is");
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 10000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and it is accepted");
@@ -382,7 +382,7 @@ static void test_only_the_advertiser_originates(void) {
     CHECK(nb == na, "a refresh is the same size");
     CHECK(memcmp(a, b, na) != 0, "AND NOT THE SAME BYTES");
     uint8_t ga = 0, gb = 0;
-    CHECK(iotdata_content_header_parse(a, na, NULL, &ga, NULL) && iotdata_content_header_parse(b, nb, NULL, &gb, NULL), "both headers parse");
+    CHECK(iotdata_content_header_decode(a, na, NULL, &ga, NULL) && iotdata_content_header_decode(b, nb, NULL, &gb, NULL), "both headers parse");
     CHECK(ga == 1u && gb == 2u, "the generation advanced, from a first offer that had none");
 
     /* FOUR BITS WRAP AT SIXTEEN, which is ample when originations are hours apart -- what matters
@@ -394,7 +394,7 @@ static void test_only_the_advertiser_originates(void) {
     clock_ms += STEP;
     CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, a, sizeof(a), clock_ms) > 0u, "still advertises after a wrap");
     uint8_t gw = 0xFF;
-    CHECK(iotdata_content_header_parse(a, na, NULL, &gw, NULL) && gw == 1u, "and comes round to 1 again, not to a refused 16");
+    CHECK(iotdata_content_header_decode(a, na, NULL, &gw, NULL) && gw == 1u, "and comes round to 1 again, not to a refused 16");
 
     /* RE-STATING THE OFFER RESETS ITS OWN REMAINDER, because an advertisement states an expiry
        FROM RECEIPT and we have just re-stated it. */
@@ -406,7 +406,7 @@ static void test_only_the_advertiser_originates(void) {
        by flooding the FRAME, which is the down path's job and not this module's. */
     uint8_t frame[128];
     const iotdata_content_manifest_t heard = { .id = ID_T, .size = 64u, .hash = 7u, .sig_id = ID_TSIG, .expiry_m = 60u, .name = "somebody else's" };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &heard);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, clock_ms, NULL) == IOTDATA_NODE_CONTENT_OK, "we know about it");
     CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_T, a, sizeof(a), clock_ms) == 0u, "and must not re-originate it");
     CHECK(iotdata_node_content_manifest_advertise(&offers, &content, 0x001FFFu, a, sizeof(a), clock_ms) == 0u, "nor advertise an id we know nothing about");
@@ -431,13 +431,13 @@ static void test_the_table_is_bounded_and_says_so(void) {
        the top twelve bits, so a different originator is a different high nibble. */
     for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
         const iotdata_content_manifest_t w = { .id = ((0x002u + i) << 12) | 0x001u, .size = 64u, .hash = i, .sig_id = ID_SIG, .expiry_m = 600u };
-        const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+        const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
         CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an offer fits");
     }
     CHECK(iotdata_node_content_manifests_count(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "the table is full");
 
     const iotdata_content_manifest_t one_more = { .id = 0x003000u, .size = 64u, .sig_id = ID_SIG, .expiry_m = 600u };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &one_more);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &one_more);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_ERR_FULL, "and the next one is refused");
     CHECK(offers.stat_full == 1u, "counted, because it means this node is misdimensioned");
 
@@ -483,7 +483,7 @@ static void test_verify_against_the_offer(void) {
     CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_B, NULL, 0u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_ERR_ABSENT, "an offer for nothing is refused");
     uint8_t frame[64];
     const iotdata_content_manifest_t heard = { .id = ID_T, .size = 448u, .hash = 0x1234u, .sig_id = ID_TSIG, .expiry_m = 600u };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &heard);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "but we are told about a 448-byte object");
     (void)put_file(ID_T, 960u, 0x40u); /* and then handed a different one, whole, under that id */
     CHECK(iotdata_node_content_manifest_verify(&offers, &content, ID_T) == IOTDATA_NODE_CONTENT_ERR_SIZE, "a whole file of the wrong length is a SIZE answer");
@@ -519,7 +519,7 @@ static void test_an_authored_offer_survives_a_restart(void) {
 
     /* and one offer we only HEARD, for an id we hold nothing of */
     const iotdata_content_manifest_t heard = { .id = 0x601001u, .size = 96u, .hash = 7u, .sig_id = 0x601002u, .expiry_m = 600u, .name = "somebody else's" };
-    const size_t hn = iotdata_content_manifest_pack(frame, sizeof(frame), &heard);
+    const size_t hn = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, hn, 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and one heard");
     CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "two offers before the restart");
 
@@ -551,7 +551,7 @@ static void test_an_authored_offer_survives_a_restart(void) {
        behind it in this lifetime, and a node that has just come up should re-announce. */
     CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, frame, sizeof(frame), 9000u) > 0u, "the restored offer advertises at once");
     uint8_t gen = 0xFFu;
-    CHECK(iotdata_content_header_parse(frame, sizeof(frame), NULL, &gen, NULL) && gen == 3u, "and carries on from where it was");
+    CHECK(iotdata_content_header_decode(frame, sizeof(frame), NULL, &gen, NULL) && gen == 3u, "and carries on from where it was");
 }
 
 static void test_a_sidecar_never_outlives_its_bytes(void) {
@@ -605,7 +605,7 @@ static void test_a_sidecar_never_outlives_its_bytes(void) {
     CHECK(backend->write(backend->ctx, ID_A, 0u, fixture, 224u) == 224, "with half of it");
     uint8_t side[64];
     const iotdata_content_manifest_t forged = { .id = ID_A, .size = 448u, .hash = crc, .sig_id = ID_SIG, .expiry_m = 600u, .name = "img" };
-    const size_t fn = iotdata_content_manifest_pack(side, sizeof(side), &forged);
+    const size_t fn = iotdata_content_manifest_encode(side, sizeof(side), &forged);
     CHECK(backend->meta_write(backend->ctx, ID_A, side, fn) == (int)fn, "and a sidecar put there by hand");
     iotdata_node_content_manifests_init(&offers, true, MY_STATION);
     CHECK(iotdata_node_content_manifests_restore(&offers, &content, 5000u) == 0, "a fragment is not offered");
@@ -648,7 +648,7 @@ static void test_what_is_due_to_be_said_again(void) {
        re-stating it from a cache would extend its life indefinitely. */
     setup();
     const iotdata_content_manifest_t heard = { .id = 0x601001u, .size = 64u, .hash = 3u, .sig_id = 0x601002u, .expiry_m = 600u, .name = "theirs" };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &heard);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an offer we heard");
     CHECK(iotdata_node_content_manifest_due(&offers, 1000u + cadence_ms * 10u) == 0u, "is never due, however long it sits");
 }
@@ -746,7 +746,7 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
     CHECK(offers.stat_capped == 0u, "and nothing was capped");
 
     const iotdata_content_manifest_t forever = { .id = 0x601001u, .size = 64u, .hash = 3u, .sig_id = 0x601002u, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE, .name = "somebody else's forever" };
-    size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &forever);
+    size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &forever);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and theirs is taken");
     m = iotdata_node_content_manifest_find(&offers, 0x601001u);
     CHECK(m != NULL && m->expiry_m == (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M, "but clamped to what we will honour");
@@ -759,13 +759,13 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
     /* an over-long but finite expiry is clamped the same way */
     setup();
     const iotdata_content_manifest_t toolong = { .id = 0x601003u, .size = 64u, .hash = 4u, .sig_id = 0x601002u, .expiry_m = (uint16_t)(IOTDATA_NODE_CONTENT_EXPIRY_MAX_M + 100u) };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &toolong);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &toolong);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an over-long expiry is taken");
     m = iotdata_node_content_manifest_find(&offers, 0x601003u);
     CHECK(m != NULL && m->expiry_m == (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M, "and clamped, not refused");
     /* and one inside the cap is left exactly alone */
     const iotdata_content_manifest_t fine = { .id = 0x601004u, .size = 64u, .hash = 5u, .sig_id = 0x601002u, .expiry_m = 60u };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &fine);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &fine);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a reasonable one is taken");
     m = iotdata_node_content_manifest_find(&offers, 0x601004u);
     CHECK(m != NULL && m->expiry_m == 60u, "untouched");
@@ -776,7 +776,7 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
     uint32_t taken = 0u;
     for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u; i++) {
         const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
-        n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
         if (iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK)
             taken++;
     }
@@ -788,7 +788,7 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
 #if IOTDATA_NODE_CONTENT_MANIFESTS_MAX > IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX
     /* AND SOMEBODY ELSE CAN STILL GET IN, which is the whole purpose: the table was not filled. */
     const iotdata_content_manifest_t other = { .id = 0x003003u, .size = 64u, .hash = 9u, .sig_id = 0x003004u, .expiry_m = 600u };
-    n = iotdata_content_manifest_pack(frame, sizeof(frame), &other);
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &other);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a third station's offer still fits");
     /* OUR OWN ROWS ARE EXEMPT from the share, because the table is ours and a node is not its own
        attacker -- so a gateway may describe more of its own content than it would let a neighbour
@@ -806,11 +806,11 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
    as the bytes it arrives as. Each macro expands to BOTH arguments, the pointer and the length,
    because they are one thing: a selection whose length disagreed with its bytes is not a case worth
    making convenient to write. */
-#define SEL_U24(x) (uint8_t)((x) >> 16), (uint8_t)((x) >> 8), (uint8_t)(x)
-#define SEL_NONE NULL, 0u
-#define SEL_ALL(scope) (const uint8_t[]){ (uint8_t)(scope) }, 1u
-#define SEL_ONE(scope, a) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a) }, 4u
-#define SEL_TWO(scope, a, b) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b) }, 7u
+#define SEL_U24(x)                (uint8_t)((x) >> 16), (uint8_t)((x) >> 8), (uint8_t)(x)
+#define SEL_NONE                  NULL, 0u
+#define SEL_ALL(scope)            (const uint8_t[]){ (uint8_t)(scope) }, 1u
+#define SEL_ONE(scope, a)         (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a) }, 4u
+#define SEL_TWO(scope, a, b)      (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b) }, 7u
 #define SEL_THREE(scope, a, b, c) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b), SEL_U24(c) }, 10u
 
 /* THE VOLUME, which is what STATUS carries about content now that the 13-byte row per object has
@@ -838,7 +838,7 @@ static void test_the_status_volume_is_the_sum_of_the_inventory(void) {
     CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001002u, "both", 0u, 90u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored over one of them");
     uint8_t frame[64];
     const iotdata_content_manifest_t w = { .id = 0x601009u, .size = 448u, .hash = 9u, .sig_id = 0u, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard about one we hold nothing of");
 
     iotdata_node_content_summary(&content, &offers, &v, 2000u);
@@ -881,7 +881,7 @@ static void test_the_status_volume_is_the_sum_of_the_inventory(void) {
     uint32_t held_sum = 0u, chunks_sum = 0u, wanted_sum = 0u;
     uint8_t complete_sum = 0u;
     iotdata_content_inventory_item_t e;
-    for (uint8_t i = 0; iotdata_content_inventory_item_parse(buf, (size_t)len, i, &e); i++) {
+    for (uint8_t i = 0; iotdata_content_inventory_item_decode(buf, (size_t)len, i, &e); i++) {
         held_sum += e.held;
         chunks_sum += (e.size > 0u && e.held == e.size) ? iotdata_content_chunks_for(e.size) : (e.held / (uint32_t)IOTDATA_CONTENT_CHUNK_BYTES);
         wanted_sum += iotdata_content_chunks_for(e.size);
@@ -912,7 +912,7 @@ static void test_the_inventory_is_the_store_not_the_offers(void) {
     CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001002u, "both", 0u, 90u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored over one of them");
     uint8_t frame[64];
     const iotdata_content_manifest_t w = { .id = 0x601009u, .size = 448u, .hash = 9u, .sig_id = 0u, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE };
-    const size_t fn = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    const size_t fn = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, fn, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard about one we hold nothing of");
 
     uint8_t buf[IOTDATA_TLV_VALUE_MAX];
@@ -923,14 +923,14 @@ static void test_the_inventory_is_the_store_not_the_offers(void) {
 
     uint8_t kind = 0xFF, tag = 0xFF;
     uint32_t hid = 0xFFFFFFu;
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
     CHECK(kind == IOTDATA_CONTENT_INVENTORY, "sub-kind INVENTORY");
     CHECK(tag == IOTDATA_NODE_CONTENT_SCOPE_ITEMS, "the TAG is the scope, so a reader knows the question");
     CHECK(hid == IOTDATA_CONTENT_INVENTORY_ALL, "and the header id is the SELECTION: 0 is all of them");
 
     iotdata_content_inventory_item_t e;
     /* IN ID ORDER, the status table's property and the one paging needs */
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "entry 0");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e), "entry 0");
     CHECK(e.id == 0x001002u, "the lowest id first");
     CHECK(e.state == IOTDATA_CONTENT_STATE_HOLDING, "complete, so it can be served");
     CHECK(e.size == 64u && e.held == 64u, "BYTES, not chunks: 64 of 64");
@@ -940,20 +940,20 @@ static void test_the_inventory_is_the_store_not_the_offers(void) {
     /* THE DIFFERENCE THAT MATTERS MOST. The status row reports chunks_total 0 for this one --
        strictly the offer's number, and nothing offered it -- so a manager could not tell how big a
        cabled file is. The store has always known. */
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 1, &e), "entry 1");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 1, &e), "entry 1");
     CHECK(e.id == 0x001005u, "then the next");
     CHECK(e.size == 448u && e.held == 448u, "448 bytes exactly -- the status row could only say 14 chunks, which is 448..479");
     CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) == 0u, "NOTHING DESCRIBES IT: put here by cable, and the superset is why items is its own scope");
     CHECK(e.state == IOTDATA_CONTENT_STATE_HOLDING, "and it is complete, which the store alone decided");
 
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 2, &e), "entry 2");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 2, &e), "entry 2");
     CHECK(e.id == 0x601009u, "and the offer we hold nothing of");
     CHECK(e.held == 0u, "nothing held");
     CHECK(e.size == 448u, "but the manifest said how big, and with no store number that is the fallback");
     CHECK((e.flags & IOTDATA_CONTENT_INVENTORY_FLAG_DESCRIBED) != 0u, "described and not held, which is the other half of the superset");
     CHECK(e.since_s == 1u, "a second since we were told, which is what shows a stall");
 
-    CHECK(!iotdata_content_inventory_item_parse(buf, (size_t)len, 3, &e), "and there is no fourth entry");
+    CHECK(!iotdata_content_inventory_item_decode(buf, (size_t)len, 3, &e), "and there is no fourth entry");
     CHECK(!p.more, "three fitted, so nothing remains");
 
     /* A SCRATCH FILE IS NOBODY'S BUSINESS, as in the table: a half-built upload is not content. */
@@ -977,8 +977,8 @@ static void test_the_inventory_selects_pages_and_refuses(void) {
     int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u), NULL, 2000u);
     CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 1u, "one id selected, one entry");
     uint32_t hid = 0;
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "and the header names which one");
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "the entry is the one asked for");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "and the header names which one");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "the entry is the one asked for");
 
     len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x00BEEFu), NULL, 2000u);
     CHECK(len == (int)IOTDATA_CONTENT_HEADER_SIZE, "an id we do not have is a HEADER AND NO ENTRIES -- an answer, not a refusal");
@@ -990,7 +990,7 @@ static void test_the_inventory_selects_pages_and_refuses(void) {
     for (int i = 0; i < 3; i++) {
         len = iotdata_node_content_inventory_build(&content, &offers, buf, room, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), &p, 2000u);
         CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "one entry a page");
-        CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "it parses");
+        CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e), "it parses");
         seen[i] = e.id;
         CHECK(p.more == (i < 2), (i < 2) ? "and more remains" : "and the walk is done");
         iotdata_node_partial_sent(&p);
@@ -1000,11 +1000,9 @@ static void test_the_inventory_selects_pages_and_refuses(void) {
     /* AN UNKNOWN SCOPE IS REFUSED, NOT ANSWERED EMPTY. An empty items answer means "I hold
        nothing" and an empty manifests answer means "I offer nothing", both of them facts -- but an
        empty answer to a question this build did not understand claims to have understood it. */
-    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_COUNT), NULL, 2000u) < 0,
-          "a scope beyond the two is refused rather than answered with a lie");
+    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_COUNT), NULL, 2000u) < 0, "a scope beyond the two is refused rather than answered with a lie");
     CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ALL(0x0Fu), NULL, 2000u) < 0, "and so is one at the tag's ceiling");
-    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, 2u, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), NULL, 2000u) < 0,
-          "and a value too small for even the header is refused");
+    CHECK(iotdata_node_content_inventory_build(&content, &offers, buf, 2u, SEL_ALL(IOTDATA_NODE_CONTENT_SCOPE_ITEMS), NULL, 2000u) < 0, "and a value too small for even the header is refused");
 }
 
 /* THE MANIFESTS SCOPE (§15 step 2), and the two things it has to get right are not about content:
@@ -1018,12 +1016,11 @@ static void test_the_manifests_scope_lists_offers_without_offering_them(void) {
     (void)put_file(ID_SIG, 64u, 0x40u);
     (void)put_file(ID_A, 448u, 0x10u);
     (void)put_file(0x001005u, 96u, 0x50u); /* held, undescribed: the items scope's business, not this one */
-    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "sensor-esp32c3-0.9.11", IOTDATA_CONTENT_ENCODING(IOTDATA_CONTENT_TYPE_BINARY, IOTDATA_CONTENT_COMPRESS_NONE), 90u, ID_SIG, 1000u) ==
-              IOTDATA_NODE_CONTENT_OK,
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "sensor-esp32c3-0.9.11", IOTDATA_CONTENT_ENCODING(IOTDATA_CONTENT_TYPE_BINARY, IOTDATA_CONTENT_COMPRESS_NONE), 90u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK,
           "authored one of ours");
     uint8_t frame[64];
     const iotdata_content_manifest_t w = { .id = ID_T, .size = 448u, .hash = 0x1234u, .sig_id = ID_TSIG, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE, .name = "theirs" };
-    const size_t fn = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    const size_t fn = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, fn, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and heard one of theirs");
 
     uint8_t buf[IOTDATA_TLV_VALUE_MAX];
@@ -1036,7 +1033,7 @@ static void test_the_manifests_scope_lists_offers_without_offering_them(void) {
 
     uint8_t kind = 0xFF, tag = 0xFF;
     uint32_t hid = 0xFFFFFFu;
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, &kind, &tag, &hid), "it carries the shared header");
     CHECK(kind == IOTDATA_CONTENT_INVENTORY, "sub-kind INVENTORY, the same as the items scope");
     CHECK(tag == IOTDATA_NODE_CONTENT_SCOPE_MANIFESTS, "and the TAG is what tells the two apart, before a byte of the body is read");
     CHECK(hid == IOTDATA_CONTENT_INVENTORY_ALL, "all of them");
@@ -1136,36 +1133,35 @@ static void test_the_inventory_answers_a_set_without_claiming_it_is_everything(v
     /* TWO OF THE THREE, which is the case that did not exist before. */
     int len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001008u, 0x001002u), NULL, 2000u);
     CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 2u, "two named, two entries");
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET,
-          "AND THE HEADER SAYS SET -- not ALL, which would present a narrowed list as a whole inventory");
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001002u, "the entries come back in ID order");
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 1, &e) && e.id == 0x001008u, "not in the order they were asked for, which is not information");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "AND THE HEADER SAYS SET -- not ALL, which would present a narrowed list as a whole inventory");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e) && e.id == 0x001002u, "the entries come back in ID order");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 1, &e) && e.id == 0x001008u, "not in the order they were asked for, which is not information");
 
     /* ONE OF THEM IS NOT HERE: it is simply ABSENT from the answer, which is the vocabulary the
        unqualified question already uses -- an object not listed is an object not held. The header
        still says SET, because what was ASKED is what it describes. */
     len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u, 0x00BEEFu), NULL, 2000u);
     CHECK(len > 0 && iotdata_content_inventory_item_count((size_t)len) == 1u, "one of the two is held, so one entry");
-    CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "and it is the one we have");
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "the header describes the QUESTION, not the answer's length");
+    CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e) && e.id == 0x001005u, "and it is the one we have");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "the header describes the QUESTION, not the answer's length");
 
     /* A SET OF ONE IS THE SINGLE-ID CASE, because three bytes can name it and naming it is
        strictly better than saying "a set". So nothing on the wire changed for the question step 1
        already answered. */
     len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_ONE(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001005u), NULL, 2000u);
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "a set of one names it in the header");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001005u, "a set of one names it in the header");
 
     /* A ZERO NAMES NOTHING: it is "unsaid" in every medium that fills a selection, and §4 leaves it
        unassignable, so a selection of nothing but zeros is the unqualified question. */
     len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0u, 0u), NULL, 2000u);
     CHECK(iotdata_content_inventory_item_count((size_t)len) == 3u, "zeros select nothing, so everything is the answer");
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_ALL, "and the header says ALL, which is what was asked");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_ALL, "and the header says ALL, which is what was asked");
 
     /* A TRAILING PARTIAL ID IS NOT AN ID. Two bytes cannot be read as one and there is no length
        field to resynchronise against, so the walk stops at the last whole one. */
     len = iotdata_node_content_inventory_build(&content, &offers, buf, sizeof(buf), (const uint8_t[]){ (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_ITEMS, SEL_U24(0x001008u), 0x00u, 0x10u }, 6u, NULL, 2000u);
     CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "the whole id selects, the two spare bytes do not");
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001008u, "so it is a set of one and the header names it");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == 0x001008u, "so it is a set of one and the header names it");
 
     /* PAGING A SET: the cursor is a position in the gather, so the filter does not disturb it --
        and EVERY page says SET, because every page is answering the same question. */
@@ -1175,9 +1171,9 @@ static void test_the_inventory_answers_a_set_without_claiming_it_is_everything(v
     for (int i = 0; i < 2; i++) {
         len = iotdata_node_content_inventory_build(&content, &offers, buf, room, SEL_TWO(IOTDATA_NODE_CONTENT_SCOPE_ITEMS, 0x001002u, 0x001008u), &p, 2000u);
         CHECK(iotdata_content_inventory_item_count((size_t)len) == 1u, "one entry a page");
-        CHECK(iotdata_content_inventory_item_parse(buf, (size_t)len, 0, &e), "it parses");
+        CHECK(iotdata_content_inventory_item_decode(buf, (size_t)len, 0, &e), "it parses");
         seen[i] = e.id;
-        CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "and this page is a set too");
+        CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "and this page is a set too");
         CHECK(p.more == (i < 1), (i < 1) ? "and more remains" : "and the walk is done");
         iotdata_node_partial_sent(&p);
     }
@@ -1196,7 +1192,7 @@ static void test_the_inventory_answers_a_set_without_claiming_it_is_everything(v
     iotdata_content_manifest_t m;
     size_t cursor = 0;
     CHECK(iotdata_content_inventory_manifest_next(buf, (size_t)len, &cursor, &m) && m.id == ID_SIG, "and it is that one, whole");
-    CHECK(iotdata_content_header_parse(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "with a SET header, so it is not read as every offer we have");
+    CHECK(iotdata_content_header_decode(buf, (size_t)len, NULL, NULL, &hid) && hid == IOTDATA_CONTENT_INVENTORY_SET, "with a SET header, so it is not read as every offer we have");
 }
 
 /* The words, so that four applications report an offer the same way. */
@@ -1236,7 +1232,7 @@ static void test_a_withdrawn_offer_stays_withdrawn(void) {
     (void)put_file(ID_B, 64u, 0x20u);
     uint8_t frame[128];
     const iotdata_content_manifest_t theirs = { .id = ID_T, .size = 64u, .hash = put_file(ID_T, 64u, 0x20u), .sig_id = ID_TSIG, .expiry_m = 5u, .name = "theirs" };
-    const size_t tn = iotdata_content_manifest_pack(frame, sizeof(frame), &theirs);
+    const size_t tn = iotdata_content_manifest_encode(frame, sizeof(frame), &theirs);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, tn, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an offer we merely heard");
     CHECK(backend->meta_read(backend->ctx, ID_B, side, sizeof(side)) <= 0, "writes no sidecar: we are not its advertiser");
     CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 5u * 60u * 1000u) == 1, "and lapses on its own clock");
@@ -1310,8 +1306,8 @@ static void test_one_lifecycle_does_not_disturb_another(void) {
     CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_B, "ours-b", 0u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "and a second");
     const iotdata_content_manifest_t m1 = { .id = ID_P1, .size = 64u, .hash = h1, .sig_id = ID_SIG, .expiry_m = 30u, .name = "theirs-1" };
     const iotdata_content_manifest_t m2 = { .id = ID_P2, .size = 128u, .hash = h2, .sig_id = ID_SIG, .expiry_m = 600u, .name = "theirs-2" };
-    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &m1), 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "one heard");
-    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &m2), 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and another, from elsewhere");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &m1), 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "one heard");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &m2), 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and another, from elsewhere");
     CHECK(iotdata_node_content_manifests_count(&offers) == 4u, "four offers, four lifecycles");
 
 /* COPIES A ROW, AND SAYS SO IF THERE IS NOT ONE. The first version dereferenced whatever find()
@@ -1333,7 +1329,7 @@ static void test_one_lifecycle_does_not_disturb_another(void) {
         SNAP(b, ID_B);
         SNAP(t2, ID_P2);
         const iotdata_content_manifest_t rev = { .id = ID_P1, .size = 0u, .expiry_m = (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED };
-        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &rev), 2000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a revocation arrives for one of them");
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &rev), 2000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a revocation arrives for one of them");
         CHECK(iotdata_node_content_manifest_find(&offers, ID_P1) == NULL && !holds(ID_P1), "it goes, bytes and all");
         SAME(a, ID_A, "our first offer is byte-for-byte as it was");
         SAME(b, ID_B, "and our second");
@@ -1347,7 +1343,7 @@ static void test_one_lifecycle_does_not_disturb_another(void) {
         SNAP(a, ID_A);
         SNAP(b, ID_B);
         const iotdata_content_manifest_t soon = { .id = ID_P2, .size = 128u, .hash = h2, .sig_id = ID_SIG, .expiry_m = 1u, .name = "theirs-2" };
-        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &soon), 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "re-stated with a minute left");
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &soon), 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "re-stated with a minute left");
         CHECK(iotdata_node_content_manifests_tick(&offers, &content, 3000u + 60u * 1000u) == 1, "exactly one row expires");
         CHECK(iotdata_node_content_manifest_find(&offers, ID_P2) == NULL, "that one");
         SAME(a, ID_A, "ours is untouched by somebody else's clock");
@@ -1377,9 +1373,9 @@ static void test_one_lifecycle_does_not_disturb_another(void) {
         const uint32_t ID_P3 = 0x603001u;
         const uint64_t h3 = put_file(ID_P3, 64u, 0x50u);
         const iotdata_content_manifest_t first = { .id = ID_P3, .size = 64u, .hash = h3, .sig_id = ID_SIG, .expiry_m = 600u, .name = "theirs-3" };
-        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &first), 4000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a third station's offer, and we hold its bytes");
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &first), 4000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a third station's offer, and we hold its bytes");
         const iotdata_content_manifest_t fresh = { .id = ID_P3, .size = 64u, .hash = h3 ^ 0xFFu, .sig_id = ID_SIG, .expiry_m = 600u, .name = "theirs-3b" };
-        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &fresh), 5000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a different object under that used id");
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &fresh), 5000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a different object under that used id");
         CHECK(!holds(ID_P3), "the bytes that were there are destroyed");
         SAME(a, ID_A, "and our own offers are exactly as they were");
         SAME(b, ID_B, "both of them");
@@ -1387,7 +1383,7 @@ static void test_one_lifecycle_does_not_disturb_another(void) {
 
         /* and the echo rule itself, stated once where it is easy to find */
         const iotdata_content_manifest_t echo = { .id = ID_B, .size = 96u, .hash = 1u, .sig_id = ID_SIG, .expiry_m = 600u, .name = "not-ours" };
-        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_pack(frame, sizeof(frame), &echo), 6000u, NULL) != IOTDATA_NODE_CONTENT_OK, "nobody else may re-describe an offer of ours");
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, iotdata_content_manifest_encode(frame, sizeof(frame), &echo), 6000u, NULL) != IOTDATA_NODE_CONTENT_OK, "nobody else may re-describe an offer of ours");
         SAME(b, ID_B, "so it is untouched");
         CHECK(holds(ID_B), "and its bytes are never at risk from a frame off the air");
     }
@@ -1450,7 +1446,7 @@ static void test_a_restart_with_a_tableful(void) {
            bytes the authoring path would have written. */
         const iotdata_content_manifest_t w = { .id = id, .size = 64u, .hash = h, .sig_id = ID_SIG, .expiry_m = 600u, .name = "x" };
         uint8_t side[D_FILESTORE_META_MAX];
-        const size_t sn = iotdata_content_manifest_pack(side, sizeof(side), &w);
+        const size_t sn = iotdata_content_manifest_encode(side, sizeof(side), &w);
         CHECK(backend->meta_write(backend->ctx, id, side, sn) > 0, "described in the store");
     }
     iotdata_node_content_manifests_init(&offers, true, MY_STATION);
@@ -1516,7 +1512,7 @@ static void test_the_wording(void) {
 
     uint8_t frame[64];
     const iotdata_content_manifest_t w = { .id = ID_T, .size = 64u, .hash = 1u, .sig_id = 0u, .expiry_m = IOTDATA_CONTENT_EXPIRY_INDEFINITE };
-    const size_t n = iotdata_content_manifest_pack(frame, sizeof(frame), &w);
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
     (void)iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL);
     const char *const h = iotdata_node_content_manifest_str(buf, sizeof(buf), iotdata_node_content_manifest_find(&offers, ID_T), 1000u);
     printf("  %s\n", h);

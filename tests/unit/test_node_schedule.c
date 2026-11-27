@@ -46,18 +46,19 @@
 #include "iotdata_node_settings.h"
 #include "iotdata_node_firmware.h"
 #include "iotdata_node_runtime.h"
+#include "iotdata_node_schedule.h"
 
 static int fails = 0;
 
 #define STATION 0x0537 /* the one station every section runs as, so its startup offset is one value */
-#define CHECK(c, m)                             \
-    do {                                        \
-        if (c)                                  \
-            printf("  ok: %s\n", (m));          \
-        else {                                  \
-            printf("  FAIL: %s\n", (m));        \
-            fails++;                            \
-        }                                       \
+#define CHECK(c, m) \
+    do { \
+        if (c) \
+            printf("  ok: %s\n", (m)); \
+        else { \
+            printf("  FAIL: %s\n", (m)); \
+            fails++; \
+        } \
     } while (0)
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -70,8 +71,18 @@ static uint8_t g_sent_n;
 static bool g_refuse;
 static uint16_t g_tries; /* every attempt, refused or not: how OFTEN it asked is its own assertion */
 
+/* AND THE KEYS OF THE LAST FRAME, which is what a SELECTION can only be checked by: a rule narrowed
+   to one key still produces exactly one VERSION frame, so a count cannot tell the narrow report
+   from the whole one. 32 bits covers key 0x00..0x1F, which is every key any subject selects by
+   today; a key above that does not register, and the assertion that needed it would fail loudly
+   rather than pass quietly. */
+static uint32_t g_last_keys;
+static uint8_t g_last_type;
+
 static void sink_reset(void) {
     g_sent_n = 0;
+    g_last_keys = 0;
+    g_last_type = 0xFF;
     g_tries = 0;
     g_refuse = false;
 }
@@ -83,10 +94,29 @@ static bool sink_tx(const uint8_t *const p, const size_t len) {
     /* decode far enough to know WHAT was sent: the subject is the point of every assertion here */
     iotdata_decoder_t d;
     if (iotdata_decode(p, len, &d) == IOTDATA_OK)
-        for (uint8_t i = 0; i < d.tlv_count && g_sent_n < sizeof(g_sent); i++)
+        for (uint8_t i = 0; i < d.tlv_count && g_sent_n < sizeof(g_sent); i++) {
             g_sent[g_sent_n++] = d.tlv[i].type;
+            g_last_type = d.tlv[i].type;
+            g_last_keys = 0;
+            size_t cur = 0;
+            uint8_t key, vlen;
+            const uint8_t *val;
+            while (iotdata_kvr_next(d.tlv[i].raw, d.tlv[i].length, &cur, &key, &val, &vlen))
+                if (key < 32u)
+                    g_last_keys |= (uint32_t)1u << key;
+        }
     return true;
 }
+
+/* which keys the last frame carried, as the assertion reads best: both directions matter, because
+   "the serial arrived" and "nothing else did" are two different failures. */
+static bool last_has(const uint8_t type, const uint8_t key) {
+    return g_last_type == type && (g_last_keys & ((uint32_t)1u << key)) != 0u;
+}
+static bool last_only(const uint8_t type, const uint32_t keys) {
+    return g_last_type == type && g_last_keys == keys;
+}
+#define KEYBIT(k) ((uint32_t)1u << (k))
 
 static uint8_t sink_count(const uint8_t type) {
     uint8_t n = 0;
@@ -557,6 +587,249 @@ int main(void) {
            why it was worth closing before there was one. */
         CHECK(window != (uint16_t)(uint8_t)window, "and it is a window a scope byte would mangle, which is the case the guard exists for");
         CHECK(iotdata_node_settings_interval_s(&g_set) == 360u * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S, "while the period beside it converts through the unit");
+    }
+
+    printf("\nA RULE THAT NAMES KEYS: the mask in a rule becomes the selection in a report\n");
+    {
+        /* WHAT THIS IS FOR. A scheduled report used to be the WHOLE subject whatever the rule said:
+           a VERSION rule's scope was accepted, stored, reported back in SETTINGS, and then dropped
+           at build time. So "tell me your serial every six hours" was a sentence a manager could
+           write, a node could agree to, and nothing would honour -- the worst of the three.
+           A COUNT CANNOT SEE THIS, which is why the sink learned to keep the keys: the narrow
+           report and the whole one are both exactly one frame. */
+#define MASK(k) ((uint16_t)(1u << (k)))
+
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, MASK(IOTDATA_NODE_VERSION_SERIAL), 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a startup rule narrowed to the serial fires");
+        CHECK(last_only(IOTDATA_NODE_TLV_VERSION, KEYBIT(IOTDATA_NODE_VERSION_SERIAL)), "and the frame carries the serial and NOTHING else");
+
+        /* TWO KEYS, which is what a mask buys over a single key byte: one rule, two fields. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, (uint16_t)(MASK(IOTDATA_NODE_VERSION_SERIAL) | MASK(IOTDATA_NODE_VERSION_HARDWARE)), 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a rule naming two keys fires");
+        CHECK(last_only(IOTDATA_NODE_TLV_VERSION, KEYBIT(IOTDATA_NODE_VERSION_SERIAL) | KEYBIT(IOTDATA_NODE_VERSION_HARDWARE)), "and the frame carries exactly those two");
+
+        /* BIT 0 IS A KEY LIKE ANY OTHER, which a scope byte read as a key number could not say: 0
+           is "everything" there, so HARDWARE -- key 0x00 -- would have been the one field in the
+           one subject that a rule could never ask for on its own. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, MASK(IOTDATA_NODE_VERSION_HARDWARE), 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a rule naming key ZERO fires");
+        CHECK(last_only(IOTDATA_NODE_TLV_VERSION, KEYBIT(IOTDATA_NODE_VERSION_HARDWARE)), "and asks for key 0x00 alone, which `0 means all` makes unsayable");
+
+        /* AND A MASK OF ZERO IS STILL EVERYTHING, so every rule written before this existed means
+           what it always meant. The four detected keys always go; this node's caps table is empty
+           and its host hashes no image, so those two are absent for their own reasons. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "an unscoped rule fires");
+        CHECK(last_has(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_VERSION_HARDWARE) && last_has(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_VERSION_FIRMWARE) && last_has(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_VERSION_SOFTWARE) &&
+                  last_has(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_VERSION_SERIAL),
+              "and carries the whole identity, as it did before a rule could narrow one");
+
+        /* A KEY THIS NODE HAS NOTHING FOR IS AN EMPTY ANSWER AND AN ANSWER, which is this tree's
+           rule everywhere else (an empty VARIANT is a report, an empty CONFIG is an answer). The
+           caps table here is empty, so asking for capabilities alone is a VERSION frame with no
+           pairs in it -- not silence, which a manager cannot tell from a node that is gone. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, MASK(IOTDATA_NODE_VERSION_CAPABILITIES), 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a rule asking only for capabilities this node has none of still fires");
+        CHECK(last_only(IOTDATA_NODE_TLV_VERSION, 0), "and the answer is an EMPTY version report, not silence");
+
+        /* THE OTHER SUBJECT WHOSE SELECTION WAS ALREADY A KEY LIST, which needed no new code at
+           all -- only the projection. `station` without the schedule behind it is the
+           commissioning question, and it is two bytes of value instead of a frame of rules. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_SETTINGS, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, MASK(IOTDATA_NODE_SETTINGS_STATION), 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a SETTINGS rule narrowed to the station fires");
+        CHECK(last_only(IOTDATA_NODE_TLV_SETTINGS, KEYBIT(IOTDATA_NODE_SETTINGS_STATION)), "and carries the station alone -- no rules, and no TOTAL, which belongs to them");
+
+        /* AND A SCOPE THAT IS NOT A KEY WINDOW STILL TRAVELS AS A SCOPE BYTE. STATUS keeps its
+           group vocabulary, because its groups are coarser than its keys and a rule narrows by a
+           subject's COARSEST selector -- so this is the behaviour that must NOT have changed. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, (uint16_t)IOTDATA_NODE_STATUS_SCOPE_NODE, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u;
+        CHECK(iotdata_node_schedule_tick(&g_node, now), "a STATUS rule scoped to the node group fires");
+        CHECK(last_has(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_STATUS_UPTIME_S), "and the group arrived, read as a scope and not as key 0x01");
+
+        /* THE PROJECTION ITSELF, against the three shapes it has to tell apart -- asserted directly
+           as well as through the frames above, because the frames can only show the cases this
+           node happens to be able to build. The key numbers past VERSION's own six are deliberate:
+           what is under test is the WINDOW, and the window has to reach keys no subject here has. */
+        uint8_t sel[IOTDATA_NODE_SELECT_KEYS_MAX];
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, MASK(IOTDATA_NODE_VERSION_IMAGE), sel, (uint8_t)sizeof(sel)) == 1 && sel[0] == IOTDATA_NODE_VERSION_IMAGE, "a window at base 0 projects bit N to key N, as a bare mask did");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0, sel, (uint8_t)sizeof(sel)) == 0, "a mask of zero projects to no selection, which is everything");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x00FFu, sel, (uint8_t)sizeof(sel)) == 8 && sel[0] == 0x00u && sel[7] == 0x07u, "and a full mask is eight keys, which fits the buffer exactly");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x00FFu, sel, 7u) == 0, "a selection that would not fit is not TRUNCATED: a shorter question is a different one");
+        /* THE BASE IS THE WHOLE POINT OF THE SECOND BYTE: a mask anchored at key 0 could name no
+           key past 0x0F, and every key CONFIG actually has is 0x80 or above. */
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x5103u, sel, (uint8_t)sizeof(sel)) == 2 && sel[0] == 0x51u && sel[1] == 0x52u, "a base reaches keys a zero-anchored mask never could");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x8001u, sel, (uint8_t)sizeof(sel)) == 1 && sel[0] == 0x80u, "including the first PROPRIETARY key, which is where a vendor subject starts");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x4000u, sel, (uint8_t)sizeof(sel)) == 0, "a base with an empty mask is still `everything', said redundantly");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0xFF02u, sel, (uint8_t)sizeof(sel)) == 0, "and a window running off the end of the key space sends NOTHING rather than wrapping");
+        /* THE ONE RANGE WHOSE READING CHANGED, pinned so it cannot change back by accident: 0x0100
+           was `key 8' under the bare mask and is `base 1, empty mask' now. No subject has a key 8. */
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x0100u, sel, (uint8_t)sizeof(sel)) == 0, "the old `bit 8' value reads as a base with no mask: everything, not key 8");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_STATUS, (uint16_t)IOTDATA_NODE_STATUS_SCOPE_MESH, sel, (uint8_t)sizeof(sel)) == 1 && sel[0] == IOTDATA_NODE_STATUS_SCOPE_MESH, "a scope byte projects to itself");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_STATUS, 0x0100u, sel, (uint8_t)sizeof(sel)) == 0, "and a scope too wide for the byte sends NOTHING rather than its low eight bits");
+        CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_RECEIVE, 300u, sel, (uint8_t)sizeof(sel)) == 0, "RECEIVE's window is a magnitude and projects to nothing at all (E3)");
+#undef MASK
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+
+    printf("\nthe startup offset: a window, mixed, and every node somewhere inside it\n");
+    {
+        const uint32_t window = (uint32_t)IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP_BACKOFF_MS;
+        CHECK(window > 0u, "there is a startup window to spread a fleet across");
+
+        /* IT IS PURE, so the same station and entropy give the same place every time -- which is
+           what lets a test ask without a clock and a console say why nothing has gone out yet. */
+        CHECK(iotdata_node_schedule_offset_ms(0x537u, 7u) == iotdata_node_schedule_offset_ms(0x537u, 7u), "the offset is deterministic");
+        CHECK(iotdata_node_schedule_offset_ms(0x537u, 7u) < window, "and lands inside the window");
+        CHECK(iotdata_node_schedule_offset_ms(0u, 0u) < window, "so does the degenerate case of no station and no entropy");
+        CHECK(iotdata_node_schedule_offset_ms(0xFFFFu, 0xFFFFFFFFu) < window, "and so does the widest input there is");
+
+        /* THE STATION IS MIXED AND NOT USED, which is the whole point: a bench of three
+           consecutive nodes must not be spread by three milliseconds. */
+        const uint32_t a0 = iotdata_node_schedule_offset_ms(100u, 0u);
+        const uint32_t a1 = iotdata_node_schedule_offset_ms(101u, 0u);
+        const uint32_t a2 = iotdata_node_schedule_offset_ms(102u, 0u);
+        CHECK(a0 != a1 && a1 != a2 && a0 != a2, "three adjacent stations get three different places");
+        {
+            /* and they are SPREAD, not merely different: the three must not sit within a second of
+               each other, which is the collision the window exists to prevent */
+            uint32_t lo = a0, hi = a0;
+            if (a1 < lo)
+                lo = a1;
+            if (a2 < lo)
+                lo = a2;
+            if (a1 > hi)
+                hi = a1;
+            if (a2 > hi)
+                hi = a2;
+            CHECK(hi - lo > 1000u, "AND THEY ARE SPREAD, not adjacent: the mix is doing work");
+        }
+
+        /* A WHOLE FLEET lands inside the window, and uses a decent part of it. */
+        {
+            uint32_t lo = UINT32_MAX, hi = 0;
+            bool inside = true;
+            for (uint16_t st = 1u; st < 200u; st++) {
+                const uint32_t o = iotdata_node_schedule_offset_ms(st, 0u);
+                if (o >= window)
+                    inside = false;
+                if (o < lo)
+                    lo = o;
+                if (o > hi)
+                    hi = o;
+            }
+            CHECK(inside, "two hundred stations all land inside the window");
+            CHECK(hi - lo > window / 2u, "and between them use more than half of it, rather than bunching");
+        }
+    }
+
+    printf("\nthe limits: a slot index at the top of the bitmap, and a clock that wraps\n");
+    {
+        /* THE PENDING BITMAP is indexed by slot = report_index * RULES_MAX + rule_index, so the
+           widest slot the table can produce must still land inside it. Getting this wrong writes
+           past the end of a member of iotdata_node_t. */
+        const uint8_t widest = _iotdata_node_sched_slot((uint8_t)(IOTDATA_NODE_SETTINGS_REPORT_MAX - 1u), (uint8_t)(IOTDATA_NODE_SETTINGS_RULES_MAX - 1u));
+        iotdata_node_t b;
+        iotdata_node_init(&b, 1u, NULL, 0u);
+        CHECK((size_t)widest / 32u < sizeof(b.sched_pending) / sizeof(b.sched_pending[0]), "THE WIDEST SLOT the rule table can produce still fits the pending bitmap");
+        CHECK((size_t)widest / 32u < sizeof(b.sched_stamped) / sizeof(b.sched_stamped[0]), "and the stamped bitmap");
+        /* and the bit really is independent of its neighbours */
+        _iotdata_node_sched_pend(&b, widest, true);
+        CHECK(_iotdata_node_sched_pending(&b, widest), "the top bit sets");
+        CHECK(!_iotdata_node_sched_pending(&b, (uint8_t)(widest - 1u)), "without disturbing the one below it");
+        _iotdata_node_sched_pend(&b, widest, false);
+        CHECK(!_iotdata_node_sched_pending(&b, widest), "and clears again");
+        /* THE BITMAP IS EXACTLY FULL AT THE DEFAULT TABLE SIZES: 16 report slots x 2 rules = 32
+         * slots in exactly one 32-bit word, so `slot / 32u` always selects word 0 and THE
+         * MULTI-WORD INDEXING IS DEAD CODE in the default build. That was found by breaking it --
+         * replacing the index with a literal 0 changed nothing, because nothing could tell.
+         *
+         * So the second build of this suite widens the table (see the Makefile), which is the only
+         * way either word index is exercised at all. The relationship itself is asserted here in
+         * both builds, so a table that grows past the bitmap fails rather than corrupts. */
+        const size_t words = sizeof(b.sched_pending) / sizeof(b.sched_pending[0]);
+        CHECK(words == ((size_t)IOTDATA_NODE_SETTINGS_REPORT_MAX * IOTDATA_NODE_SETTINGS_RULES_MAX + 31u) / 32u, "the bitmap is exactly as many words as the rule table needs");
+        CHECK((size_t)widest / 32u == words - 1u, "and the widest slot lands in its last word, so none of it is wasted and none is missing");
+
+        if (words > 1u) {
+            /* SLOTS EITHER SIDE OF A WORD BOUNDARY, which is where an off-by-one in the word index
+               shows up -- and the only assertion in this file that needs more than one word. */
+            _iotdata_node_sched_pend(&b, 31u, true);
+            _iotdata_node_sched_pend(&b, 32u, true);
+            CHECK(_iotdata_node_sched_pending(&b, 31u), "the last slot of word 0 is set");
+            CHECK(_iotdata_node_sched_pending(&b, 32u), "AND THE FIRST OF WORD 1, which only a correct word index can distinguish");
+            _iotdata_node_sched_pend(&b, 31u, false);
+            CHECK(!_iotdata_node_sched_pending(&b, 31u), "clearing the first leaves it clear");
+            CHECK(_iotdata_node_sched_pending(&b, 32u), "and does NOT disturb the one across the boundary");
+            _iotdata_node_sched_pend(&b, 32u, false);
+            CHECK(!_iotdata_node_sched_pending(&b, 32u), "and it clears from its own word too");
+        } else
+            printf("  (one bitmap word at these table sizes: the word index is exercised by the wide build)\n");
+
+        /* THE DERIVED CLOCK ACROSS A PLATFORM WRAP. The subtraction is unsigned, so 49.7 days of
+           uptime is a span and not a jump backwards -- and a span over 0x7FFFFFFF is read as the
+           platform clock having RESTARTED (a deep sleep), which is a different thing entirely. */
+        iotdata_node_t w;
+        iotdata_node_init(&w, 1u, NULL, 0u);
+        CHECK(_iotdata_node_sched_now(&w, 0xFFFFFF00u) == 0u, "the first reading starts the derived clock at zero, whatever the platform says");
+        CHECK(_iotdata_node_sched_now(&w, 0xFFFFFF00u + 1000u) == 1000u, "a second later is a second later");
+        CHECK(_iotdata_node_sched_now(&w, (uint32_t)(0xFFFFFF00u + 1000u + 500u)) == 1500u, "AND SO IS A SPAN THAT CROSSES THE WRAP, rather than 49 days");
+        /* a reading that goes backwards by more than half the range is a restart, not a span */
+        const uint32_t before_restart = _iotdata_node_sched_now(&w, 100u);
+        CHECK(before_restart == 1500u, "a platform clock that restarted adds nothing: the sleep was accounted before we went down");
+
+        /* AND A SLEEP TOLD TO THE SCHEDULE is added on top of it. */
+        iotdata_node_schedule_elapsed(&w, 60000u);
+        CHECK(_iotdata_node_sched_now(&w, 100u) == 61500u, "a declared sleep is added to the derived clock");
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+    /* NULL: every pointer, on every function that takes one, other than the context pointer, which is always asserted
+     */
+    printf("\nevery pointer may be NULL, and the node pointer threads through all of it\n");
+    {
+        {
+            const iotdata_node_settings_rule_t r = { .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD, .period_m = 5u };
+            iotdata_node_t q;
+            iotdata_node_init(&q, 1u, NULL, 0u);
+            CHECK(_iotdata_node_sched_due_in(&q, 0u, 0u, NULL, 0u) == UINT32_MAX, "a rule that is not there is never due");
+            CHECK(_iotdata_node_sched_due_in(&q, 0u, 0u, &r, 0u) != UINT32_MAX, "while a real one is");
+        }
+        {
+            uint8_t sel[4];
+            CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x0008u, NULL, 4u) == 0u, "a projection with nowhere to write selects nothing");
+            CHECK(_iotdata_node_sched_select(IOTDATA_NODE_TLV_VERSION, 0x0008u, sel, 0u) == 0u, "and so does one with no room");
+        }
+
+        /* THE TWO CONFIGURATIONS: no settings, and no emitter of its own. */
+        iotdata_node_t c;
+        iotdata_node_init(&c, 1u, NULL, 0u);
+        iotdata_node_schedule_attach(&c, NULL, NULL, NULL);
+        iotdata_node_schedule_begin(&c, 0u, 0u);
+        CHECK(!iotdata_node_schedule_tick(&c, 10u * 3600u * 1000u), "a node with NO SETTINGS ticks for ten hours and does nothing: that is a configuration, not a fault");
+        CHECK(!iotdata_node_schedule_due(&c, 10u * 3600u * 1000u), "and never says it is due");
+        CHECK(!iotdata_node_schedule_wants(&c, IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP), "and wants nothing");
     }
 
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILED");

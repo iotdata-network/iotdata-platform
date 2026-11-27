@@ -5,8 +5,13 @@
 // ---------------------------------------------------------------------------------------------------------------------------
 // ---------------------------------------------------------------------------------------------------------------------------
 
+/* GUARDED HERE, AT THE BOUNDARY WE OWN. Neither platform checks: the esp32 reader opens with
+   `mac[i] = 0` and the linux one writes the address it found, so iotdata_node_mac(NULL) faults on
+   both. The node layer is the seam a caller actually sees, and one guard here covers every platform
+   rather than each of them remembering -- the same reasoning iotdata_node_version_encode() uses for
+   its kvr. (The device-layer readers are still unguarded on their own account.) */
 static inline bool iotdata_node_mac(uint8_t mac[6]) {
-    return platform_identity_mac(mac);
+    return mac && platform_identity_mac(mac);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -69,20 +74,23 @@ static inline uint16_t iotdata_node_station_from_mac(iotdata_node_identity_t *co
 // ---------------------------------------------------------------------------------------------------------------------------
 
 static inline const char *iotdata_node_identity_str(char *const buf, const size_t size, const iotdata_node_identity_t *const id) {
-    if (id) {
-        char name[64];
-        switch (id->source) {
-        case IOTDATA_NODE_IDENTITY_MAC:
-            return snprintf_inline(buf, size, "mac=%02X:%02X:%02X:%02X:%02X:%02X station=%03" PRIX16, (unsigned)id->mac[0], (unsigned)id->mac[1], (unsigned)id->mac[2], (unsigned)id->mac[3], (unsigned)id->mac[4], (unsigned)id->mac[5],
-                                   id->station);
-        case IOTDATA_NODE_IDENTITY_ALT:
-            return snprintf_inline(buf, size, "no permanent mac, station=%03" PRIX16 " from '%s'", id->station, platform_identity_alt_name(name, sizeof(name)));
-        case IOTDATA_NODE_IDENTITY_NONE:
-        default:
-            return snprintf_inline(buf, size, "no permanent mac, station=%03" PRIX16, id->station);
+    if (buf && size > 0) {
+        if (id) {
+            char name[64];
+            switch (id->source) {
+            case IOTDATA_NODE_IDENTITY_MAC:
+                return snprintf_inline(buf, size, "mac=%02X:%02X:%02X:%02X:%02X:%02X station=%03" PRIX16, (unsigned)id->mac[0], (unsigned)id->mac[1], (unsigned)id->mac[2], (unsigned)id->mac[3], (unsigned)id->mac[4], (unsigned)id->mac[5],
+                                       id->station);
+            case IOTDATA_NODE_IDENTITY_ALT:
+                return snprintf_inline(buf, size, "no permanent mac, station=%03" PRIX16 " from '%s'", id->station, platform_identity_alt_name(name, sizeof(name)));
+            case IOTDATA_NODE_IDENTITY_NONE:
+            default:
+                return snprintf_inline(buf, size, "no permanent mac, station=%03" PRIX16, id->station);
+            }
         }
-    } else
         return snprintf_inline(buf, size, "no identity");
+    }
+    return "";
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------

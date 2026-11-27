@@ -22,17 +22,17 @@
  * Variant indices
  * -------------------------------------------------------------------------*/
 
-#define IOTDATA_VSUITE_WEATHER_STATION   0 /* Full outdoor weather station        */
-#define IOTDATA_VSUITE_AIR_QUALITY       1 /* Indoor/outdoor AQ (SEN55/SEN66)     */
-#define IOTDATA_VSUITE_SOIL_MOISTURE     2 /* Agricultural soil probe             */
-#define IOTDATA_VSUITE_WATER_LEVEL       3 /* River/tank level gauge              */
-#define IOTDATA_VSUITE_SNOW_DEPTH        4 /* Ultrasonic snow depth sensor        */
-#define IOTDATA_VSUITE_ENVIRONMENT       5 /* Simple T/H/P (BME280)              */
-#define IOTDATA_VSUITE_WIND_STATION      6 /* Standalone anemometer               */
-#define IOTDATA_VSUITE_RAIN_GAUGE        7 /* Standalone rain collector           */
-#define IOTDATA_VSUITE_RADIATION_MONITOR 8 /* Geiger counter station              */
+#define IOTDATA_VSUITE_WEATHER_STATION      0 /* Full outdoor weather station        */
+#define IOTDATA_VSUITE_AIR_QUALITY          1 /* Indoor/outdoor AQ (SEN55/SEN66)     */
+#define IOTDATA_VSUITE_SOIL_MOISTURE        2 /* Agricultural soil probe             */
+#define IOTDATA_VSUITE_WATER_LEVEL          3 /* River/tank level gauge              */
+#define IOTDATA_VSUITE_SNOW_DEPTH           4 /* Ultrasonic snow depth sensor        */
+#define IOTDATA_VSUITE_ENVIRONMENT          5 /* Simple T/H/P (BME280)              */
+#define IOTDATA_VSUITE_WIND_STATION         6 /* Standalone anemometer               */
+#define IOTDATA_VSUITE_RAIN_GAUGE           7 /* Standalone rain collector           */
+#define IOTDATA_VSUITE_RADIATION_MONITOR    8 /* Geiger counter station              */
 
-#define IOTDATA_VSUITE_COUNT             9
+#define IOTDATA_VSUITE_COUNT                9
 
 /* ---------------------------------------------------------------------------
  * FLAGS used across the suite

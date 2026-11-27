@@ -51,7 +51,7 @@ static inline bool iotdata_node_partial_needed(const iotdata_node_partial_t *con
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_partial_pack(uint8_t *const buf, const size_t size, const iotdata_node_partial_t *const p) {
+static inline int iotdata_node_partial_encode(uint8_t *const buf, const size_t size, const iotdata_node_partial_t *const p) {
     if (buf && size >= IOTDATA_NODE_PARTIAL_SIZE && p) {
         buf[0] = (uint8_t)(p->id >> 8);
         buf[1] = (uint8_t)(p->id & 0xFFu);
@@ -64,7 +64,7 @@ static inline int iotdata_node_partial_pack(uint8_t *const buf, const size_t siz
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline bool iotdata_node_partial_unpack(const uint8_t *const val, const size_t vlen, iotdata_node_partial_t *const out) {
+static inline bool iotdata_node_partial_decode(const uint8_t *const val, const size_t vlen, iotdata_node_partial_t *const out) {
     if (val && vlen >= IOTDATA_NODE_PARTIAL_SIZE && out) {
         *out = (iotdata_node_partial_t){ 0 };
         out->id = (uint16_t)(((uint16_t)val[0] << 8) | (uint16_t)val[1]);
@@ -79,7 +79,7 @@ static inline bool iotdata_node_partial_unpack(const uint8_t *const val, const s
 
 static inline bool iotdata_node_partial_emit(iotdata_encoder_t *const enc, const iotdata_node_partial_t *const p) {
     uint8_t buf[IOTDATA_NODE_PARTIAL_SIZE];
-    return iotdata_node_partial_pack(buf, sizeof(buf), p) > 0 && iotdata_encode_tlv(enc, IOTDATA_TLV_TYPE_PARTIAL, buf, (uint8_t)sizeof(buf)) == IOTDATA_OK;
+    return iotdata_node_partial_encode(buf, sizeof(buf), p) > 0 && iotdata_encode_tlv(enc, IOTDATA_TLV_TYPE_PARTIAL, buf, (uint8_t)sizeof(buf)) == IOTDATA_OK;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -93,7 +93,7 @@ static inline bool iotdata_node_partial_is(const iotdata_decoder_tlv_t *const t)
 static inline bool iotdata_node_partial_of(const iotdata_decoder_t *const dec, const uint8_t idx, iotdata_node_partial_t *const out) {
     if (dec && idx > 0 && idx < dec->tlv_count) {
         const iotdata_decoder_tlv_t *const prev = &dec->tlv[idx - 1];
-        return iotdata_node_partial_is(prev) && iotdata_node_partial_unpack(prev->raw, prev->length, out);
+        return iotdata_node_partial_is(prev) && iotdata_node_partial_decode(prev->raw, prev->length, out);
     }
     return false;
 }

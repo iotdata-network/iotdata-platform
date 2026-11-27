@@ -20,6 +20,12 @@
 // commissioned in the field. The store is the node state block, and a write FLUSHES immediately
 // rather than deferring: iotdata_node_state_touch() is write-behind, and a promise is not a fact.
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#include <assert.h>
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
 /* How many subjects a node keeps a schedule for, and how many rules each one may carry. BOTH are
    dimensioning choices and neither is a protocol limit: the wire carries only the rules that exist,
@@ -62,12 +68,12 @@
    trigger == IOTDATA_NODE_TRIGGER_NONE means "no rule here", which is why no count is needed
    anywhere: not in the record, which carries its own length, and not in the array below. */
 typedef struct {
-    uint8_t trigger;    /* IOTDATA_NODE_TRIGGER_*, exactly one */
-    uint16_t period_m;  /* ON_PERIOD: the cadence. ON_CHANGE: the floor. Otherwise unused. */
-    uint16_t scope;     /* which part of the subject; the subject owns the vocabulary AND, where it
-                           is a quantity at all, the unit -- RECEIVE's is SECONDS and is read only
-                           through iotdata_node_settings_window_s() (E3) */
-    uint16_t specific;  /* a narrowing within that; likewise the subject's */
+    uint8_t trigger;   /* IOTDATA_NODE_TRIGGER_*, exactly one */
+    uint16_t period_m; /* ON_PERIOD: the cadence. ON_CHANGE: the floor. Otherwise unused. */
+    uint16_t scope;    /* which part of the subject; the subject owns the vocabulary AND, where it
+                          is a quantity at all, the unit -- RECEIVE's is SECONDS and is read only
+                          through iotdata_node_settings_window_s() (E3) */
+    uint16_t specific; /* a narrowing within that; likewise the subject's */
 } iotdata_node_settings_rule_t;
 
 typedef struct {
@@ -212,68 +218,66 @@ static inline uint32_t iotdata_node_settings_dirty_take(void) {
  * rule: its period IS how often the window opens, because advertising and opening are one event, and
  * its scope IS how long the window stays open. */
 static inline void iotdata_node_settings_defaults(iotdata_node_settings_t *const s, const uint16_t station) {
-    if (s == NULL)
-        return;
+    assert(s);
     *s = (iotdata_node_settings_t){ .station = station };
     /* SEEDING IS NOT A CHANGE. The records below are written straight into the array rather than
-       through report_set, so nothing sets the flag -- said explicitly because it would be a
-       startup SETTINGS report on every boot if it ever stopped being true. */
+    through report_set, so nothing sets the flag -- said explicitly because it would be a
+    startup SETTINGS report on every boot if it ever stopped being true. */
     _iotdata_node_settings_dirty = 0u;
-    for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT && s->report_count < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; t++) {
-        if (!iotdata_node_tlv_is_reportable(t))
-            continue;
-        iotdata_node_settings_report_t *const r = &s->report[s->report_count++];
-        r->subject = t;
-        uint8_t n = 0;
-        if (((IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP >> t) & 1u) != 0u && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP };
-        if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){
-                .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,
-                .period_m = (uint16_t)(IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S / IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S),
-            };
-        /* STATUS ON CHANGE, NARROWED TO ONE FACT. "Report STATUS when it changes" is not a sentence
-           anybody means -- an uptime and a packet count change continuously -- so the rule names
-           the fact: the persistence health, which is a threshold and which nothing read until
-           something had already been lost. Scoped to the node's own scalars, since that is the
-           group the byte lives in, and floored at a minute so a store flapping cannot become a
-           transmitter. See STATUS's `specific` vocabulary in iotdata_node.h. */
-        if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){
-                .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE,
-                .period_m = 1u,
-                .scope = (uint16_t)IOTDATA_NODE_STATUS_SCOPE_NODE,
-                .specific = (uint16_t)IOTDATA_NODE_STATUS_SPECIFIC_PERSIST,
-            };
-        /* SETTINGS ON CHANGE, which is the recursion and is deliberate: a manager asks to be told
-           when the schedule moves by putting a rule in the schedule. It is how a console write or a
-           `node-` config row becomes visible to a manager that was not the one making it. No floor:
-           settings change rarely and the answer matters immediately. */
-        if (t == IOTDATA_NODE_TLV_SETTINGS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE };
-        /* CONFIG ON CHANGE, which is not a new default but an old behaviour finally said out loud:
-           relay_node.h carried a `config_dirty` flag and emitted CONFIG the moment it was set, in a
-           branch beside its own scheduler. A floor of zero is what that branch did -- report on the
-           next pass -- and a manager that wants it rate-limited now has somewhere to say so.
-         *
-         * SCOPED TO THE ROWS THE WRITE TOUCHED, which is the cheapest real use of a scope in the
-           tree and costs nothing to arrange: IOTDATA_NODE_CONFIG_SCOPE_WRITTEN and
-           iotdata_node_config_pack_written() both already exist, and the ASKED path -- the answer
-           to a write -- already uses them. Without it an unprompted change report is the WHOLE
-           table: on this relay 54 rows, which needs PARTIAL and several frames at 2.4kbps, to say
-           that one row moved. With it the report is the rows that moved. */
-        if (t == IOTDATA_NODE_TLV_CONFIG && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){
-                .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE,
-                .scope = (uint16_t)IOTDATA_NODE_CONFIG_SCOPE_WRITTEN,
-            };
-        if (t == IOTDATA_NODE_TLV_RECEIVE && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            r->rule[n++] = (iotdata_node_settings_rule_t){
-                .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,
-                .period_m = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M,
-                .scope = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S,
-            };
-    }
+    for (uint8_t t = 0; t < IOTDATA_NODE_TLV_SYSTEM_COUNT && s->report_count < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; t++)
+        if (iotdata_node_tlv_is_reportable(t)) {
+            iotdata_node_settings_report_t *const r = &s->report[s->report_count++];
+            r->subject = t;
+            uint8_t n = 0;
+            if (((IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP >> t) & 1u) && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP };
+            if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){
+                    .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,
+                    .period_m = (uint16_t)(IOTDATA_NODE_SETTINGS_DEFAULT_PERIOD_STATUS_S / IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S),
+                };
+            /* STATUS ON CHANGE, NARROWED TO ONE FACT. "Report STATUS when it changes" is not a sentence
+            anybody means -- an uptime and a packet count change continuously -- so the rule names
+            the fact: the persistence health, which is a threshold and which nothing read until
+            something had already been lost. Scoped to the node's own scalars, since that is the
+            group the byte lives in, and floored at a minute so a store flapping cannot become a
+            transmitter. See STATUS's `specific` vocabulary in iotdata_node.h. */
+            if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){
+                    .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE,
+                    .period_m = 1u,
+                    .scope = (uint16_t)IOTDATA_NODE_STATUS_SCOPE_NODE,
+                    .specific = (uint16_t)IOTDATA_NODE_STATUS_SPECIFIC_PERSIST,
+                };
+            /* SETTINGS ON CHANGE, which is the recursion and is deliberate: a manager asks to be told
+            when the schedule moves by putting a rule in the schedule. It is how a console write or a
+            `node-` config row becomes visible to a manager that was not the one making it. No floor:
+            settings change rarely and the answer matters immediately. */
+            if (t == IOTDATA_NODE_TLV_SETTINGS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE };
+            /* CONFIG ON CHANGE, which is not a new default but an old behaviour finally said out loud:
+            relay_node.h carried a `config_dirty` flag and emitted CONFIG the moment it was set, in a
+            branch beside its own scheduler. A floor of zero is what that branch did -- report on the
+            next pass -- and a manager that wants it rate-limited now has somewhere to say so.
+            *
+            * SCOPED TO THE ROWS THE WRITE TOUCHED, which is the cheapest real use of a scope in the
+            tree and costs nothing to arrange: IOTDATA_NODE_CONFIG_SCOPE_WRITTEN and
+            iotdata_node_config_encode_written() both already exist, and the ASKED path -- the answer
+            to a write -- already uses them. Without it an unprompted change report is the WHOLE
+            table: on this relay 54 rows, which needs PARTIAL and several frames at 2.4kbps, to say
+            that one row moved. With it the report is the rows that moved. */
+            if (t == IOTDATA_NODE_TLV_CONFIG && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){
+                    .trigger = IOTDATA_NODE_TRIGGER_ON_CHANGE,
+                    .scope = (uint16_t)IOTDATA_NODE_CONFIG_SCOPE_WRITTEN,
+                };
+            if (t == IOTDATA_NODE_TLV_RECEIVE && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                r->rule[n++] = (iotdata_node_settings_rule_t){
+                    .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,
+                    .period_m = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M,
+                    .scope = (uint16_t)IOTDATA_NODE_SETTINGS_DEFAULT_WINDOW_S,
+                };
+        }
 }
 
 /* The periodic STATUS default is stated in SECONDS and consumed in MINUTES, so it has to divide.
@@ -301,14 +305,14 @@ static inline void iotdata_node_settings_pin(const uint8_t which) {
     _iotdata_node_settings_pin |= which;
 }
 static inline bool iotdata_node_settings_is_pinned(const uint8_t which) {
-    return (_iotdata_node_settings_pin & which) != 0u;
+    return (_iotdata_node_settings_pin & which) != 0;
 }
 static inline void iotdata_node_settings_pin_report(const uint8_t subject) {
     if (subject < 32u)
         _iotdata_node_settings_pin_report |= (uint32_t)1u << subject;
 }
 static inline bool iotdata_node_settings_report_is_pinned(const uint8_t subject) {
-    return (subject < 32u) && (((_iotdata_node_settings_pin_report >> subject) & 1u) != 0u);
+    return (subject < 32u) && (((_iotdata_node_settings_pin_report >> subject) & 1u));
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -322,31 +326,34 @@ static inline void iotdata_node_settings_saver_attach(const iotdata_node_setting
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_settings_freeze(const iotdata_node_settings_t *const s) {
-    if (s)
-        _iotdata_node_settings_default = *s;
+    assert(s);
+    _iotdata_node_settings_default = *s;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_settings_attach(iotdata_node_settings_t *const s, iotdata_node_state_t *const state) {
-    if (!s || !state)
-        return false;
-    iotdata_node_settings_freeze(s);
-    return iotdata_node_state_insert(state, IOTDATA_NODE_SETTINGS_STATE_TAG, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), &_iotdata_node_settings_default);
+    assert(s);
+    if (state) {
+        iotdata_node_settings_freeze(s);
+        return iotdata_node_state_insert(state, IOTDATA_NODE_SETTINGS_STATE_TAG, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), &_iotdata_node_settings_default);
+    }
+    return false;
 }
 
 static inline bool iotdata_node_settings_attach_as(iotdata_node_settings_t *const s, iotdata_node_state_t *const state, const uint32_t tag, iotdata_node_settings_t *const defaults) {
-    if (!s || !state || !defaults)
-        return false;
-    *defaults = *s;
-    return iotdata_node_state_insert(state, tag, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), defaults);
+    assert(s);
+    if (state && defaults) {
+        *defaults = *s;
+        return iotdata_node_state_insert(state, tag, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), defaults);
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline const iotdata_node_settings_report_t *iotdata_node_settings_report_find(const iotdata_node_settings_t *const s, const uint8_t subject) {
-    if (!s)
-        return NULL;
+    assert(s);
     for (uint8_t i = 0; i < s->report_count; i++)
         if (s->report[i].subject == subject)
             return &s->report[i];
@@ -367,46 +374,53 @@ static inline bool iotdata_node_settings_subject_ok(const uint8_t subject) {
    writers, which want the answer for different reasons: apply() to decide whether to commit, and
    report_set() to decide whether anything was dirtied. */
 static inline bool _iotdata_node_settings_report_same(const iotdata_node_settings_t *const s, const iotdata_node_settings_report_t *const r) {
-    const iotdata_node_settings_report_t *const had = iotdata_node_settings_report_find(s, r->subject);
-    if (had == NULL)
-        return false;
-    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; i++) {
-        if (had->rule[i].trigger != r->rule[i].trigger)
-            return false;
-        if (had->rule[i].trigger == IOTDATA_NODE_TRIGGER_NONE)
-            break; /* nothing after a NONE rule says anything, so nothing after it can differ */
-        if (had->rule[i].period_m != r->rule[i].period_m || had->rule[i].scope != r->rule[i].scope || had->rule[i].specific != r->rule[i].specific)
-            return false;
+    assert(s);
+    if (r) {
+        const iotdata_node_settings_report_t *const had = iotdata_node_settings_report_find(s, r->subject);
+        if (had) {
+            for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; i++) {
+                if (had->rule[i].trigger != r->rule[i].trigger)
+                    return false;
+                if (had->rule[i].trigger == IOTDATA_NODE_TRIGGER_NONE)
+                    break; /* nothing after a NONE rule says anything, so nothing after it can differ */
+                if (had->rule[i].period_m != r->rule[i].period_m || had->rule[i].scope != r->rule[i].scope || had->rule[i].specific != r->rule[i].specific)
+                    return false;
+            }
+            return true;
+        }
     }
-    return true;
+    return false;
 }
 
 static inline bool iotdata_node_settings_report_set(iotdata_node_settings_t *const s, const iotdata_node_settings_report_t *const r) {
-    if (!s || !r || !iotdata_node_settings_subject_ok(r->subject))
-        return false;
-    /* AN IDEMPOTENT WRITE IS NOT A CHANGE, and saying so here rather than in each caller is what
-       keeps a console write of the value already there from flushing the store, reporting itself
-       over the air, and resetting the subject's clock. */
-    if (_iotdata_node_settings_report_same(s, r))
-        return true;
-    for (uint8_t i = 0; i < s->report_count; i++)
-        if (s->report[i].subject == r->subject) {
-            s->report[i] = *r;
+    assert(s);
+    if (r && iotdata_node_settings_subject_ok(r->subject)) {
+        /* AN IDEMPOTENT WRITE IS NOT A CHANGE, and saying so here rather than in each caller is what
+        keeps a console write of the value already there from flushing the store, reporting itself
+        over the air, and resetting the subject's clock. */
+        if (_iotdata_node_settings_report_same(s, r))
+            return true;
+        for (uint8_t i = 0; i < s->report_count; i++)
+            if (s->report[i].subject == r->subject) {
+                s->report[i] = *r;
+                _iotdata_node_settings_touch(r->subject);
+                return true;
+            }
+        if (s->report_count < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX) {
+            s->report[s->report_count++] = *r;
             _iotdata_node_settings_touch(r->subject);
             return true;
         }
-    if (s->report_count >= (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX)
-        return false;
-    s->report[s->report_count++] = *r;
-    _iotdata_node_settings_touch(r->subject);
-    return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline uint16_t iotdata_node_settings_station(const iotdata_node_settings_t *const s) {
-    return s ? s->station : 0u;
+    assert(s);
+    return s->station;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -421,25 +435,27 @@ static inline uint16_t iotdata_node_settings_station(const iotdata_node_settings
 /* How many rules a subject actually carries. Stops at the first NONE, which is also what the wire
    does, so the two cannot disagree about where a list ends. */
 static inline uint8_t iotdata_node_settings_rule_count(const iotdata_node_settings_t *const s, const uint8_t subject) {
+    assert(s);
     const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
-    if (r == NULL)
-        return 0u;
     uint8_t n = 0;
-    while (n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX && r->rule[n].trigger != IOTDATA_NODE_TRIGGER_NONE)
-        n++;
+    if (r)
+        while (n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX && r->rule[n].trigger != IOTDATA_NODE_TRIGGER_NONE)
+            n++;
     return n;
 }
 
 static inline const iotdata_node_settings_rule_t *iotdata_node_settings_rule_at(const iotdata_node_settings_t *const s, const uint8_t subject, const uint8_t i) {
+    assert(s);
     const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
-    return (r == NULL || i >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX || r->rule[i].trigger == IOTDATA_NODE_TRIGGER_NONE) ? NULL : &r->rule[i];
+    return (r && i < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX && r->rule[i].trigger != IOTDATA_NODE_TRIGGER_NONE) ? &r->rule[i] : NULL;
 }
 
 /* The first rule of a given trigger, or NULL. Most questions about a subject are this question. */
 static inline const iotdata_node_settings_rule_t *iotdata_node_settings_rule_of(const iotdata_node_settings_t *const s, const uint8_t subject, const uint8_t trigger) {
+    assert(s);
     for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; i++) {
         const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_at(s, subject, i);
-        if (r == NULL)
+        if (!r)
             break;
         if (r->trigger == trigger)
             return r;
@@ -458,16 +474,18 @@ static inline const iotdata_node_settings_rule_t *iotdata_node_settings_rule_of(
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_settings_at_startup(const iotdata_node_settings_t *const s, const uint8_t subject) {
+    assert(s);
     return iotdata_node_settings_rule_of(s, subject, IOTDATA_NODE_TRIGGER_AT_STARTUP) != NULL;
 }
 
 /* SECONDS, because that is what the callers expect; the rule holds minutes. */
 static inline uint16_t iotdata_node_settings_period_s(const iotdata_node_settings_t *const s, const uint8_t subject) {
+    assert(s);
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, subject, IOTDATA_NODE_TRIGGER_ON_PERIOD);
     /* u16 seconds tops out at 18.2h where the rule holds 45 days, so a long cadence saturates here
        rather than wrapping. The callers of this are being replaced by the scheduler, which reads
        the rule and has no such ceiling. */
-    return (r == NULL) ? 0u : (r->period_m > 1092u) ? 65520u : (uint16_t)(r->period_m * (uint16_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S);
+    return r ? (r->period_m > 1092u) ? 65520u : (uint16_t)(r->period_m * (uint16_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S) : 0u;
 }
 
 /* RECEIVE's rule IS the window: its period is how often the window opens, its scope is how long it
@@ -477,24 +495,27 @@ static inline uint16_t iotdata_node_settings_period_s(const iotdata_node_setting
    it through a name that says so. Code that reaches for `.scope` and means a window is code that
    will one day be handed a bitmask. */
 static inline uint16_t iotdata_node_settings_window_s(const iotdata_node_settings_t *const s) {
+    assert(s);
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
-    return (r == NULL) ? 0u : r->scope;
+    return r ? r->scope : 0u;
 }
 
 /* WHAT THE WINDOW IS FOR: the same RECEIVE rule's `specific`, which for this subject is a bitmask
-   over CONTENT's KIND vocabulary (U2, TABLE 2). 0 is "anything", which is what every node says
+   over CONTENT's KIND vocabulary (U2, TABLE 2b). 0 is "anything", which is what every node says
    until a manager writes it something narrower -- and a narrower one is the system-management
    lever: firmware on the six-hourly rule, thumbnails on an hourly one, two rules, two masks.
    PER RULE, which is the whole point: a mask on the subject rather than on the rule could only say
    one thing about every window the node ever opens. */
 static inline uint16_t iotdata_node_settings_kinds(const iotdata_node_settings_t *const s) {
+    assert(s);
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
-    return (r == NULL) ? (uint16_t)IOTDATA_CONTENT_KINDS_ANY : r->specific;
+    return r ? r->specific : (uint16_t)IOTDATA_CONTENT_KINDS_ANY;
 }
 
 static inline uint32_t iotdata_node_settings_interval_s(const iotdata_node_settings_t *const s) {
+    assert(s);
     const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_of(s, IOTDATA_NODE_TLV_RECEIVE, IOTDATA_NODE_TRIGGER_ON_PERIOD);
-    return (r == NULL) ? 0u : (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S;
+    return r ? (uint32_t)r->period_m * (uint32_t)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S : 0u;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -503,6 +524,7 @@ static inline uint32_t iotdata_node_settings_interval_s(const iotdata_node_setti
 /* HOW MANY SUBJECT RECORDS THIS ANSWER HAS, which is what TOTAL carries. Counted rather than taken
    from report_count because a scoped read answers about fewer. */
 static inline uint8_t _iotdata_node_settings_total(const iotdata_node_settings_t *const s) {
+    assert(s);
     uint8_t n = 0;
     for (uint8_t i = 0; i < s->report_count; i++)
         if (iotdata_node_settings_rule_count(s, s->report[i].subject) > 0u)
@@ -517,38 +539,40 @@ static inline uint8_t _iotdata_node_settings_total(const iotdata_node_settings_t
    read has nothing scheduled -- the same conclusion the two-byte empty record would give, for two
    bytes less. The empty record exists for WRITES, where absence means "leave it alone" and only an
    explicit empty can mean "make it none". */
-static inline int iotdata_node_settings_pack(iotdata_kvr_t *const kv, const iotdata_node_settings_t *const s, const uint8_t *const sel, const uint8_t sellen) {
-    if (!kv || !s)
-        return -1;
-    bool want_station = (sellen == 0), want_report = (sellen == 0);
-    for (uint8_t i = 0; i < sellen; i++) {
-        want_station = want_station || (sel[i] == IOTDATA_NODE_SETTINGS_STATION);
-        want_report = want_report || (sel[i] == IOTDATA_NODE_SETTINGS_REPORT);
-    }
-    if (want_station)
-        iotdata_kvr_add_u16(kv, IOTDATA_NODE_SETTINGS_STATION, s->station);
-    if (want_report) {
-        /* FIRST, and in every TLV of a split answer: a total that arrives only in the fragment that
-           got lost cannot report its own loss. */
-        iotdata_kvr_add_u8(kv, IOTDATA_NODE_SETTINGS_TOTAL, _iotdata_node_settings_total(s));
-        for (uint8_t i = 0; i < s->report_count; i++) {
-            const iotdata_node_settings_report_t *const r = &s->report[i];
-            const uint8_t n = iotdata_node_settings_rule_count(s, r->subject);
-            if (n == 0u)
-                continue;
-            uint8_t e[IOTDATA_NODE_SETTINGS_REPORT_HEAD + IOTDATA_NODE_SETTINGS_RULES_MAX * IOTDATA_NODE_SETTINGS_RULE_SIZE];
-            size_t at = 0;
-            e[at++] = r->subject;
-            for (uint8_t j = 0; j < n; j++) {
-                e[at++] = r->rule[j].trigger;
-                iotdata_node_settings_put_u16(e, at, r->rule[j].period_m), at += 2u;
-                iotdata_node_settings_put_u16(e, at, r->rule[j].scope), at += 2u;
-                iotdata_node_settings_put_u16(e, at, r->rule[j].specific), at += 2u;
-            }
-            iotdata_kvr_add(kv, IOTDATA_NODE_SETTINGS_REPORT, e, (uint8_t)at);
+static inline int iotdata_node_settings_encode(const iotdata_node_settings_t *const s, iotdata_kvr_t *const kv, const uint8_t *const sel, const uint8_t sellen) {
+    if (s && kv) {
+        bool want_station = (sellen == 0), want_report = (sellen == 0);
+        for (uint8_t i = 0; i < sellen; i++) {
+            want_station = want_station || (sel[i] == IOTDATA_NODE_SETTINGS_STATION);
+            want_report = want_report || (sel[i] == IOTDATA_NODE_SETTINGS_REPORT);
         }
+        if (want_station)
+            iotdata_kvr_add_u16(kv, IOTDATA_NODE_SETTINGS_STATION, s->station);
+        if (want_report) {
+            /* FIRST, and in every TLV of a split answer: a total that arrives only in the fragment that
+            got lost cannot report its own loss. */
+            iotdata_kvr_add_u8(kv, IOTDATA_NODE_SETTINGS_TOTAL, _iotdata_node_settings_total(s));
+            for (uint8_t i = 0; i < s->report_count; i++) {
+                const iotdata_node_settings_report_t *const r = &s->report[i];
+                const uint8_t n = iotdata_node_settings_rule_count(s, r->subject);
+                if (n) {
+                    uint8_t e[IOTDATA_NODE_SETTINGS_REPORT_HEAD + IOTDATA_NODE_SETTINGS_RULES_MAX * IOTDATA_NODE_SETTINGS_RULE_SIZE];
+                    size_t at = 0;
+                    e[at++] = r->subject;
+                    for (uint8_t j = 0; j < n; j++) {
+                        e[at++] = r->rule[j].trigger;
+                        iotdata_node_settings_put_u16(e, at, r->rule[j].period_m), at += 2u;
+                        iotdata_node_settings_put_u16(e, at, r->rule[j].scope), at += 2u;
+                        iotdata_node_settings_put_u16(e, at, r->rule[j].specific), at += 2u;
+                    }
+                    iotdata_kvr_add(kv, IOTDATA_NODE_SETTINGS_REPORT, e, (uint8_t)at);
+                }
+            }
+        }
+        if (!kv->overflow)
+            return (int)kv->len;
     }
-    return kv->overflow ? -1 : (int)kv->len;
+    return -1;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -558,93 +582,102 @@ static inline int iotdata_node_settings_pack(iotdata_kvr_t *const kv, const iotd
    that IS the interval and it is the one setting that can put a node beyond reach; for every other
    subject it is merely generous. A window is validated only where it means one. */
 static inline bool _iotdata_node_settings_rule_is_valid(const uint8_t subject, const iotdata_node_settings_rule_t *const r) {
-    if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
-        return false;
-    if (r->trigger == IOTDATA_NODE_TRIGGER_ON_PERIOD || r->trigger == IOTDATA_NODE_TRIGGER_ON_CHANGE)
-        if (!iotdata_node_settings_interval_is_valid(r->period_m))
+    if (r) {
+        if (r->trigger == IOTDATA_NODE_TRIGGER_NONE)
             return false;
-    /* RECEIVE's scope is a window length, and 0 would advertise a window the node is not awake for:
-       on the wire 0 means "unstated", which a holder reads as the system default. */
-    if (subject == IOTDATA_NODE_TLV_RECEIVE && r->trigger == IOTDATA_NODE_TRIGGER_ON_PERIOD)
-        if (!iotdata_node_settings_window_is_valid(r->scope))
-            return false;
-    return true;
+        if (r->trigger == IOTDATA_NODE_TRIGGER_ON_PERIOD || r->trigger == IOTDATA_NODE_TRIGGER_ON_CHANGE)
+            if (!iotdata_node_settings_interval_is_valid(r->period_m))
+                return false;
+        /* RECEIVE's scope is a window length, and 0 would advertise a window the node is not awake for:
+        on the wire 0 means "unstated", which a holder reads as the system default. */
+        if (subject == IOTDATA_NODE_TLV_RECEIVE && r->trigger == IOTDATA_NODE_TRIGGER_ON_PERIOD)
+            if (!iotdata_node_settings_window_is_valid(r->scope))
+                return false;
+        return true;
+    }
+    return false;
 }
 
 /* One subject's rules, replacing whatever it had. An empty list is a legitimate assignment and
    means "this subject now reports never"; it is the only way to say that, since leaving the subject
    out of a write means "do not touch it". */
 static inline bool iotdata_node_settings_rules_set(iotdata_node_settings_t *const s, const uint8_t subject, const iotdata_node_settings_rule_t *const rules, const uint8_t n) {
-    if (!s || !iotdata_node_settings_subject_ok(subject) || n > (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-        return false;
-    for (uint8_t i = 0; i < n; i++)
-        if (!_iotdata_node_settings_rule_is_valid(subject, &rules[i]))
-            return false;
-    iotdata_node_settings_report_t fresh = { .subject = subject };
-    for (uint8_t i = 0; i < n; i++)
-        fresh.rule[i] = rules[i];
-    return iotdata_node_settings_report_set(s, &fresh);
+    /* `rules` MAY BE NULL ONLY WITH n == 0, which is the documented way to say "reports never".
+       With a count it is indexed, and `&rules[i]` on a NULL pointer is undefined before
+       _rule_is_valid ever gets a chance to refuse it. */
+    assert(s);
+    if ((rules || n == 0u) && iotdata_node_settings_subject_ok(subject) && n <= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX) {
+        for (uint8_t i = 0; i < n; i++)
+            if (!_iotdata_node_settings_rule_is_valid(subject, &rules[i]))
+                return false;
+        iotdata_node_settings_report_t fresh = { .subject = subject };
+        for (uint8_t i = 0; i < n; i++)
+            fresh.rule[i] = rules[i];
+        return iotdata_node_settings_report_set(s, &fresh);
+    }
+    return false;
 }
 
 static inline bool iotdata_node_settings_apply(iotdata_node_settings_t *const s, const uint8_t *const kv, const size_t kvlen) {
-    if (!s || !kv)
-        return false;
-    size_t cur = 0;
-    uint8_t key, vlen;
-    const uint8_t *val;
+    assert(s);
     bool changed = false;
-    while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
-        switch (key) {
-        case IOTDATA_NODE_SETTINGS_STATION:
-            if (vlen == 2) {
-                const uint16_t want = iotdata_node_settings_get_u16(val, 0);
-                if (want != s->station && want != 0u && want < IOTDATA_STATION_MAX && !iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION))
-                    s->station = want, changed = true, _iotdata_node_settings_touch(31u);
-            }
-            break;
-        case IOTDATA_NODE_SETTINGS_REPORT: {
-            /* [subject][rules...], each rule RULE_SIZE bytes unless its trigger is NONE, which is
-               1. SEVEN on the wire and eight in RAM, which is the whole reason that constant is
-               named for the wire: eight parses a single rule by luck and misreads every list. The
-               walk is the wire's own, so a sender that left a hole in its array costs a byte and
-               nothing else. */
-            if (vlen < IOTDATA_NODE_SETTINGS_REPORT_HEAD)
-                break;
-            const uint8_t subject = val[0];
-            iotdata_node_settings_rule_t rules[IOTDATA_NODE_SETTINGS_RULES_MAX];
-            uint8_t n = 0;
-            size_t at = IOTDATA_NODE_SETTINGS_REPORT_HEAD;
-            bool malformed = false;
-            while (at < (size_t)vlen) {
-                const uint8_t trigger = val[at];
-                if (trigger == IOTDATA_NODE_TRIGGER_NONE) {
-                    at += 1u;
-                    continue;
+    if (kv) {
+        size_t cur = 0;
+        uint8_t key, vlen;
+        const uint8_t *val;
+        while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
+            switch (key) {
+            case IOTDATA_NODE_SETTINGS_STATION:
+                if (vlen == 2) {
+                    const uint16_t want = iotdata_node_settings_get_u16(val, 0);
+                    if (want != s->station && want && want < IOTDATA_STATION_MAX && !iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION))
+                        s->station = want, changed = true, _iotdata_node_settings_touch(31u);
                 }
-                if (at + (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE > (size_t)vlen || n >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX) {
-                    malformed = true; /* a truncated rule, or more than this build holds */
-                    break;
-                }
-                rules[n].trigger = trigger;
-                rules[n].period_m = iotdata_node_settings_get_u16(val, at + 1u);
-                rules[n].scope = iotdata_node_settings_get_u16(val, at + 3u);
-                rules[n].specific = iotdata_node_settings_get_u16(val, at + 5u);
-                n++;
-                at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
-            }
-            if (malformed || iotdata_node_settings_report_is_pinned(subject))
                 break;
-            /* ONE COMPARISON, in _report_same, so an idempotent write does not flush the store --
-               and the answer is needed HERE too, because `changed` is what decides the commit. */
-            iotdata_node_settings_report_t want = { .subject = subject };
-            for (uint8_t i = 0; i < n; i++)
-                want.rule[i] = rules[i];
-            if (!_iotdata_node_settings_report_same(s, &want) && iotdata_node_settings_rules_set(s, subject, rules, n))
-                changed = true;
-            break;
-        }
-        default:
-            break; /* unknown key, or TOTAL, which a node has no use for in a write: skipped */
+            case IOTDATA_NODE_SETTINGS_REPORT: {
+                /* [subject][rules...], each rule RULE_SIZE bytes unless its trigger is NONE, which is
+                1. SEVEN on the wire and eight in RAM, which is the whole reason that constant is
+                named for the wire: eight parses a single rule by luck and misreads every list. The
+                walk is the wire's own, so a sender that left a hole in its array costs a byte and
+                nothing else. */
+                if (vlen >= IOTDATA_NODE_SETTINGS_REPORT_HEAD) {
+                    const uint8_t subject = val[0];
+                    iotdata_node_settings_rule_t rules[IOTDATA_NODE_SETTINGS_RULES_MAX];
+                    uint8_t n = 0;
+                    size_t at = IOTDATA_NODE_SETTINGS_REPORT_HEAD;
+                    bool malformed = false;
+                    while (at < (size_t)vlen) {
+                        const uint8_t trigger = val[at];
+                        if (trigger == IOTDATA_NODE_TRIGGER_NONE)
+                            at += 1u;
+                        else {
+                            if (at + (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE > (size_t)vlen || n >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX) {
+                                malformed = true; /* a truncated rule, or more than this build holds */
+                                break;
+                            }
+                            rules[n].trigger = trigger;
+                            rules[n].period_m = iotdata_node_settings_get_u16(val, at + 1u);
+                            rules[n].scope = iotdata_node_settings_get_u16(val, at + 3u);
+                            rules[n].specific = iotdata_node_settings_get_u16(val, at + 5u);
+                            n++;
+                            at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
+                        }
+                    }
+                    if (!malformed && !iotdata_node_settings_report_is_pinned(subject)) {
+                        /* ONE COMPARISON, in _report_same, so an idempotent write does not flush the store --
+                        and the answer is needed HERE too, because `changed` is what decides the commit. */
+                        iotdata_node_settings_report_t want = { .subject = subject };
+                        for (uint8_t i = 0; i < n; i++)
+                            want.rule[i] = rules[i];
+                        if (!_iotdata_node_settings_report_same(s, &want) && iotdata_node_settings_rules_set(s, subject, rules, n))
+                            changed = true;
+                    }
+                }
+                break;
+            }
+            default:
+                break; /* unknown key, or TOTAL, which a node has no use for in a write: skipped */
+            }
         }
     }
     return changed;
@@ -655,6 +688,7 @@ static inline bool iotdata_node_settings_persists(const iotdata_node_state_t *co
 }
 
 static inline bool iotdata_node_settings_commit(iotdata_node_settings_t *const s, iotdata_node_state_t *const state) {
+    assert(s);
     if (_iotdata_node_settings_saver)
         return _iotdata_node_settings_saver(s);
     return state && iotdata_node_state_flush(state);
@@ -697,69 +731,79 @@ static inline bool iotdata_node_settings_commit(iotdata_node_settings_t *const s
  * ASSIGNED WHOLE, like every other way of writing a rule list. A key does not patch one field of
  * one rule: "open every two hours for five thousand seconds" must not be assemblable out of two
  * writes that were each sensible on their own. */
-#define IOTDATA_NODE_SETTINGS_KEY_PREFIX   "node-"
-#define IOTDATA_NODE_SETTINGS_SCALAR_COUNT 1 /* station -- named below */
-#define IOTDATA_NODE_SETTINGS_KEY_SLOTS    1 /* per subject: its rule list, whole */
-#define IOTDATA_NODE_SETTINGS_KEY_COUNT    (IOTDATA_NODE_SETTINGS_SCALAR_COUNT + IOTDATA_NODE_SETTINGS_KEY_SLOTS * IOTDATA_NODE_TLV_SYSTEM_COUNT)
-#define IOTDATA_NODE_SETTINGS_KEY_MAX      64
+#define IOTDATA_NODE_SETTINGS_KEY_PREFIX    "node-"
+#define IOTDATA_NODE_SETTINGS_SCALAR_COUNT  1 /* station -- named below */
+#define IOTDATA_NODE_SETTINGS_KEY_SLOTS     1 /* per subject: its rule list, whole */
+#define IOTDATA_NODE_SETTINGS_KEY_COUNT     (IOTDATA_NODE_SETTINGS_SCALAR_COUNT + IOTDATA_NODE_SETTINGS_KEY_SLOTS * IOTDATA_NODE_TLV_SYSTEM_COUNT)
+#define IOTDATA_NODE_SETTINGS_KEY_MAX       64
 /* A rule prints as at most "on-period:65535m/0xFFFF/0xFFFF" (30) plus ", "; RULES_MAX of those,
    plus the NUL. `never` and a bare trigger are shorter, so this is the bound. */
 #define IOTDATA_NODE_SETTINGS_RULES_STR_MAX (IOTDATA_NODE_SETTINGS_RULES_MAX * 32 + 1)
 
 static inline bool _iotdata_node_settings_cat(char *const out, const size_t size, size_t *const n, const char *add) {
-    if (add == NULL)
-        return false; /* a caller handing us iotdata_node_tlv_name() of an unnamed type */
-    for (; *add != '\0'; add++) {
-        if (*n + 1u >= size)
-            return false;
-        out[(*n)++] = *add;
+    if (out && n && add) {
+        for (; *add != '\0'; add++) {
+            if (*n + 1u >= size)
+                return false;
+            out[(*n)++] = *add;
+        }
+        out[*n] = '\0';
+        return true;
     }
-    out[*n] = '\0';
-    return true;
+    return false;
 }
 
 static inline bool _iotdata_node_settings_u2a(uint32_t v, char *const out, const size_t size) {
-    char rev[12];
-    size_t n = 0;
-    do {
-        rev[n++] = (char)('0' + (v % 10u));
-        v /= 10u;
-    } while (v != 0u && n < sizeof(rev));
-    if (n + 1u > size)
-        return false;
-    for (size_t i = 0; i < n; i++)
-        out[i] = rev[n - 1u - i];
-    out[n] = '\0';
-    return true;
+    if (out) {
+        char rev[12];
+        size_t n = 0;
+        do {
+            rev[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        } while (v != 0 && n < sizeof(rev));
+        if (n + 1u > size)
+            return false;
+        for (size_t i = 0; i < n; i++)
+            out[i] = rev[n - 1u - i];
+        out[n] = '\0';
+        return true;
+    }
+    return false;
 }
 
 static inline bool _iotdata_node_settings_a2u(const char *const t, uint32_t *const out) {
-    const char *d = t;
-    const bool hex = (d[0] == '0' && (d[1] | 0x20) == 'x');
-    uint32_t v = 0;
-    unsigned n = 0;
-    for (d += hex ? 2 : 0; *d != '\0'; d++, n++) {
-        uint32_t c;
-        if (*d >= '0' && *d <= '9')
-            c = (uint32_t)(*d - '0');
-        else if (hex && (*d | 0x20) >= 'a' && (*d | 0x20) <= 'f')
-            c = (uint32_t)((*d | 0x20) - 'a') + 10u;
-        else
-            return false;
-        v = v * (hex ? 16u : 10u) + c;
+    if (t && out) {
+        const char *d = t;
+        const bool hex = (d[0] == '0' && (d[1] | 0x20) == 'x');
+        uint32_t v = 0;
+        unsigned n = 0;
+        for (d += hex ? 2 : 0; *d != '\0'; d++, n++) {
+            uint32_t c;
+            if (*d >= '0' && *d <= '9')
+                c = (uint32_t)(*d - '0');
+            else if (hex && (*d | 0x20) >= 'a' && (*d | 0x20) <= 'f')
+                c = (uint32_t)((*d | 0x20) - 'a') + 10u;
+            else
+                return false;
+            v = v * (hex ? 16u : 10u) + c;
+        }
+        *out = v;
+        return n > 0;
     }
-    *out = v;
-    return n > 0;
+    return false;
 }
 
 static inline bool _iotdata_node_settings_a2b(const char *const t, bool *const out) {
-    if (strcmp(t, "on") == 0 || strcmp(t, "true") == 0 || strcmp(t, "yes") == 0 || strcmp(t, "1") == 0)
-        *out = true;
-    else if (strcmp(t, "off") == 0 || strcmp(t, "false") == 0 || strcmp(t, "no") == 0 || strcmp(t, "0") == 0)
-        *out = false;
-    else
-        return false;
-    return true;
+    if (t && out) {
+        if (!strcmp(t, "on") || !strcmp(t, "true") || !strcmp(t, "yes") || !strcmp(t, "1"))
+            *out = true;
+        else if (!strcmp(t, "off") || !strcmp(t, "false") || !strcmp(t, "no") || !strcmp(t, "0"))
+            *out = false;
+        else
+            return false;
+        return true;
+    }
+    return false;
 }
 
 /* THE SCALAR SETTINGS, NAMED ONCE. These four strings are the config-file key (behind the node-
@@ -779,49 +823,48 @@ static inline uint8_t _iotdata_node_settings_key_subject(const int i) {
     return (uint8_t)((i - IOTDATA_NODE_SETTINGS_SCALAR_COUNT) / IOTDATA_NODE_SETTINGS_KEY_SLOTS);
 }
 
-
 static inline bool iotdata_node_settings_key_name(const int i, char *const out, const size_t size) {
-    if (!out || size == 0 || i < 0 || i >= IOTDATA_NODE_SETTINGS_KEY_COUNT)
-        return false;
-    size_t n = 0;
-    out[0] = '\0';
-    if (!_iotdata_node_settings_cat(out, size, &n, IOTDATA_NODE_SETTINGS_KEY_PREFIX))
-        return false;
-    if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT)
-        return _iotdata_node_settings_cat(out, size, &n, iotdata_node_settings_scalar_name(i));
-    const uint8_t subject = _iotdata_node_settings_key_subject(i);
-    const char *const name = iotdata_node_tlv_name(subject);
-    if (!name || !iotdata_node_tlv_is_reportable(subject))
-        return false;
-    return _iotdata_node_settings_cat(out, size, &n, "report-") && _iotdata_node_settings_cat(out, size, &n, name);
+    if (out && size > 0 && i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT) {
+        out[0] = '\0';
+        size_t n = 0;
+        if (_iotdata_node_settings_cat(out, size, &n, IOTDATA_NODE_SETTINGS_KEY_PREFIX)) {
+            if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT)
+                return _iotdata_node_settings_cat(out, size, &n, iotdata_node_settings_scalar_name(i));
+            const uint8_t subject = _iotdata_node_settings_key_subject(i);
+            const char *const name = iotdata_node_tlv_name(subject);
+            if (name && iotdata_node_tlv_is_reportable(subject))
+                return _iotdata_node_settings_cat(out, size, &n, "report-") && _iotdata_node_settings_cat(out, size, &n, name);
+        }
+    }
+    return false;
 }
 
 static inline bool _iotdata_node_settings_same(const char *a, const char *b, const bool prefix) {
-    if (a == NULL || b == NULL)
-        return false;
-    while (*a != '\0' && *b != '\0' && (((*a | 0x20) == (*b | 0x20)) || ((*a == '_' || *a == '-') && (*b == '_' || *b == '-'))))
-        a++, b++;
-    return prefix ? (*b == '\0') : (*a == '\0' && *b == '\0');
+    if (a && b) {
+        while (*a != '\0' && *b != '\0' && (((*a | 0x20) == (*b | 0x20)) || ((*a == '_' || *a == '-') && (*b == '_' || *b == '-'))))
+            a++, b++;
+        return prefix ? (*b == '\0') : (*a == '\0' && *b == '\0');
+    }
+    return false;
 }
 
 /* One of the four by its bare name, or -1. The same spelling rules the config keys get: case and
    the -/_ difference do not matter, so a console typing window_s finds window-s. */
 static inline int iotdata_node_settings_scalar_index(const char *const name) {
-    if (!name)
-        return -1;
-    for (int i = 0; i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT; i++)
-        if (_iotdata_node_settings_same(name, iotdata_node_settings_scalar_name(i), false))
-            return i;
+    if (name)
+        for (int i = 0; i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT; i++)
+            if (_iotdata_node_settings_same(name, iotdata_node_settings_scalar_name(i), false))
+                return i;
     return -1;
 }
 
 static inline int iotdata_node_settings_key_index(const char *const key) {
-    if (!key)
-        return -1;
-    char name[IOTDATA_NODE_SETTINGS_KEY_MAX];
-    for (int i = 0; i < IOTDATA_NODE_SETTINGS_KEY_COUNT; i++)
-        if (iotdata_node_settings_key_name(i, name, sizeof(name)) && _iotdata_node_settings_same(key, name, false))
-            return i;
+    if (key) {
+        char name[IOTDATA_NODE_SETTINGS_KEY_MAX];
+        for (int i = 0; i < IOTDATA_NODE_SETTINGS_KEY_COUNT; i++)
+            if (iotdata_node_settings_key_name(i, name, sizeof(name)) && _iotdata_node_settings_same(key, name, false))
+                return i;
+    }
     return -1;
 }
 
@@ -834,19 +877,19 @@ static inline bool iotdata_node_settings_key_is_ours(const char *const key) {
    narrows pays for the rest. A trailing 0 is never printed, which is what makes a read's output a
    legal input: parsing it back gives the same rule. */
 static inline bool _iotdata_node_settings_rule_fmt(const iotdata_node_settings_rule_t *const r, char *const out, const size_t size, size_t *const n) {
+    assert(r);
     char num[12];
     if (!_iotdata_node_settings_cat(out, size, n, iotdata_node_trigger_str(r->trigger)))
         return false;
-    if (r->period_m != 0u)
-        if (!_iotdata_node_settings_cat(out, size, n, ":") || !_iotdata_node_settings_u2a(r->period_m, num, sizeof(num)) || !_iotdata_node_settings_cat(out, size, n, num) ||
-            !_iotdata_node_settings_cat(out, size, n, "m"))
+    if (r->period_m)
+        if (!_iotdata_node_settings_cat(out, size, n, ":") || !_iotdata_node_settings_u2a(r->period_m, num, sizeof(num)) || !_iotdata_node_settings_cat(out, size, n, num) || !_iotdata_node_settings_cat(out, size, n, "m"))
             return false;
     /* `specific` without `scope` still needs its separator, so a scope of 0 is printed when
        something after it is not -- the position is what names the field. */
-    if (r->scope != 0u || r->specific != 0u)
+    if (r->scope || r->specific)
         if (!_iotdata_node_settings_cat(out, size, n, "/") || !_iotdata_node_settings_u2a(r->scope, num, sizeof(num)) || !_iotdata_node_settings_cat(out, size, n, num))
             return false;
-    if (r->specific != 0u)
+    if (r->specific)
         if (!_iotdata_node_settings_cat(out, size, n, "/") || !_iotdata_node_settings_u2a(r->specific, num, sizeof(num)) || !_iotdata_node_settings_cat(out, size, n, num))
             return false;
     return true;
@@ -855,23 +898,25 @@ static inline bool _iotdata_node_settings_rule_fmt(const iotdata_node_settings_r
 /* A SUBJECT'S WHOLE LIST AS TEXT, and `never` when it has none -- which is a value and reads as
    one, as against an absent key, which says "leave this subject alone". */
 static inline bool iotdata_node_settings_rules_fmt(const iotdata_node_settings_t *const s, const uint8_t subject, char *const out, const size_t size) {
-    if (!s || !out || size == 0)
-        return false;
-    size_t n = 0;
-    out[0] = '\0';
-    const uint8_t count = iotdata_node_settings_rule_count(s, subject);
-    if (count == 0u)
-        return _iotdata_node_settings_cat(out, size, &n, "never");
-    for (uint8_t i = 0; i < count; i++) {
-        const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_at(s, subject, i);
-        if (r == NULL)
-            break; /* cannot happen below rule_count; -Wnull-dereference is right that nothing proves it */
-        if (i > 0u && !_iotdata_node_settings_cat(out, size, &n, ", "))
-            return false;
-        if (!_iotdata_node_settings_rule_fmt(r, out, size, &n))
-            return false;
+    assert(s);
+    if (out && size > 0) {
+        out[0] = '\0';
+        size_t n = 0;
+        const uint8_t count = iotdata_node_settings_rule_count(s, subject);
+        if (!count)
+            return _iotdata_node_settings_cat(out, size, &n, "never");
+        for (uint8_t i = 0; i < count; i++) {
+            const iotdata_node_settings_rule_t *const r = iotdata_node_settings_rule_at(s, subject, i);
+            if (!r)
+                break; /* cannot happen below rule_count; -Wnull-dereference is right that nothing proves it */
+            if (i > 0u && !_iotdata_node_settings_cat(out, size, &n, ", "))
+                return false;
+            if (!_iotdata_node_settings_rule_fmt(r, out, size, &n))
+                return false;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 /* A RECEIVED RULE LIST AS TEXT, read straight off the wire.
@@ -889,151 +934,151 @@ static inline bool iotdata_node_settings_rules_fmt(const iotdata_node_settings_t
  * so `parse(format(x)) == x` still holds for a manager that reads a list back and writes it again.
  * Returns false on a truncated record rather than printing half a list. */
 static inline bool iotdata_node_settings_record_fmt(const uint8_t *const val, const uint8_t vlen, uint8_t *const subject_out, char *const out, const size_t size) {
-    if (!val || !out || size == 0 || vlen < IOTDATA_NODE_SETTINGS_REPORT_HEAD)
-        return false;
-    out[0] = '\0';
-    if (subject_out != NULL)
-        *subject_out = val[0];
-    size_t n = 0, at = IOTDATA_NODE_SETTINGS_REPORT_HEAD;
-    uint8_t count = 0;
-    while (at < (size_t)vlen) {
-        const uint8_t trigger = val[at];
-        if (trigger == IOTDATA_NODE_TRIGGER_NONE) {
-            at += 1u; /* a hole the sender left: a byte, and nothing else */
-            continue;
-        }
-        if (at + (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE > (size_t)vlen)
-            return false;
-        const iotdata_node_settings_rule_t r = {
-            .trigger = trigger,
-            .period_m = iotdata_node_settings_get_u16(val, at + 1u),
-            .scope = iotdata_node_settings_get_u16(val, at + 3u),
-            .specific = iotdata_node_settings_get_u16(val, at + 5u),
-        };
-        if (count > 0u && !_iotdata_node_settings_cat(out, size, &n, ", "))
-            return false;
-        if (!_iotdata_node_settings_rule_fmt(&r, out, size, &n))
-            return false;
-        count++;
-        at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
+    if (val && out && size > 0 && vlen >= IOTDATA_NODE_SETTINGS_REPORT_HEAD) {
+        out[0] = '\0';
+        if (subject_out)
+            *subject_out = val[0];
+        size_t n = 0, at = IOTDATA_NODE_SETTINGS_REPORT_HEAD;
+        uint8_t count = 0;
+        while (at < (size_t)vlen)
+            if (val[at] == IOTDATA_NODE_TRIGGER_NONE) {
+                at += 1u; /* a hole the sender left: a byte, and nothing else */
+            } else {
+                if (at + (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE > (size_t)vlen)
+                    return false;
+                const iotdata_node_settings_rule_t r = {
+                    .trigger = val[at],
+                    .period_m = iotdata_node_settings_get_u16(val, at + 1u),
+                    .scope = iotdata_node_settings_get_u16(val, at + 3u),
+                    .specific = iotdata_node_settings_get_u16(val, at + 5u),
+                };
+                if (count > 0u && !_iotdata_node_settings_cat(out, size, &n, ", "))
+                    return false;
+                if (!_iotdata_node_settings_rule_fmt(&r, out, size, &n))
+                    return false;
+                count++;
+                at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
+            }
+        if (!count)
+            return _iotdata_node_settings_cat(out, size, &n, "never");
+        return true;
     }
-    if (count == 0u)
-        return _iotdata_node_settings_cat(out, size, &n, "never");
-    return true;
+    return false;
 }
 
 /* TEXT TO A RULE LIST, whole or not at all. Returns false and leaves `*count` untouched on anything
    it cannot read: a half-applied list is the one outcome a settings write may not have. */
 static inline bool iotdata_node_settings_rules_parse(const char *text, iotdata_node_settings_rule_t *const rules, uint8_t *const count) {
-    if (text == NULL || rules == NULL || count == NULL)
-        return false;
-    while (*text == ' ' || *text == '\t')
-        text++;
-    if (*text == '\0')
-        return false; /* an empty value is not "never": say never */
-    uint8_t n = 0;
-    if (_iotdata_node_settings_same(text, "never", false) || _iotdata_node_settings_same(text, "off", false) || _iotdata_node_settings_same(text, "none", false)) {
-        *count = 0;
+    if (text && rules && count) {
+        while (*text == ' ' || *text == '\t')
+            text++;
+        if (*text == '\0')
+            return false; /* an empty value is not "never": say never */
+        if (_iotdata_node_settings_same(text, "never", false) || _iotdata_node_settings_same(text, "off", false) || _iotdata_node_settings_same(text, "none", false)) {
+            *count = 0;
+            return true;
+        }
+        uint8_t n = 0;
+        while (*text != '\0') {
+            char tok[40];
+            size_t at = 0;
+            while (*text != '\0' && *text != ',') {
+                if (*text != ' ' && *text != '\t') {
+                    if (at + 1u >= sizeof(tok))
+                        return false; /* a token this long is a typo, not a rule */
+                    tok[at++] = *text;
+                }
+                text++;
+            }
+            tok[at] = '\0';
+            if (*text == ',')
+                text++;
+            if (at == 0u)
+                return false; /* an empty element: "a,,b" is a typo and reads as one */
+            if (n >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
+                return false; /* more rules than this build holds: refused, not truncated */
+
+            /* split on the separators IN PLACE, so each field is parsed by the one parser there is */
+            char *period = NULL, *scope = NULL, *specific = NULL;
+            for (size_t k = 0; k < at; k++)
+                if (tok[k] == ':' && !period && !scope)
+                    tok[k] = '\0', period = &tok[k + 1u];
+                else if (tok[k] == '/') {
+                    tok[k] = '\0';
+                    if (!scope)
+                        scope = &tok[k + 1u];
+                    else if (!specific)
+                        specific = &tok[k + 1u];
+                    else
+                        return false; /* a third slash: there is no fourth field */
+                }
+
+            iotdata_node_settings_rule_t r = { 0, 0, 0, 0 };
+            r.trigger = iotdata_node_trigger_from_str(tok);
+            if (r.trigger == IOTDATA_NODE_TRIGGER_NONE)
+                return false;
+            uint32_t v = 0;
+            if (period) {
+                /* THE UNIT IS REQUIRED. A bare number is refused rather than assumed to be minutes --
+                the whole reason the unit is written at all is that an assumption here is silent. */
+                const size_t pl = strlen(period);
+                if (pl < 2u || (period[pl - 1u] | 0x20) != 'm')
+                    return false;
+                period[pl - 1u] = '\0';
+                if (!_iotdata_node_settings_a2u(period, &v) || v > 0xFFFFu)
+                    return false;
+                r.period_m = (uint16_t)v;
+            }
+            if (scope) {
+                if (!_iotdata_node_settings_a2u(scope, &v) || v > 0xFFFFu)
+                    return false;
+                r.scope = (uint16_t)v;
+            }
+            if (specific) {
+                if (!_iotdata_node_settings_a2u(specific, &v) || v > 0xFFFFu)
+                    return false;
+                r.specific = (uint16_t)v;
+            }
+            rules[n++] = r;
+        }
+        *count = n;
         return true;
     }
-    while (*text != '\0') {
-        char tok[40];
-        size_t at = 0;
-        while (*text != '\0' && *text != ',') {
-            if (*text != ' ' && *text != '\t') {
-                if (at + 1u >= sizeof(tok))
-                    return false; /* a token this long is a typo, not a rule */
-                tok[at++] = *text;
-            }
-            text++;
-        }
-        tok[at] = '\0';
-        if (*text == ',')
-            text++;
-        if (at == 0u)
-            return false; /* an empty element: "a,,b" is a typo and reads as one */
-        if (n >= (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-            return false; /* more rules than this build holds: refused, not truncated */
-
-        /* split on the separators IN PLACE, so each field is parsed by the one parser there is */
-        char *period = NULL, *scope = NULL, *specific = NULL;
-        for (size_t k = 0; k < at; k++)
-            if (tok[k] == ':' && period == NULL && scope == NULL)
-                tok[k] = '\0', period = &tok[k + 1u];
-            else if (tok[k] == '/') {
-                tok[k] = '\0';
-                if (scope == NULL)
-                    scope = &tok[k + 1u];
-                else if (specific == NULL)
-                    specific = &tok[k + 1u];
-                else
-                    return false; /* a third slash: there is no fourth field */
-            }
-
-        iotdata_node_settings_rule_t r = { 0, 0, 0, 0 };
-        r.trigger = iotdata_node_trigger_from_str(tok);
-        if (r.trigger == IOTDATA_NODE_TRIGGER_NONE)
-            return false;
-        uint32_t v = 0;
-        if (period != NULL) {
-            /* THE UNIT IS REQUIRED. A bare number is refused rather than assumed to be minutes --
-               the whole reason the unit is written at all is that an assumption here is silent. */
-            const size_t pl = strlen(period);
-            if (pl < 2u || (period[pl - 1u] | 0x20) != 'm')
-                return false;
-            period[pl - 1u] = '\0';
-            if (!_iotdata_node_settings_a2u(period, &v) || v > 0xFFFFu)
-                return false;
-            r.period_m = (uint16_t)v;
-        }
-        if (scope != NULL) {
-            if (!_iotdata_node_settings_a2u(scope, &v) || v > 0xFFFFu)
-                return false;
-            r.scope = (uint16_t)v;
-        }
-        if (specific != NULL) {
-            if (!_iotdata_node_settings_a2u(specific, &v) || v > 0xFFFFu)
-                return false;
-            r.specific = (uint16_t)v;
-        }
-        rules[n++] = r;
-    }
-    *count = n;
-    return true;
+    return false;
 }
 
 static inline bool iotdata_node_settings_key_read(const iotdata_node_settings_t *const s, const int i, char *const out, const size_t size) {
-    if (!s || !out || size == 0 || i < 0 || i >= IOTDATA_NODE_SETTINGS_KEY_COUNT)
-        return false;
-    if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT)
-        return _iotdata_node_settings_u2a(s->station, out, size);
-    return iotdata_node_settings_rules_fmt(s, _iotdata_node_settings_key_subject(i), out, size);
+    assert(s);
+    if (out && size > 0 && i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT)
+        return i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT ? _iotdata_node_settings_u2a(s->station, out, size) : iotdata_node_settings_rules_fmt(s, _iotdata_node_settings_key_subject(i), out, size);
+    return false;
 }
 
 /* A KEY ASSIGNS THE SUBJECT'S WHOLE LIST, which is the same contract the wire and the console have:
    a rule is one instruction and a list is one value. Validated whole and applied whole, so a
    refusal leaves the node exactly as it was. */
 static inline bool iotdata_node_settings_key_write(iotdata_node_settings_t *const s, const int i, const char *const text) {
-    if (!s || !text || i < 0 || i >= IOTDATA_NODE_SETTINGS_KEY_COUNT)
-        return false;
-    if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT) {
-        uint32_t v = 0;
-        if (!_iotdata_node_settings_a2u(text, &v) || v > 0xFFFFu || !iotdata_station_is_assignable((uint16_t)v))
-            return false;
-        if (s->station != (uint16_t)v)
-            s->station = (uint16_t)v, _iotdata_node_settings_touch(31u);
-        return true;
+    assert(s);
+    if (text && i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT) {
+        if (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT) {
+            uint32_t v = 0;
+            if (!_iotdata_node_settings_a2u(text, &v) || v > 0xFFFFu || !iotdata_station_is_assignable((uint16_t)v))
+                return false;
+            if (s->station != (uint16_t)v)
+                s->station = (uint16_t)v, _iotdata_node_settings_touch(31u);
+            return true;
+        }
+        const uint8_t subject = _iotdata_node_settings_key_subject(i);
+        if (iotdata_node_tlv_is_reportable(subject)) {
+            iotdata_node_settings_rule_t rules[IOTDATA_NODE_SETTINGS_RULES_MAX];
+            uint8_t n = 0;
+            if (iotdata_node_settings_rules_parse(text, rules, &n))
+                /* rules_set validates each rule against the SUBJECT (RECEIVE's window, the interval cap) and
+                refuses the lot if one is wrong, so there is nothing to repeat here. */
+                return iotdata_node_settings_rules_set(s, subject, rules, n);
+        }
     }
-    const uint8_t subject = _iotdata_node_settings_key_subject(i);
-    if (!iotdata_node_tlv_is_reportable(subject))
-        return false;
-    iotdata_node_settings_rule_t rules[IOTDATA_NODE_SETTINGS_RULES_MAX];
-    uint8_t n = 0;
-    if (!iotdata_node_settings_rules_parse(text, rules, &n))
-        return false;
-    /* rules_set validates each rule against the SUBJECT (RECEIVE's window, the interval cap) and
-       refuses the lot if one is wrong, so there is nothing to repeat here. */
-    return iotdata_node_settings_rules_set(s, subject, rules, n);
+    return false;
 }
 
 _Static_assert(IOTDATA_NODE_SETTINGS_PIN_STATION == (1u << 0), "the scalar pin bits must match the scalar key indices");
@@ -1048,9 +1093,9 @@ static inline void iotdata_node_settings_key_pin(const int i) {
 }
 
 static inline bool iotdata_node_settings_key_is_pinned(const int i) {
-    if (i < 0 || i >= IOTDATA_NODE_SETTINGS_KEY_COUNT)
-        return false;
-    return (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT) ? iotdata_node_settings_is_pinned((uint8_t)(1u << i)) : iotdata_node_settings_report_is_pinned(_iotdata_node_settings_key_subject(i));
+    if (i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT)
+        return (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT) ? iotdata_node_settings_is_pinned((uint8_t)(1u << i)) : iotdata_node_settings_report_is_pinned(_iotdata_node_settings_key_subject(i));
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

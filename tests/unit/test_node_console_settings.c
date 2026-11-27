@@ -23,6 +23,7 @@
 
 /* stand in for the console */
 #define IOTDATA_NODE_CONSOLE_H
+#define IOTDATA_NODE_CONSOLE_LINE_MAX 128
 typedef void (*iotdata_node_console_emit_fn)(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static char g_out[8192];
 static size_t g_out_len = 0;
@@ -336,7 +337,7 @@ int main(void) {
         sett(NULL, NULL, NULL, NULL, NULL);
         CHECK(emits_are_whole_lines(), "every emit in a full listing wrote a whole line");
         CHECK(said("on-period") && said("on-change") && said("window-s="), "and it really did print the interesting cases");
-        {   /* NOT VACUOUS: the check above is only worth anything if there were prefixes to find */
+        { /* NOT VACUOUS: the check above is only worth anything if there were prefixes to find */
             int seen = 0;
             for (const char *p = g_out; (p = strstr(p, TEST_EMIT_PREFIX)) != NULL; p += sizeof(TEST_EMIT_PREFIX) - 1)
                 seen++;
@@ -354,6 +355,113 @@ int main(void) {
     sett("station", "11", NULL, NULL, NULL);
     CHECK(said("not persisted"), "and so does a write");
     CHECK(iotdata_node_settings_station(&settings) == 11, "which still applied");
+
+    iotdata_node_settings_console_attach(&settings, &state);
+
+    /* ------------------------------------------------------------------------------------- */
+
+    printf("\nthe limits of the command line itself, which are the join's and the key's\n");
+    {
+        /* THE JOIN IS BOUNDED, and the bound is the rules string -- a schedule long enough to
+           overflow it must be refused whole rather than silently truncated into a DIFFERENT and
+           perfectly legal schedule, which is the failure that would actually hurt. */
+        char longv[IOTDATA_NODE_SETTINGS_RULES_STR_MAX + 32];
+        memset(longv, '9', sizeof(longv) - 1u);
+        longv[sizeof(longv) - 1u] = '\0';
+        sett("report", "version", longv, NULL, NULL);
+        CHECK(said("too long"), "a value longer than the rules string is refused as too long");
+        CHECK(!said("set to"), "and nothing was written");
+
+        /* THE JOIN'S OWN CONTRACT, directly: it fills to the brim and refuses past it, and the
+           refusal is a return value rather than a truncated string nobody checks. */
+        char out[16];
+        char *av[4] = { (char *)(uintptr_t)"sett", (char *)(uintptr_t)"aaaa", (char *)(uintptr_t)"bbbb", (char *)(uintptr_t)"cccc" };
+        CHECK(_iotdata_node_settings_join(out, sizeof(out), 4, av, 1), "three short words join inside a 16-byte buffer");
+        CHECK(strcmp(out, "aaaa bbbb cccc") == 0, "with single spaces between them, which is what the parser expects");
+        CHECK(!_iotdata_node_settings_join(out, 8u, 4, av, 1), "the same three refuse an 8-byte buffer rather than overflowing it");
+        CHECK(!_iotdata_node_settings_join(out, sizeof(out), 1, av, 1), "nothing to join is not a join: an empty range is false, not an empty success");
+        CHECK(_iotdata_node_settings_join(out, sizeof(out), 2, av, 1) && strcmp(out, "aaaa") == 0, "a single word joins to itself with no separator");
+
+        /* A BUFFER OF EXACTLY ONE BYTE holds a terminator and no value, so it cannot succeed. */
+        char one[1];
+        CHECK(!_iotdata_node_settings_join(one, sizeof(one), 2, av, 1), "a one-byte buffer cannot hold even one word");
+        CHECK(!_iotdata_node_settings_join(out, 0u, 2, av, 1), "and a zero-length buffer is refused rather than written to");
+
+        /* THE WIDEST KEY THE BRIDGE BUILDS still fits IOTDATA_NODE_SETTINGS_KEY_MAX. The key is
+           prefix + "report-" + the longest subject name, and if that ever stopped fitting the
+           console would start refusing a legal subject with "too long" -- so it is asserted here
+           rather than discovered on the one subject with the longest name. */
+        size_t widest = 0;
+        const char *widest_name = "?";
+        for (unsigned t = 0; t <= 0xFFu; t++) {
+            const char *const nm = iotdata_node_tlv_name((uint8_t)t);
+            if (nm != NULL && strlen(nm) > widest) {
+                widest = strlen(nm);
+                widest_name = nm;
+            }
+        }
+        CHECK(widest > 0, "there is at least one named subject to measure");
+        CHECK(strlen(IOTDATA_NODE_SETTINGS_KEY_PREFIX) + strlen("report-") + widest + 1u <= IOTDATA_NODE_SETTINGS_KEY_MAX, "the longest subject name still makes a key that fits");
+        /* and the one that measured it really does round-trip through the command */
+        sett("report", widest_name, "at-startup", NULL, NULL);
+        CHECK(!said("too long"), "so the longest-named subject is not refused for its name's sake");
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+
+    /* NULL: every pointer, on every function that takes one, other than the context pointer, which is always asserted
+     */
+    printf("\nevery pointer may be NULL, including the reply function nobody would pass as one\n");
+    {
+        /* THE REPLY FUNCTION. It is CALLED, so a NULL one is not a bad value but a jump to zero. */
+        iotdata_node_settings_console(test_emit, 1000u, 1, NULL);
+        CHECK(true, "the command with no reply function returns instead of calling it");
+
+        /* THE SETTINGS POINTER IS OPTIONAL, and that is a documented answer rather than an
+           oversight: help is printed by a build that has not attached any. */
+        g_out[0] = '\0';
+        g_out_len = 0;
+        iotdata_node_settings_help(test_emit, NULL);
+        CHECK(said("--"), "help with NO settings still lists the option names");
+        CHECK(!said("default "), "it just cannot say what any of their defaults are");
+
+        g_out[0] = '\0';
+        g_out_len = 0;
+        _iotdata_node_settings_show_report(test_emit, NULL, IOTDATA_NODE_TLV_VERSION);
+        CHECK(said("no record"), "a listing with no settings says there is no record, rather than faulting");
+
+        /* ARGV. argc says how many words there are and argv is where they live; one without the
+           other is a broken call, and it used to be indexed anyway. */
+        g_out[0] = '\0';
+        g_out_len = 0;
+        iotdata_node_settings_console(test_emit, 1000u, 4, NULL);
+        CHECK(said("malformed"), "a non-zero argc with NO argv is refused in words, not dereferenced");
+
+        char buf[16];
+        CHECK(!_iotdata_node_settings_join(buf, sizeof(buf), 3, NULL, 1), "the join refuses a NULL argv rather than reading through it");
+        CHECK(!_iotdata_node_settings_join(NULL, 16u, 3, (char **)(uintptr_t)1, 1), "and a NULL destination rather than writing to it");
+
+        /* THE NAME AND UNIT a field is shown with. printf's %s with NULL is undefined, and glibc's
+           habit of printing "(null)" is a courtesy, not a guarantee. */
+        g_out[0] = '\0';
+        g_out_len = 0;
+        _iotdata_node_settings_show_field(test_emit, NULL, 7u, 9u, NULL, false);
+        CHECK(!said("(null)"), "a field with no name does not print '(null)' for it");
+        CHECK(said("7"), "but still prints the value, which is the part that was asked for");
+
+        /* THE FIELD LOOKUP, which is pure and takes only the name. */
+        CHECK(_iotdata_node_settings_field(NULL) == -1, "an unnamed field matches nothing, which is what -1 means");
+        CHECK(_iotdata_node_settings_field("") == -1, "and neither does an empty name");
+
+        /* THE ATTACH takes two pointers and both are legitimately absent: no settings at all, and
+           settings that are not persisted. Both are configurations, not faults. */
+        iotdata_node_settings_console_attach(NULL, NULL);
+        g_out[0] = '\0';
+        g_out_len = 0;
+        iotdata_node_settings_console(test_emit, 1000u, 1, NULL);
+        CHECK(said("keeps no protocol settings"), "detached, the command says so rather than faulting");
+        iotdata_node_settings_console_attach(&settings, &state);
+    }
 
     datastore_close(&ds);
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILED");

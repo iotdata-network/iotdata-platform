@@ -2,7 +2,7 @@
 // test_node_content_ota.c - the OTA blob header: encode, decode, and every refusal.
 //
 // Two jobs here. The first is ordinary: build a header with the kvr writers, read it back with
-// iotdata_node_ota_parse, and walk iotdata_node_ota_check through each way it can say no.
+// iotdata_node_ota_decode, and walk iotdata_node_ota_check through each way it can say no.
 //
 // The second is the reason this test exists at all. The format has TWO implementations in TWO
 // languages -- this header decodes it, iotdata-platform/tools/ota-bundle encodes it -- and no device
@@ -89,7 +89,7 @@ static void test_roundtrip(void) {
     const size_t n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_DELTA, IOTDATA_NODE_OTA_CODEC_DEFLATE, 0u, true, "202610071014", 1u, 216688u);
     CHECK(n > 0, "built without overflow");
     iotdata_node_ota_header_t h;
-    CHECK(iotdata_node_ota_parse(buf, n, &h) == IOTDATA_NODE_OTA_OK, "parses");
+    CHECK(iotdata_node_ota_decode(buf, n, &h) == IOTDATA_NODE_OTA_OK, "parses");
     CHECK(strcmp(h.app, "relay") == 0, "app");
     CHECK(strcmp(h.semver, "0.9.9") == 0, "semver");
     CHECK(strcmp(h.stamp, "202610071014") == 0, "stamp");
@@ -103,7 +103,7 @@ static void test_roundtrip(void) {
     CHECK(h.payload_offset == n, "payload starts right after END");
 
     const size_t full = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 216688u);
-    CHECK(iotdata_node_ota_parse(buf, full, &h) == IOTDATA_NODE_OTA_OK, "a full image parses");
+    CHECK(iotdata_node_ota_decode(buf, full, &h) == IOTDATA_NODE_OTA_OK, "a full image parses");
     CHECK(!h.has_base_hash, "and carries no base hash");
     CHECK(full < n, "a full image's header is shorter than a delta's");
 }
@@ -112,18 +112,18 @@ static void test_framing_refusals(void) {
     printf("\nframing that is not ours, or not finished\n");
     iotdata_node_ota_header_t h;
     const uint8_t nope[] = { 'N', 'O', 'P', 'E', 0, 0 };
-    CHECK(iotdata_node_ota_parse(nope, sizeof(nope), &h) == IOTDATA_NODE_OTA_ERR_MAGIC, "wrong magic");
-    CHECK(iotdata_node_ota_parse(NULL, 99, &h) == IOTDATA_NODE_OTA_ERR_TRUNCATED, "no buffer");
+    CHECK(iotdata_node_ota_decode(nope, sizeof(nope), &h) == IOTDATA_NODE_OTA_ERR_MAGIC, "wrong magic");
+    CHECK(iotdata_node_ota_decode(NULL, 99, &h) == IOTDATA_NODE_OTA_ERR_TRUNCATED, "no buffer");
     const uint8_t stub[] = { 'I', 'O', 'T', 'A' };
-    CHECK(iotdata_node_ota_parse(stub, sizeof(stub), &h) == IOTDATA_NODE_OTA_ERR_TRUNCATED, "magic alone");
+    CHECK(iotdata_node_ota_decode(stub, sizeof(stub), &h) == IOTDATA_NODE_OTA_ERR_TRUNCATED, "magic alone");
 
     uint8_t buf[512];
     size_t n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 1024u);
     /* chop the END pair off: a reader must not treat running out of bytes as a finished header */
-    CHECK(iotdata_node_ota_parse(buf, n - 2u, &h) == IOTDATA_NODE_OTA_ERR_NO_END, "no END sentinel");
+    CHECK(iotdata_node_ota_decode(buf, n - 2u, &h) == IOTDATA_NODE_OTA_ERR_NO_END, "no END sentinel");
     /* END must carry a zero length -- that is what separates it from a stray pair */
     buf[n - 1u] = 4u;
-    CHECK(iotdata_node_ota_parse(buf, n, &h) == IOTDATA_NODE_OTA_ERR_NO_END, "END with a length is not an END");
+    CHECK(iotdata_node_ota_decode(buf, n, &h) == IOTDATA_NODE_OTA_ERR_NO_END, "END with a length is not an END");
 }
 
 static void test_unknown_keys_are_skipped(void) {
@@ -140,7 +140,7 @@ static void test_unknown_keys_are_skipped(void) {
     iotdata_kvr_add(&kv, IOTDATA_NODE_OTA_KEY_END, NULL, 0);
     const size_t n = IOTDATA_NODE_OTA_MAGIC_LEN + kv.len;
     iotdata_node_ota_header_t h;
-    CHECK(iotdata_node_ota_parse(buf, n, &h) == IOTDATA_NODE_OTA_OK, "parses past both unknown keys");
+    CHECK(iotdata_node_ota_decode(buf, n, &h) == IOTDATA_NODE_OTA_OK, "parses past both unknown keys");
     CHECK(strcmp(h.app, "relay") == 0, "a field before them still read");
     CHECK(h.output_size == 4096u, "a field after them still read");
 
@@ -151,7 +151,7 @@ static void test_unknown_keys_are_skipped(void) {
     iotdata_kvr_init(&kv, odd + IOTDATA_NODE_OTA_MAGIC_LEN, sizeof(odd) - IOTDATA_NODE_OTA_MAGIC_LEN);
     iotdata_kvr_add_u8(&kv, IOTDATA_NODE_OTA_KEY_OUTPUT_SIZE, 7u); /* u8 where u32 is expected */
     iotdata_kvr_add(&kv, IOTDATA_NODE_OTA_KEY_END, NULL, 0);
-    CHECK(iotdata_node_ota_parse(odd, IOTDATA_NODE_OTA_MAGIC_LEN + kv.len, &h) == IOTDATA_NODE_OTA_OK, "a mis-width value does not fail the parse");
+    CHECK(iotdata_node_ota_decode(odd, IOTDATA_NODE_OTA_MAGIC_LEN + kv.len, &h) == IOTDATA_NODE_OTA_OK, "a mis-width value does not fail the parse");
 }
 
 static void test_check_accepts(void) {
@@ -159,7 +159,7 @@ static void test_check_accepts(void) {
     uint8_t buf[512];
     iotdata_node_ota_header_t h;
     const size_t n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_DELTA, IOTDATA_NODE_OTA_CODEC_DEFLATE, 0u, true, "202610071014", 1u, 216688u);
-    (void)iotdata_node_ota_parse(buf, n, &h);
+    (void)iotdata_node_ota_decode(buf, n, &h);
     iotdata_node_ota_device_t d = a_relay_on_098();
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_OK, "the delta it was built for");
     d.base_hash = NULL; /* a device that cannot say what it runs is not blocked by that alone */
@@ -174,7 +174,7 @@ static void test_check_refusals(void) {
     uint8_t buf[512];
     iotdata_node_ota_header_t h;
     const size_t n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_DELTA, IOTDATA_NODE_OTA_CODEC_DEFLATE, 0u, true, "202610071014", 1u, 216688u);
-    (void)iotdata_node_ota_parse(buf, n, &h);
+    (void)iotdata_node_ota_decode(buf, n, &h);
 
     iotdata_node_ota_device_t d = a_relay_on_098();
     d.app = "sensor";
@@ -204,16 +204,16 @@ static void test_check_refusals(void) {
 
     /* a delta with no base at all is malformed, not merely incompatible */
     const size_t m = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_DELTA, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 216688u);
-    (void)iotdata_node_ota_parse(buf, m, &h);
+    (void)iotdata_node_ota_decode(buf, m, &h);
     d = a_relay_on_098();
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_ERR_NO_BASE, "a delta with no base hash");
 
     /* an unknown form or codec is refused rather than attempted */
     const size_t b = build(buf, sizeof(buf), 0x7Fu, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 4096u);
-    (void)iotdata_node_ota_parse(buf, b, &h);
+    (void)iotdata_node_ota_decode(buf, b, &h);
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_ERR_FORM, "an unknown form");
     const size_t c = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, 0x7Fu, 0u, false, "202610071014", 1u, 4096u);
-    (void)iotdata_node_ota_parse(buf, c, &h);
+    (void)iotdata_node_ota_decode(buf, c, &h);
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_ERR_CODEC, "an unknown codec");
 }
 
@@ -225,17 +225,17 @@ static void test_newness(void) {
     d.stamp = "202610081200"; /* we are running something NEWER than the offer */
 
     size_t n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 4096u);
-    (void)iotdata_node_ota_parse(buf, n, &h);
+    (void)iotdata_node_ota_decode(buf, n, &h);
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_ERR_OLDER, "older than ours, unflagged");
 
     n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, IOTDATA_NODE_OTA_FLAG_DOWNGRADE, false, "202610071014", 1u, 4096u);
-    (void)iotdata_node_ota_parse(buf, n, &h);
+    (void)iotdata_node_ota_decode(buf, n, &h);
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_OK, "older than ours, flagged as intended");
 
     /* the same stamp is not an upgrade either -- a rebuild at the same minute is not a new release */
     d.stamp = "202610071014";
     n = build(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 4096u);
-    (void)iotdata_node_ota_parse(buf, n, &h);
+    (void)iotdata_node_ota_decode(buf, n, &h);
     CHECK(iotdata_node_ota_check(&h, &d, 0u) == IOTDATA_NODE_OTA_ERR_OLDER, "the same stamp is not newer");
 
     /* fixed-width yyyymmddhhmm orders chronologically under strcmp, which is why it stays a string */
@@ -252,7 +252,7 @@ static void test_payload_size(void) {
     const size_t hdr = build_full(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_DEFLATE, 0u, false, "202610071014", 1u, 216688u, paylen, HASH_P);
     CHECK(hdr > 0, "built without overflow");
     iotdata_node_ota_header_t h;
-    CHECK(iotdata_node_ota_parse(buf, hdr, &h) == IOTDATA_NODE_OTA_OK, "parses");
+    CHECK(iotdata_node_ota_decode(buf, hdr, &h) == IOTDATA_NODE_OTA_OK, "parses");
     CHECK(h.has_payload_size && h.payload_size == paylen, "payload size survives the trip");
     CHECK(h.has_payload_hash && memcmp(h.payload_hash, HASH_P, IOTDATA_NODE_OTA_HASH_LEN) == 0, "payload hash survives the trip");
 
@@ -269,7 +269,7 @@ static void test_payload_size(void) {
     uint8_t old[512];
     const size_t oldn = build(old, sizeof(old), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_DEFLATE, 0u, false, "202610071014", 1u, 216688u);
     iotdata_node_ota_header_t ho;
-    CHECK(iotdata_node_ota_parse(old, oldn, &ho) == IOTDATA_NODE_OTA_OK, "an older bundler's blob still parses");
+    CHECK(iotdata_node_ota_decode(old, oldn, &ho) == IOTDATA_NODE_OTA_OK, "an older bundler's blob still parses");
     CHECK(!ho.has_payload_size && !ho.has_payload_hash, "and claims nothing about its payload");
     CHECK(iotdata_node_ota_check(&ho, &d, 17u) == IOTDATA_NODE_OTA_OK, "so a nonsense length does not refuse it");
 
@@ -292,7 +292,7 @@ static void test_payload_hash(void) {
     uint8_t buf[512];
     const size_t hdr = build_full(buf, sizeof(buf), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 1024u, 64u, HASH_P);
     iotdata_node_ota_header_t h;
-    CHECK(iotdata_node_ota_parse(buf, hdr, &h) == IOTDATA_NODE_OTA_OK, "parses");
+    CHECK(iotdata_node_ota_decode(buf, hdr, &h) == IOTDATA_NODE_OTA_OK, "parses");
 
     CHECK(iotdata_node_ota_payload_hash_check(&h, HASH_P, IOTDATA_NODE_OTA_HASH_LEN) == IOTDATA_NODE_OTA_OK, "the digest the header names");
     uint8_t wrong[IOTDATA_NODE_OTA_HASH_LEN];
@@ -307,7 +307,7 @@ static void test_payload_hash(void) {
     uint8_t old[512];
     const size_t oldn = build(old, sizeof(old), IOTDATA_NODE_OTA_FORM_FULL, IOTDATA_NODE_OTA_CODEC_NONE, 0u, false, "202610071014", 1u, 1024u);
     iotdata_node_ota_header_t ho;
-    CHECK(iotdata_node_ota_parse(old, oldn, &ho) == IOTDATA_NODE_OTA_OK, "an older blob parses");
+    CHECK(iotdata_node_ota_decode(old, oldn, &ho) == IOTDATA_NODE_OTA_OK, "an older blob parses");
     CHECK(iotdata_node_ota_payload_hash_check(&ho, NULL, 0u) == IOTDATA_NODE_OTA_OK, "and claims no hash, so nothing to fail");
     CHECK(!ho.has_payload_hash, "which a caller can see for itself and refuse on if it wants to");
 }

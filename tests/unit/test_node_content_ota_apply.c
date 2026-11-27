@@ -515,7 +515,7 @@ static bool iotdata_node_ota_check_passes(const uint32_t id, const iotdata_node_
     if (iotdata_node_content_read(&g_store, id, 0u, peek, want) != (int)want)
         return false;
     iotdata_node_ota_header_t h;
-    if (iotdata_node_ota_parse(peek, (size_t)want, &h) != IOTDATA_NODE_OTA_OK)
+    if (iotdata_node_ota_decode(peek, (size_t)want, &h) != IOTDATA_NODE_OTA_OK)
         return false;
     return iotdata_node_ota_check(&h, dev, (size_t)total) == IOTDATA_NODE_OTA_OK;
 }

@@ -31,6 +31,11 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+#include <assert.h>
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 #ifndef IOTDATA_NODE_STATE_BLOCKS_MAX
 #define IOTDATA_NODE_STATE_BLOCKS_MAX 8
 #endif
@@ -85,9 +90,10 @@ typedef struct {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_state_init(iotdata_node_state_t *const s, datastore_t *const ds, const char *const key) {
+    assert(s);
     *s = (iotdata_node_state_t){ 0 };
     s->ds = ds;
-    s->key = (key != NULL) ? key : IOTDATA_NODE_STATE_KEY;
+    s->key = key ? key : IOTDATA_NODE_STATE_KEY;
     s->save_ms = IOTDATA_NODE_STATE_SAVE_MS;
 }
 
@@ -96,20 +102,23 @@ static inline void iotdata_node_state_init(iotdata_node_state_t *const s, datast
 
 /* Register a block, which must happen BEFORE iotdata_node_state_load() */
 static inline bool iotdata_node_state_insert(iotdata_node_state_t *const s, const uint32_t tag, const uint16_t version, void *const data, const size_t size, const void *const defaults) {
-    if (s == NULL || data == NULL || size == 0 || size > IOTDATA_NODE_STATE_BYTES_MAX || s->count >= IOTDATA_NODE_STATE_BLOCKS_MAX || s->loaded)
-        return false;
-    for (uint8_t i = 0; i < s->count; i++)
-        if (s->block[i].tag == tag)
-            return false; /* a duplicate tag would make the restore ambiguous */
-    s->block[s->count++] = (iotdata_node_state_block_t){ .tag = tag, .version = version, .data = data, .size = (uint16_t)size, .defaults = defaults, .restored = false };
-    return true;
+    assert(s);
+    if (data && size > 0 && size <= IOTDATA_NODE_STATE_BYTES_MAX && s->count < IOTDATA_NODE_STATE_BLOCKS_MAX && !s->loaded) {
+        for (uint8_t i = 0; i < s->count; i++)
+            if (s->block[i].tag == tag)
+                return false; /* a duplicate tag would make the restore ambiguous */
+        s->block[s->count++] = (iotdata_node_state_block_t){ .tag = tag, .version = version, .data = data, .size = (uint16_t)size, .defaults = defaults, .restored = false };
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void _iotdata_node_state_default(iotdata_node_state_block_t *const b) {
-    if (b->defaults != NULL)
+    assert(b);
+    if (b->defaults)
         memcpy(b->data, b->defaults, b->size);
     else
         memset(b->data, 0, b->size);
@@ -120,39 +129,40 @@ static inline void _iotdata_node_state_default(iotdata_node_state_block_t *const
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_state_load(iotdata_node_state_t *const s) {
+    assert(s);
     s->loaded = true;
     for (uint8_t i = 0; i < s->count; i++)
         _iotdata_node_state_default(&s->block[i]);
-    if (s->ds == NULL)
-        return false;
-    uint8_t *const buf = s->_buffer;
-    const size_t buflen = sizeof(s->_buffer);
-    size_t len = 0;
-    if (datastore_read(s->ds, s->key, buf, buflen, &len) || len < 8u) {
-        if (((uint32_t)buf[0] << 24 | (uint32_t)buf[1] << 16 | (uint32_t)buf[2] << 8 | buf[3]) == IOTDATA_NODE_STATE_MAGIC && buf[4] == IOTDATA_NODE_STATE_VERSION) {
-            size_t at = 8;
-            while (at + 8u <= len) {
-                const uint32_t tag = (uint32_t)buf[at] << 24 | (uint32_t)buf[at + 1] << 16 | (uint32_t)buf[at + 2] << 8 | buf[at + 3];
-                const uint16_t version = (uint16_t)((uint16_t)buf[at + 4] << 8 | buf[at + 5]);
-                const uint16_t size = (uint16_t)((uint16_t)buf[at + 6] << 8 | buf[at + 7]);
-                at += 8u;
-                if (at + size > len)
-                    break; /* truncated image: what has been read stands, the rest defaults */
-                for (uint8_t i = 0; i < s->count; i++) {
-                    iotdata_node_state_block_t *const b = &s->block[i];
-                    if (b->tag == tag && b->version == version && b->size == size) {
-                        memcpy(b->data, &buf[at], size);
-                        b->restored = true;
-                        s->stat_restored++;
-                        break;
+    if (s->ds) {
+        uint8_t *const buf = s->_buffer;
+        const size_t buflen = sizeof(s->_buffer);
+        size_t len = 0;
+        if (datastore_read(s->ds, s->key, buf, buflen, &len) || len < 8u) {
+            if (((uint32_t)buf[0] << 24 | (uint32_t)buf[1] << 16 | (uint32_t)buf[2] << 8 | buf[3]) == IOTDATA_NODE_STATE_MAGIC && buf[4] == IOTDATA_NODE_STATE_VERSION) {
+                size_t at = 8;
+                while (at + 8u <= len) {
+                    const uint32_t tag = (uint32_t)buf[at] << 24 | (uint32_t)buf[at + 1] << 16 | (uint32_t)buf[at + 2] << 8 | buf[at + 3];
+                    const uint16_t version = (uint16_t)((uint16_t)buf[at + 4] << 8 | buf[at + 5]);
+                    const uint16_t size = (uint16_t)((uint16_t)buf[at + 6] << 8 | buf[at + 7]);
+                    at += 8u;
+                    if (at + size > len)
+                        break; /* truncated image: what has been read stands, the rest defaults */
+                    for (uint8_t i = 0; i < s->count; i++) {
+                        iotdata_node_state_block_t *const b = &s->block[i];
+                        if (b->tag == tag && b->version == version && b->size == size) {
+                            memcpy(b->data, &buf[at], size);
+                            b->restored = true;
+                            s->stat_restored++;
+                            break;
+                        }
                     }
+                    at += size;
                 }
-                at += size;
+                for (uint8_t i = 0; i < s->count; i++)
+                    if (!s->block[i].restored)
+                        s->stat_defaulted++;
+                return s->stat_restored > 0;
             }
-            for (uint8_t i = 0; i < s->count; i++)
-                if (!s->block[i].restored)
-                    s->stat_defaulted++;
-            return s->stat_restored > 0;
         }
     }
     return false;
@@ -162,64 +172,65 @@ static inline bool iotdata_node_state_load(iotdata_node_state_t *const s) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_state_flush(iotdata_node_state_t *const s) {
-    if (s == NULL || s->ds == NULL)
-        return false;
-    uint8_t *const buf = s->_buffer;
-    const size_t buflen = sizeof(s->_buffer);
-    buf[0] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 24);
-    buf[1] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 16);
-    buf[2] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 8);
-    buf[3] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC & 0xFFu);
-    buf[4] = (uint8_t)IOTDATA_NODE_STATE_VERSION;
-    buf[5] = s->count;
-    buf[6] = buf[7] = 0;
-    size_t at = 8;
-    for (uint8_t i = 0; i < s->count; i++) {
-        const iotdata_node_state_block_t *const b = &s->block[i];
-        if (at + 8u + b->size > buflen) {
-            s->stat_failed++;
-            return false; /* the image does not fit: refuse rather than write a partial one */
+    assert(s);
+    if (s->ds) {
+        uint8_t *const buf = s->_buffer;
+        const size_t buflen = sizeof(s->_buffer);
+        buf[0] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 24);
+        buf[1] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 16);
+        buf[2] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC >> 8);
+        buf[3] = (uint8_t)(IOTDATA_NODE_STATE_MAGIC & 0xFFu);
+        buf[4] = (uint8_t)IOTDATA_NODE_STATE_VERSION;
+        buf[5] = s->count;
+        buf[6] = buf[7] = 0;
+        size_t at = 8;
+        for (uint8_t i = 0; i < s->count; i++) {
+            const iotdata_node_state_block_t *const b = &s->block[i];
+            if (at + 8u + b->size > buflen) {
+                s->stat_failed++;
+                return false; /* the image does not fit: refuse rather than write a partial one */
+            }
+            buf[at] = (uint8_t)(b->tag >> 24);
+            buf[at + 1] = (uint8_t)(b->tag >> 16);
+            buf[at + 2] = (uint8_t)(b->tag >> 8);
+            buf[at + 3] = (uint8_t)(b->tag & 0xFFu);
+            buf[at + 4] = (uint8_t)(b->version >> 8);
+            buf[at + 5] = (uint8_t)(b->version & 0xFFu);
+            buf[at + 6] = (uint8_t)(b->size >> 8);
+            buf[at + 7] = (uint8_t)(b->size & 0xFFu);
+            at += 8u;
+            memcpy(&buf[at], b->data, b->size);
+            at += b->size;
         }
-        buf[at] = (uint8_t)(b->tag >> 24);
-        buf[at + 1] = (uint8_t)(b->tag >> 16);
-        buf[at + 2] = (uint8_t)(b->tag >> 8);
-        buf[at + 3] = (uint8_t)(b->tag & 0xFFu);
-        buf[at + 4] = (uint8_t)(b->version >> 8);
-        buf[at + 5] = (uint8_t)(b->version & 0xFFu);
-        buf[at + 6] = (uint8_t)(b->size >> 8);
-        buf[at + 7] = (uint8_t)(b->size & 0xFFu);
-        at += 8u;
-        memcpy(&buf[at], b->data, b->size);
-        at += b->size;
+        if (datastore_write(s->ds, s->key, buf, at)) {
+            s->dirty = false;
+            s->stat_saved++;
+            return true;
+        } else
+            s->stat_failed++;
     }
-    if (datastore_write(s->ds, s->key, buf, at)) {
-        s->dirty = false;
-        s->stat_saved++;
-        return true;
-    } else {
-        s->stat_failed++;
-        return false;
-    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_state_touch(iotdata_node_state_t *const s) {
-    if (s != NULL)
-        s->dirty = true;
+    assert(s);
+    s->dirty = true;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_state_tick(iotdata_node_state_t *const s, const uint32_t now_ms) {
-    if (s == NULL || !s->dirty)
-        return false;
-    if (s->save_last_ms != 0u && (uint32_t)(now_ms - s->save_last_ms) < s->save_ms)
-        return false;
-    s->save_last_ms = now_ms;
-    return iotdata_node_state_flush(s);
+    assert(s);
+    if (s->dirty)
+        if (s->save_last_ms == 0u || (uint32_t)(now_ms - s->save_last_ms) >= s->save_ms) {
+            s->save_last_ms = now_ms;
+            return iotdata_node_state_flush(s);
+        }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -244,8 +255,7 @@ static inline bool iotdata_node_state_tick(iotdata_node_state_t *const s, const 
 /* The serialised image this store would write: the header, plus each block and its record header.
    The same arithmetic flush() walks, which is why it is written once and used by both. */
 static inline size_t iotdata_node_state_bytes(const iotdata_node_state_t *const s) {
-    if (s == NULL)
-        return 0u;
+    assert(s);
     size_t at = 8u;
     for (uint8_t i = 0; i < s->count; i++)
         at += 8u + (size_t)s->block[i].size;
@@ -253,6 +263,7 @@ static inline size_t iotdata_node_state_bytes(const iotdata_node_state_t *const 
 }
 
 static inline bool iotdata_node_state_fits(const iotdata_node_state_t *const s) {
+    assert(s);
     return iotdata_node_state_bytes(s) <= (size_t)IOTDATA_NODE_STATE_BYTES_MAX;
 }
 
@@ -260,16 +271,15 @@ static inline bool iotdata_node_state_fits(const iotdata_node_state_t *const s) 
    refused writes and says the image did not fit; it is called out in words because a number nobody
    reads is how this went unnoticed in the first place. */
 static inline const char *iotdata_node_state_str(const iotdata_node_state_t *const s, char *const buf, const size_t size) {
-    if (buf == NULL || size == 0u)
-        return "";
-    if (s == NULL) {
+    assert(s);
+    if (buf && size > 0) {
         buf[0] = '\0';
+        snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
+                 (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
+                 iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
         return buf;
     }
-    (void)snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
-                   (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
-                   iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
-    return buf;
+    return "";
 }
 
 #define IOTDATA_NODE_STATE_STR_MAX 128

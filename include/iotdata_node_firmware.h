@@ -4,45 +4,24 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 //
-// iotdata_node_firmware.h - the RUNNING firmware image: which slot it came out of, what the bootloader
-// thinks of it, and the probation that turns a freshly-flashed image into a trusted one.
+// iotdata_node_firmware.h - the PROBATION an image serves, and what the protocol is told about it.
 //
 // Not content, and not the OTA blob format. iotdata_node_content_ota.h describes the bytes an update
-// ARRIVES as; this describes the slot an image RUNS from. They meet only at the moment a blob is
-// written, and keeping them apart is what lets this file exist before any of the content work does.
+// ARRIVES as; this describes the judging of the image that RESULTED. They meet only at the moment a
+// blob is written, and keeping them apart is what lets this file exist before any of the content
+// work does.
 //
-// -----------------------------------------------------------------------------------------------------------------------------------------
-// WHAT ROLLBACK ACTUALLY IS, AND THE OBLIGATION IT CREATES
+// AND NOT THE SLOT ITSELF. "Which partition am I running from, what did the bootloader record about
+// it, and is there anywhere to fall back to" are answerable only per platform, so they live in
+// device/d_firmware_<platform>.h and this header never learns which one answered. What is left here
+// is the part that is the same everywhere: a clock, a retry, and the translation into the wire's
+// own vocabulary.
 //
-// With CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE the bootloader boots a newly-selected image in state
-// PENDING_VERIFY and watches it. If that image reboots without having confirmed itself, the
-// bootloader marks it ABORTED and boots the previous one instead. That is the whole safety net, and
-// it is also a loaded gun: AN APP THAT NEVER CONFIRMS ITSELF ROLLS BACK ON EVERY OTA, for ever,
-// and the symptom is an update that appears to work and is gone after the next restart.
-//
-// So the config option and iotdata_node_firmware_tick() are a matched pair. Enabling the first without
-// calling the second is strictly worse than having neither.
-//
-// A CABLE FLASH IS NOT ON PROBATION, and that is correct rather than a gap. esptool writes
-// ota_data_initial.bin, which is 8 KB of 0xFF, so on the next boot the BOOTLOADER finds otadata in
-// its initial state and writes the selection itself -- set_actual_ota_seq() in
-// bootloader_utility.c, which commits ota_seq = slot + 1 and ota_state = ESP_OTA_IMG_VALID. So the
-// running image reports `valid` from its first boot and is never pending. Probation exists to judge
-// an image that arrived by itself; one that arrived on the end of a cable has already been judged by
-// the person holding it. (Observed, not assumed: a freshly flashed C3 reads back
-// otadata[0] seq=1 state=2.)
-//
-// WHICH IS ALSO WHY A PROBATION TEST NEEDS NO OTA. Writing an app into the other slot and committing
-// an otadata entry with ota_state = ESP_OTA_IMG_NEW is precisely what esp_ota_set_boot_partition()
-// does; the bootloader turns NEW into PENDING_VERIFY and boots it (bootloader_utility.c, under
-// CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE). Both halves -- confirm, and roll back -- are then testable
-// with one build and a cable.
-//
-// ANTI-ROLLBACK IS DELIBERATELY NOT ENABLED. CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK burns a secure
-// version into eFuse, which is irreversible per device and would make a downgrade physically
-// impossible -- including the deliberate downgrade to a known-good build that is the recovery path
-// when a release turns out to be bad. The protection it offers is against an attacker replaying an
-// old signed image, which is a threat this system does not yet have the signing to care about.
+// THE APPLICATION NAMES THE PROVIDER. Nothing here includes a d_ header -- an app's include list is
+// the honest manifest of what is in its build, and a node header that reached down and pulled one
+// in would make that list a lie. A build that names no provider still compiles, and answers "not a
+// slotted platform" throughout: WHICH IS ALSO WHAT A FORGOTTEN INCLUDE LOOKS LIKE, so check the
+// app's list before believing it.
 //
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // WHY CONFIRMATION IS A TICK AND NOT THE END OF INITIALISATION
@@ -66,19 +45,24 @@
 // a fault takes to show rather than a site preference, and a row an operator could set to zero would
 // quietly disarm the only protection an unattended node has.
 //
+// AND THE OBLIGATION RUNS THE OTHER WAY TOO: a platform that enables bootloader rollback and never
+// reaches tick() rolls back on every OTA, for ever. See WHAT ROLLBACK ACTUALLY IS in
+// device/d_firmware_esp32.h, where that option is turned on.
+//
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#if defined(ESP_PLATFORM)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#include "esp_ota_ops.h"
-#include "esp_partition.h"
-#pragma GCC diagnostic pop
-#endif
+#include <assert.h>
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
 #ifndef IOTDATA_NODE_FIRMWARE_VALIDATE_S
 #define IOTDATA_NODE_FIRMWARE_VALIDATE_S 60u /* of the main loop running, not of being powered */
+#endif
+
+#ifndef IOTDATA_NODE_FIRMWARE_STR_MAX
+#define IOTDATA_NODE_FIRMWARE_STR_MAX 160
 #endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -90,97 +74,81 @@ typedef enum {
 } iotdata_node_firmware_event_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// THE SEAM. Four private shims, and the only part of this file that varies: everything below them is
+// written once. A provider absent is not an error -- see THE APPLICATION NAMES THE PROVIDER above.
 
-#if defined(ESP_PLATFORM)
+#if defined(D_FIRMWARE_PROVIDED)
+
+#if !defined(D_FIRMWARE_SLOTTED)
+#error "a d_firmware provider must say whether the platform has slots: see device/d_firmware.h"
+#endif
+
+static inline bool _iotdata_node_firmware_pending(void) {
+    d_firmware_state_t state = D_FIRMWARE_STATE_UNKNOWN;
+    return firmware_slot(NULL, &state) && state == D_FIRMWARE_STATE_PENDING;
+}
+static inline bool _iotdata_node_firmware_confirm(void) {
+    return firmware_confirm();
+}
+static inline bool _iotdata_node_firmware_can_rollback(void) {
+    return firmware_rollback_possible();
+}
+static inline bool _iotdata_node_firmware_do_rollback(void) {
+    return firmware_rollback();
+}
+
+#else /* no provider: every answer is "there is no slot here", which is a real answer */
+
+#define D_FIRMWARE_SLOTTED 0
+
+static inline bool _iotdata_node_firmware_pending(void) {
+    return false;
+}
+static inline bool _iotdata_node_firmware_confirm(void) {
+    return false;
+}
+static inline bool _iotdata_node_firmware_can_rollback(void) {
+    return false;
+}
+static inline bool _iotdata_node_firmware_do_rollback(void) {
+    return false;
+}
+
+#endif
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE PROBATION CLOCK. Platform-free, and the whole reason this file still exists.
+//
+// SINGLE TRANSLATION UNIT: these two are file-static, so begin() and tick() must be called from the
+// same .c. Every application includes this through iotdata_node_platform.h in exactly one place,
+// which is why that holds -- but it is a property of the build and not of the code, so it is said
+// out loud here rather than left to be discovered.
 
 static uint32_t _iotdata_node_firmware_began_ms = 0u;
-static bool _iotdata_node_firmware_probation = false; /* PENDING_VERIFY, and not yet confirmed by us */
-
-static inline const char *iotdata_node_firmware_state_name(const esp_ota_img_states_t s) {
-    switch (s) {
-    case ESP_OTA_IMG_NEW:
-        return "new";
-    case ESP_OTA_IMG_PENDING_VERIFY:
-        return "pending-verify";
-    case ESP_OTA_IMG_VALID:
-        return "valid";
-    case ESP_OTA_IMG_INVALID:
-        return "invalid";
-    case ESP_OTA_IMG_ABORTED:
-        return "aborted";
-    case ESP_OTA_IMG_UNDEFINED:
-        return "undefined";
-    default:
-        break; /* -Wswitch-default: covered above, but the enum is the bootloader's, not ours */
-    }
-    return "?";
-}
+static bool _iotdata_node_firmware_probation = false; /* PENDING, and not yet confirmed by us */
 
 /* Whether this boot is being judged. False after a cable flash, and false once confirmed. */
 static inline bool iotdata_node_firmware_on_probation(void) {
     return _iotdata_node_firmware_probation;
 }
 
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-static inline bool iotdata_node_firmware_image_status(uint8_t *const out) {
-    const esp_partition_t *const running = esp_ota_get_running_partition();
-    if (out == NULL || running == NULL)
-        return false;
-    uint8_t slot = IOTDATA_NODE_STATUS_IMAGE_SLOT_UNKNOWN;
-    if (running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY)
-        slot = IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY;
-    else if (running->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_0 && (unsigned)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0) < 14u)
-        slot = (uint8_t)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0);
-    uint8_t state = IOTDATA_NODE_STATUS_IMAGE_STATE_UNKNOWN;
-    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
-    if (esp_ota_get_state_partition(running, &st) == ESP_OK)
-        switch (st) {
-        case ESP_OTA_IMG_NEW:
-            state = IOTDATA_NODE_STATUS_IMAGE_STATE_NEW;
-            break;
-        case ESP_OTA_IMG_PENDING_VERIFY:
-            state = IOTDATA_NODE_STATUS_IMAGE_STATE_PENDING;
-            break;
-        case ESP_OTA_IMG_VALID:
-            state = IOTDATA_NODE_STATUS_IMAGE_STATE_VALID;
-            break;
-        case ESP_OTA_IMG_INVALID:
-            state = IOTDATA_NODE_STATUS_IMAGE_STATE_INVALID;
-            break;
-        case ESP_OTA_IMG_ABORTED:
-            state = IOTDATA_NODE_STATUS_IMAGE_STATE_ABORTED;
-            break;
-        case ESP_OTA_IMG_UNDEFINED:
-            break; /* a cable-flashed factory image: no OTA state, which is not a fault */
-        default:
-            break; /* -Wswitch-default: the enum is the bootloader's, not ours */
-        }
-    *out = IOTDATA_NODE_STATUS_IMAGE_PACK(slot, state);
-    return true;
-}
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
 /* Call once the application considers itself up -- after the hardware it cannot work without has
-   started. Reads the state rather than assuming it: a cable flash has none, an OTA has
-   PENDING_VERIFY, and a slot that has already been confirmed has VALID. */
+   started. Reads the state rather than assuming it, and re-reads it on every call: a cable flash has
+   none, an OTA has PENDING, and a slot that has already been confirmed has VALID. */
 static inline void iotdata_node_firmware_begin(const uint32_t now_ms) {
     _iotdata_node_firmware_began_ms = now_ms;
-    _iotdata_node_firmware_probation = false;
-    const esp_partition_t *const running = esp_ota_get_running_partition();
-    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-    if (running != NULL && esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY)
-        _iotdata_node_firmware_probation = true;
+    _iotdata_node_firmware_probation = _iotdata_node_firmware_pending();
 }
 
-/* Every loop pass. Does nothing at all unless this boot is on probation. */
+/* Every loop pass. Does nothing at all unless this boot is on probation.
+   THE SUBTRACTION IS DELIBERATELY UNSIGNED and done before the comparison, so a now_ms that has
+   wrapped past 2^32 still measures the elapsed period correctly. */
 static inline iotdata_node_firmware_event_t iotdata_node_firmware_tick(const uint32_t now_ms) {
     if (!_iotdata_node_firmware_probation)
         return IOTDATA_NODE_FIRMWARE_EVENT_NONE;
-    if ((now_ms - _iotdata_node_firmware_began_ms) < (uint32_t)IOTDATA_NODE_FIRMWARE_VALIDATE_S * 1000u)
+    if ((uint32_t)(now_ms - _iotdata_node_firmware_began_ms) < (uint32_t)IOTDATA_NODE_FIRMWARE_VALIDATE_S * 1000u)
         return IOTDATA_NODE_FIRMWARE_EVENT_NONE;
-    if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    if (_iotdata_node_firmware_confirm()) {
         _iotdata_node_firmware_probation = false;
         return IOTDATA_NODE_FIRMWARE_EVENT_CONFIRMED;
     }
@@ -190,92 +158,123 @@ static inline iotdata_node_firmware_event_t iotdata_node_firmware_tick(const uin
     return IOTDATA_NODE_FIRMWARE_EVENT_CONFIRM_FAILED;
 }
 
-/* Give up on the running image and return to the previous one, now. Refuses on its own when there is
-   nothing valid to go back to -- which is the case on a board that has only ever been cable-flashed
-   -- so it cannot be used to reboot into a hole. Does not return when it succeeds. */
-/* IS THERE ANYWHERE TO GO, asked separately so a caller can do its own tidying up BEFORE the point
-   of no return. esp_ota_mark_app_invalid_rollback_and_reboot() does not return when it works, so
-   anything that must be written down first has to be written down before it is called -- and
-   writing it down before knowing the rollback is even possible would leave a refused command with
-   side effects. */
+/* Give up on the running image and return to the previous one, now. ASKED IN TWO PARTS so a caller
+   can do its own tidying up BEFORE the point of no return -- the second does not return when it
+   succeeds, so anything that must be written down has to be written down first, and writing it down
+   before knowing the rollback is even possible would leave a refused command with side effects. */
 static inline bool iotdata_node_firmware_rollback_possible(void) {
-    return esp_ota_check_rollback_is_possible();
+    return _iotdata_node_firmware_can_rollback();
 }
 
 static inline bool iotdata_node_firmware_rollback(void) {
-    return esp_ota_mark_app_invalid_rollback_and_reboot() == ESP_OK;
+    return _iotdata_node_firmware_do_rollback();
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// THE WIRE'S VOCABULARY. The device layer answers in its own terms and this maps them, once.
 
-/* One line for the boot banner and for an operator: where we are running from, what the bootloader
-   thinks of it, and WHAT WE WOULD FALL BACK TO -- which is the part that cannot be inferred, and the
-   part that says whether the safety net is actually strung.
+#if D_FIRMWARE_SLOTTED
 
-   PROBATION IS READ FROM THE STATE, not from our own flag, so this is printable BEFORE begin() has
-   run -- which is where a boot banner wants it. It also reports what the bootloader decided rather
-   than what we noticed, and it clears by itself once the mark lands and the state turns VALID. */
-static inline const char *iotdata_node_firmware_str(char *const buf, const size_t size) {
-    if (buf == NULL || size == 0u)
-        return "";
-    const esp_partition_t *const running = esp_ota_get_running_partition();
-    if (running) {
-        esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
-        const bool stated = (esp_ota_get_state_partition(running, &state) == ESP_OK);
-        /* The other slot. "next update" is the one an OTA would be written to, which is by definition
-        the one a rollback would come back from. Empty is the honest answer on a fresh board and the
-        reason `reset firmware` refuses there. */
-        char other[64] = "none";
-        const esp_partition_t *const next = esp_ota_get_next_update_partition(NULL);
-        if (next != NULL) {
-            esp_app_desc_t desc;
-            if (esp_ota_get_partition_description(next, &desc) == ESP_OK)
-                (void)snprintf(other, sizeof(other), "%s (%.16s %.14s)", next->label, desc.project_name, desc.version); /* 64 bytes: the widest is 51 */
-            else
-                (void)snprintf(other, sizeof(other), "%s (empty)", next->label);
-        }
-        return snprintf_inline(buf, size, "slot=%s at 0x%06" PRIx32 " %" PRIu32 "K state=%s%s, fallback=%s", running->label, (uint32_t)running->address, (uint32_t)(running->size / 1024u),
-                               stated ? iotdata_node_firmware_state_name(state) : "none", (stated && state == ESP_OTA_IMG_PENDING_VERIFY) ? " ON PROBATION" : "", other);
-    } else
-        return snprintf_inline(buf, size, "slot=unknown");
+/* AN EXPLICIT SWITCH AND NOT A CAST, although the two enumerations could have been numbered to make
+   one work: a renumber on either side would then silently re-label an operator's image, and a
+   missing case here is a build error instead. */
+static inline uint8_t _iotdata_node_firmware_state_wire(const d_firmware_state_t state) {
+    switch (state) {
+    case D_FIRMWARE_STATE_VALID:
+        return IOTDATA_NODE_STATUS_IMAGE_STATE_VALID;
+    case D_FIRMWARE_STATE_PENDING:
+        return IOTDATA_NODE_STATUS_IMAGE_STATE_PENDING;
+    case D_FIRMWARE_STATE_NEW:
+        return IOTDATA_NODE_STATUS_IMAGE_STATE_NEW;
+    case D_FIRMWARE_STATE_INVALID:
+        return IOTDATA_NODE_STATUS_IMAGE_STATE_INVALID;
+    case D_FIRMWARE_STATE_ABORTED:
+        return IOTDATA_NODE_STATUS_IMAGE_STATE_ABORTED;
+    case D_FIRMWARE_STATE_UNKNOWN:
+        break;
+    default:
+        break; /* -Wswitch-default: covered above, and a wider device enum must not pack as a state */
+    }
+    return IOTDATA_NODE_STATUS_IMAGE_STATE_UNKNOWN;
 }
 
-#ifndef IOTDATA_NODE_FIRMWARE_STR_MAX
-#define IOTDATA_NODE_FIRMWARE_STR_MAX 160
-#endif
+/* THE SLOT FIELD IS FOUR BITS WIDE and two of its sixteen values are taken by FACTORY and UNKNOWN,
+   so only slots 0..13 can be said at all. THE CLAMP BELONGS HERE rather than in the platform: it is
+   the protocol that is narrow, not the hardware, and a platform that booted slot 14 should report
+   14 and be told it cannot be expressed -- not quietly report something else. */
+static inline uint8_t _iotdata_node_firmware_slot_wire(const uint8_t slot) {
+    if (slot == D_FIRMWARE_SLOT_FACTORY)
+        return IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY;
+    if (slot < IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY)
+        return slot;
+    return IOTDATA_NODE_STATUS_IMAGE_SLOT_UNKNOWN;
+}
 
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-#else /* !ESP_PLATFORM -- a host build has one image and no slots, so every call is inert */
-
-#ifndef IOTDATA_NODE_FIRMWARE_STR_MAX
-#define IOTDATA_NODE_FIRMWARE_STR_MAX 160
-#endif
-
-static inline bool iotdata_node_firmware_on_probation(void) {
+static inline bool iotdata_node_firmware_image_status(uint8_t *const out) {
+    uint8_t slot = D_FIRMWARE_SLOT_UNKNOWN;
+    d_firmware_state_t state = D_FIRMWARE_STATE_UNKNOWN;
+    if (out && firmware_slot(&slot, &state)) {
+        *out = IOTDATA_NODE_STATUS_IMAGE_PACK(_iotdata_node_firmware_slot_wire(slot), _iotdata_node_firmware_state_wire(state));
+        return true;
+    }
     return false;
 }
+
+#else
+
 static inline bool iotdata_node_firmware_image_status(__attribute__((unused)) uint8_t *const out) {
     return false;
 }
-static inline void iotdata_node_firmware_begin(__attribute__((unused)) const uint32_t now_ms) {
-}
-static inline iotdata_node_firmware_event_t iotdata_node_firmware_tick(__attribute__((unused)) const uint32_t now_ms) {
-    return IOTDATA_NODE_FIRMWARE_EVENT_NONE;
-}
-static inline bool iotdata_node_firmware_rollback_possible(void) {
-    return false;
-}
-static inline bool iotdata_node_firmware_rollback(void) {
-    return false;
-}
+
+#endif
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE WORDING. One line for the boot banner and for an operator: where we are running from, what the
+// bootloader thinks of it, and WHAT WE WOULD FALL BACK TO -- which is the part that cannot be
+// inferred, and the part that says whether the safety net is actually strung.
+//
+// PROBATION IS READ FROM THE STATE, not from our own flag, so this is printable BEFORE begin() has
+// run -- which is where a boot banner wants it. It also reports what the bootloader decided rather
+// than what we noticed, and it clears by itself once the mark lands and the state turns VALID.
+//
+// AND THE WORDS ARE CHOSEN HERE, not below the seam, because four applications would otherwise each
+// invent their own. The device layer reports which of the three fallback cases it found; naming them
+// "none" and "(empty)" is this layer's business.
+
+#if D_FIRMWARE_SLOTTED
+
 static inline const char *iotdata_node_firmware_str(char *const buf, const size_t size) {
-    if (buf == NULL || size == 0u)
-        return "";
-    return snprintf_inline(buf, size, "slot=n/a (not a slotted platform)");
+    if (buf && size > 0) {
+        d_firmware_image_t img;
+        if (!firmware_image(&img))
+            return snprintf_inline(buf, size, "slot=unknown");
+        /* 64 BYTES: the widest is 54 -- a 19-character label, " (", 16 of the project, a space, 14 of
+        the version, ")" and the terminator. THE TRUNCATION TO 16 AND 14 IS DELIBERATE and is this
+        layer's call: the device reports the platform's full fields and a banner line gets as much of
+        them as a banner line can afford. */
+        char other[64];
+        if (!img.fallback_present)
+            (void)snprintf(other, sizeof(other), "none");
+        else if (!img.fallback_described)
+            (void)snprintf(other, sizeof(other), "%s (empty)", img.fallback_label);
+        else
+            (void)snprintf(other, sizeof(other), "%s (%.16s %.14s)", img.fallback_label, img.fallback_project, img.fallback_version);
+        const uint8_t state = _iotdata_node_firmware_state_wire(img.state);
+        return snprintf_inline(buf, size, "slot=%s at 0x%06" PRIx32 " %" PRIu32 "K state=%s%s, fallback=%s", img.label[0] != '\0' ? img.label : "?", img.address, img.size_bytes / 1024u,
+                               img.state == D_FIRMWARE_STATE_UNKNOWN ? "none" : iotdata_node_tlv_status_image_state_str(state), img.state == D_FIRMWARE_STATE_PENDING ? " ON PROBATION" : "", other);
+    }
+    return "";
 }
 
-#endif /* ESP_PLATFORM */
+#else
+
+static inline const char *iotdata_node_firmware_str(char *const buf, const size_t size) {
+    if (buf && size > 0)
+        return snprintf_inline(buf, size, "slot=n/a (not a slotted platform)");
+    return "";
+}
+
+#endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------

@@ -213,7 +213,7 @@ static inline void _iotdata_node_content_control_validate(iotdata_node_content_t
 
 static inline void _iotdata_node_content_control_inspect_ota(const uint32_t id, const uint8_t *const peek, const size_t peek_len, const uint32_t file_len) {
     iotdata_node_ota_header_t h;
-    const iotdata_node_ota_status_t pst = iotdata_node_ota_parse(peek, peek_len, &h);
+    const iotdata_node_ota_status_t pst = iotdata_node_ota_decode(peek, peek_len, &h);
     if (pst == IOTDATA_NODE_OTA_ERR_MAGIC)
         return; /* not one, and silence is the right answer: most content is not firmware */
     if (pst != IOTDATA_NODE_OTA_OK) {

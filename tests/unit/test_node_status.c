@@ -100,7 +100,7 @@ static void test_one_shape(void) {
     for (size_t d = 0; d < sizeof(devices) / sizeof(devices[0]); d++) {
         devices[d](&s);
         iotdata_kvr_init(&kv, buf, sizeof(buf));
-        CHECK(iotdata_node_status_pack(&kv, &s, 0) > 0, "packed");
+        CHECK(iotdata_node_status_encode(&kv, &s, 0, NULL, 0) > 0, "packed");
         size_t cur = 0;
         uint8_t key, vlen, last = 0;
         const uint8_t *val;
@@ -122,7 +122,7 @@ static void test_one_shape(void) {
     for (size_t d = 0; d < sizeof(devices) / sizeof(devices[0]); d++) {
         devices[d](&s);
         iotdata_kvr_init(&kv, buf, sizeof(buf));
-        (void)iotdata_node_status_pack(&kv, &s, 0);
+        (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
         if (!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_UPTIME_S) || !has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_REASON))
             printf("  FAIL: %s omitted uptime or reason\n", names[d]), fails++;
     }
@@ -138,7 +138,7 @@ static void test_presence(void) {
        reads as a flat battery or an exhausted heap, which is a fault report, not a silence. */
     a_gateway(&s);
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, 0);
+    (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
     CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_SUPPLY_MV), "no supply reading, no supply key");
     CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_HEAP_FREE_BYTES), "no heap figure, no heap key");
     CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_RESTARTS), "and no restart count");
@@ -147,7 +147,7 @@ static void test_presence(void) {
     a_sensor(&s);
     s.supply_mv = 0;
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, 0);
+    (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
     CHECK(has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_SUPPLY_MV), "a declared zero IS reported");
 
     /* THE IMAGE: slot 0x0 is a real slot and state 0x0 is "unknown", so 0x00 is a perfectly
@@ -155,12 +155,12 @@ static void test_presence(void) {
        A host reports nothing here (no slots), so the key is fed by hand as a device would. */
     a_sensor(&s);
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, 0);
+    (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
     CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_IMAGE), "no slots, no image key");
     s.image = IOTDATA_NODE_STATUS_IMAGE_PACK(1, IOTDATA_NODE_STATUS_IMAGE_STATE_PENDING);
     s.has_image = true;
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, 0);
+    (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
     CHECK(has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_IMAGE), "and it is reported when there are");
     CHECK(s.image == 0x12, "one byte, slot in the high nibble: 0x12 reads as slot 1, pending");
     CHECK(IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(s.image) == 1 && IOTDATA_NODE_STATUS_IMAGE_STATE_OF(s.image) == IOTDATA_NODE_STATUS_IMAGE_STATE_PENDING, "and comes apart again");
@@ -179,28 +179,55 @@ static void test_scope(void) {
     a_relay(&s);
 
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, 0);
+    (void)iotdata_node_status_encode(&kv, &s, 0, NULL, 0);
     CHECK(count_keys(buf, (uint8_t)kv.len, false) > 0 && count_keys(buf, (uint8_t)kv.len, true) > 0, "no scope = both groups");
 
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_MESH);
+    (void)iotdata_node_status_encode(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_MESH, NULL, 0);
     CHECK(count_keys(buf, (uint8_t)kv.len, false) == 0 && count_keys(buf, (uint8_t)kv.len, true) > 0, "scope=mesh = mesh only");
 
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    (void)iotdata_node_status_pack(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_NODE);
+    (void)iotdata_node_status_encode(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0);
     CHECK(count_keys(buf, (uint8_t)kv.len, true) == 0, "scope=node = node only");
 
     /* a sensor asked for the mesh group answers EMPTY -- it is in no mesh -- rather than sending
        the node group it was not asked for. Empty is an answer; -1 would be a failure. */
     a_sensor(&s);
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_status_pack(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_MESH) == 0, "no mesh, mesh scope: empty, not an error");
+    CHECK(iotdata_node_status_encode(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_MESH, NULL, 0) == 0, "no mesh, mesh scope: empty, not an error");
 
     /* a buffer too small is an error, not a truncated report */
     uint8_t small[3];
     a_relay(&s);
     iotdata_kvr_init(&kv, small, sizeof(small));
-    CHECK(iotdata_node_status_pack(&kv, &s, 0) == -1, "a short buffer is an error");
+    CHECK(iotdata_node_status_encode(&kv, &s, 0, NULL, 0) == -1, "a short buffer is an error");
+
+    /* AND THE KEY HALF, which STATUS gained on 2026-11-26. The two narrowings COMPOSE: the scope
+       picks groups and the key list picks fields within them, and either may be absent. */
+    a_relay(&s);
+#define ONE(k) (const uint8_t[]){ (uint8_t)(k) }, (size_t)1
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&kv, &s, 0, ONE(IOTDATA_NODE_STATUS_UPTIME_S)) > 0, "a key alone, with no scope, packs");
+    {
+        size_t cur = 0;
+        uint8_t key, vlen, seen = 0, other = 0;
+        const uint8_t *val;
+        while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen))
+            (key == IOTDATA_NODE_STATUS_UPTIME_S) ? seen++ : other++;
+        CHECK(seen == 1 && other == 0, "and carries the uptime and NOTHING else -- out of forty fields in two groups");
+    }
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    (void)iotdata_node_status_encode(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_NODE, ONE(IOTDATA_NODE_STATUS_MESH_STATE));
+    CHECK(kv.len == 0, "a key OUTSIDE the chosen scope yields nothing: the scope narrows first, and both must admit a field");
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    (void)iotdata_node_status_encode(&kv, &s, IOTDATA_NODE_STATUS_SCOPE_MESH, ONE(IOTDATA_NODE_STATUS_MESH_COST));
+    CHECK(kv.len > 0 && buf[0] == IOTDATA_NODE_STATUS_MESH_COST, "while a key INSIDE it is the one pair that comes back");
+    /* A KEY THIS NODE HAS NOTHING FOR IS AN EMPTY ANSWER, not a refusal -- the question was
+       understood. TEMPERATURE_C is a real STATUS key that a node without a sensor omits. */
+    a_sensor(&s);
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&kv, &s, 0, ONE(IOTDATA_NODE_STATUS_MESH_COST)) == 0, "a key the node has nothing for is an empty report, not an error");
+#undef ONE
 }
 
 static void test_words(void) {
@@ -296,16 +323,16 @@ static void test_json(void) {
     const uint8_t reason = IOTDATA_NODE_REASON_BROWNOUT, state = IOTDATA_NODE_STATUS_MESH_STATE_ORPHANED, yes = 1, uptime[4] = { 0, 0, 0, 9 };
     const uint8_t image = IOTDATA_NODE_STATUS_IMAGE_PACK(1, IOTDATA_NODE_STATUS_IMAGE_STATE_PENDING), factory = IOTDATA_NODE_STATUS_IMAGE_PACK(IOTDATA_NODE_STATUS_IMAGE_SLOT_FACTORY, IOTDATA_NODE_STATUS_IMAGE_STATE_UNKNOWN);
 
-    CHECK(iotdata_node_status_json_key(o, "reason", IOTDATA_NODE_STATUS_REASON, &reason, 1), "reason is ours");
-    CHECK(iotdata_node_status_json_key(o, "mesh-state", IOTDATA_NODE_STATUS_MESH_STATE, &state, 1), "mesh state is ours");
-    CHECK(iotdata_node_status_json_key(o, "accepting", IOTDATA_NODE_STATUS_MESH_ACCEPTING, &yes, 1), "accepting is ours");
+    CHECK(iotdata_node_status_decode_json(o, "reason", IOTDATA_NODE_STATUS_REASON, &reason, 1), "reason is ours");
+    CHECK(iotdata_node_status_decode_json(o, "mesh-state", IOTDATA_NODE_STATUS_MESH_STATE, &state, 1), "mesh state is ours");
+    CHECK(iotdata_node_status_decode_json(o, "accepting", IOTDATA_NODE_STATUS_MESH_ACCEPTING, &yes, 1), "accepting is ours");
     /* a counter is left to the generic renderer: it IS its value */
-    CHECK(!iotdata_node_status_json_key(o, "uptime", IOTDATA_NODE_STATUS_UPTIME_S, uptime, 4), "a counter is not ours");
+    CHECK(!iotdata_node_status_decode_json(o, "uptime", IOTDATA_NODE_STATUS_UPTIME_S, uptime, 4), "a counter is not ours");
     /* malformed: the wrong width is handed back rather than guessed at */
-    CHECK(!iotdata_node_status_json_key(o, "reason", IOTDATA_NODE_STATUS_REASON, uptime, 4), "a mis-sized enum is not ours either");
+    CHECK(!iotdata_node_status_decode_json(o, "reason", IOTDATA_NODE_STATUS_REASON, uptime, 4), "a mis-sized enum is not ours either");
     /* two nibbles a reader should not have to know about: rendered as an object, not as 0x12 */
-    CHECK(iotdata_node_status_json_key(o, "image", IOTDATA_NODE_STATUS_IMAGE, &image, 1), "the image is ours");
-    CHECK(iotdata_node_status_json_key(o, "image-factory", IOTDATA_NODE_STATUS_IMAGE, &factory, 1), "and so is a factory one");
+    CHECK(iotdata_node_status_decode_json(o, "image", IOTDATA_NODE_STATUS_IMAGE, &image, 1), "the image is ours");
+    CHECK(iotdata_node_status_decode_json(o, "image-factory", IOTDATA_NODE_STATUS_IMAGE, &factory, 1), "and so is a factory one");
 
     char *const out = cJSON_PrintUnformatted(o);
     printf("    %s\n", out);

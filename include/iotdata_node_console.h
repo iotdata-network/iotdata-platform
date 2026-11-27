@@ -38,6 +38,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <assert.h>
 
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
@@ -120,10 +121,6 @@ void iotdata_node_console_reply(const char *fmt, ...) {
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 
-#ifndef IOTDATA_NODE_CONSOLE_LINE_MAX
-#define IOTDATA_NODE_CONSOLE_LINE_MAX 128
-#endif
-
 /*
  * THE RECEIVE RING, AND WHY IT IS FOUR TIMES A COMMAND LINE.
  *
@@ -154,6 +151,9 @@ void iotdata_node_console_reply(const char *fmt, ...) {
 #ifndef IOTDATA_NODE_CONSOLE_ARGC_MAX
 #define IOTDATA_NODE_CONSOLE_ARGC_MAX 8
 #endif
+#ifndef IOTDATA_NODE_CONSOLE_LINE_MAX
+#define IOTDATA_NODE_CONSOLE_LINE_MAX 128
+#endif
 
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
@@ -162,6 +162,14 @@ static const iotdata_node_console_t *iotdata_node_con_app = NULL;
 static size_t iotdata_node_con_app_n = 0;
 static char iotdata_node_con_line[IOTDATA_NODE_CONSOLE_LINE_MAX];
 static size_t iotdata_node_con_len = 0;
+/* THIS LINE HAS ALREADY OVERFLOWED and is being swallowed to its newline.
+ *
+ * WITHOUT IT, "drop the overlong line" DROPPED ONLY THE FIRST 127 BYTES: the length was reset at
+ * the limit and accumulation simply carried on, so the TAIL of the line was dispatched at the
+ * newline as though it had been typed on its own. A command too long to hold therefore ran
+ * something assembled from its own middle -- silently, and plausibly a real verb. Found by the
+ * boundary tests, 2026-11-26. */
+static bool iotdata_node_con_overlong = false;
 static iotdata_node_console_sink_fn iotdata_node_con_sink = NULL;
 static void *iotdata_node_con_sink_ctx = NULL;
 
@@ -184,11 +192,33 @@ static void *iotdata_node_con_sink_ctx = NULL;
 
    iotdata_node_version.h and iotdata_node_firmware.h are both included ahead of this file by
    iotdata_node_platform.h -- the same arrangement iotdata_node_console_content.h relies on. */
-static void iotdata_node_con_cmd_vers(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, __attribute__((unused)) int argc, __attribute__((unused)) char **argv) {
-    char vbuf[IOTDATA_NODE_VERSION_STR_MAX + 1], ibuf[IOTDATA_NODE_FIRMWARE_STR_MAX + 1], pbuf[80];
-    emit("version: %s\n", iotdata_node_version_str(vbuf, sizeof(vbuf), NULL));
-    emit("firmware: %s\n", iotdata_node_firmware_str(ibuf, sizeof(ibuf)));
-    emit("platform: %s\n", console_platform_str(pbuf, sizeof(pbuf)));
+static void iotdata_node_con_cmd_vers(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, int argc, char **argv) {
+    assert(emit);
+#define _BUF_MAX(a, b) ((a) > (b) ? (a) : (b))
+#define _BUF_SIZ       _BUF_MAX(_BUF_MAX(IOTDATA_NODE_VERSION_STR_MAX + 1, IOTDATA_NODE_FIRMWARE_STR_MAX + 1), IOTDATA_NODE_CONSOLE_LINE_MAX)
+    char buf[_BUF_SIZ];
+#undef _BUF_SIZ
+#undef _BUF_MAX
+    /* REFUSED RATHER THAN IGNORED (2026-11-26), which is the whole of the fix. This `vers` and the
+     * CONTROL vocabulary's `vers` are two different commands that share a name: that one is a
+     * REQUEST and carries a key list, this one is a human-readable summary of three facts. Typing
+     * `vers serial` here used to print the full report, having silently dropped the word -- the
+     * same failure shape the protocol keeps rejecting elsewhere (a scoped VERSION rule that was
+     * accepted, stored, reported back and discarded at build time).
+     *
+     * AND IT IS NOT IMPLEMENTED HERE ON PURPOSE. A key selection exists to SAVE AIR -- that is the
+     * entire reason to ask for one field instead of six -- and a console has no air. A person
+     * standing at the device wants all of it, which is what this prints. So the honest answer to an
+     * argument is to say it is not a thing here and name where it IS, not to grow a second
+     * narrowing surface that nothing needs.
+     * Found by the VERSION system suite, which asserted the two doors agree and was right to. */
+    if (argc > 1)
+        emit("vers: takes no arguments ('%s') -- a key selection is a REQUEST over the air, not a console view\n", argv[1]);
+    else {
+        emit("version: %s\n", iotdata_node_version_str(buf, IOTDATA_NODE_VERSION_STR_MAX + 1, NULL));
+        emit("firmware: %s\n", iotdata_node_firmware_str(buf, IOTDATA_NODE_FIRMWARE_STR_MAX + 1));
+        emit("platform: %s\n", console_platform_str(buf, IOTDATA_NODE_CONSOLE_LINE_MAX));
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -196,6 +226,7 @@ static void iotdata_node_con_cmd_vers(const iotdata_node_console_emit_fn emit, _
 static void iotdata_node_con_cmd_stat(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, __attribute__((unused)) int argc, __attribute__((unused)) char **argv) {
     /* The reason is the PROTOCOL's name for it, the same one STATUS reports over the air, rather
        than a second vocabulary for the same fact at the console. */
+    assert(emit);
     emit("uptime=%us reset=%s\n", (unsigned)(hw_time_ms() / 1000), iotdata_node_tlv_status_reason_str(iotdata_node_reason_reset()));
     uint32_t heap_free = 0, heap_min = 0, heap_largest = 0;
     if (console_heap(&heap_free, &heap_min, &heap_largest))
@@ -207,13 +238,14 @@ static void iotdata_node_con_cmd_stat(const iotdata_node_console_emit_fn emit, _
 // ------------------------------------------------------------------------------------------------------------------------
 
 static void iotdata_node_con_cmd_logl(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, int argc, char **argv) {
+    assert(emit);
     if (argc < 2) {
         emit("log level = %s\n", console_log_level_name(platform_log_level_get()));
     } else {
         platform_log_level_t lvl;
-        if (!console_log_level_parse(argv[1], &lvl)) {
+        if (!console_log_level_parse(argv[1], &lvl))
             emit("logl: unknown level '%s' (none|error|warn|info|debug|verbose | 0..5)\n", argv[1]);
-        } else {
+        else {
             /* A CEILING, NOT A FLOOR: a build that compiled a level out stays quiet however high this goes
                (CONFIG_LOG_MAXIMUM_LEVEL on a device), so the answer is read back rather than assumed. */
             platform_log_level_set(lvl);
@@ -225,6 +257,7 @@ static void iotdata_node_con_cmd_logl(const iotdata_node_console_emit_fn emit, _
 // ------------------------------------------------------------------------------------------------------------------------
 
 static void iotdata_node_con_cmd_boot(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, __attribute__((unused)) int argc, __attribute__((unused)) char **argv) {
+    assert(emit);
     emit("rebooting\n");
     console_restart(); /* never returns: a reset on a device, an exit on a host */
 }
@@ -246,37 +279,55 @@ static const iotdata_node_console_t iotdata_node_con_builtin[] = {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static void iotdata_node_con_cmd_help(const iotdata_node_console_emit_fn emit) {
+    assert(emit);
     emit("commands:\n");
     emit("  %-8s %s\n", "help", "list commands");
-    for (size_t i = 0; iotdata_node_con_builtin[i].name != NULL; i++)
+    for (size_t i = 0; iotdata_node_con_builtin[i].name; i++)
         emit("  %-8s %s\n", iotdata_node_con_builtin[i].name, iotdata_node_con_builtin[i].help ? iotdata_node_con_builtin[i].help : "");
-    for (size_t i = 0; i < iotdata_node_con_app_n; i++)
-        emit("  %-8s %s\n", iotdata_node_con_app[i].name, iotdata_node_con_app[i].help ? iotdata_node_con_app[i].help : "");
+    /* A NAMELESS ENTRY IS NOT LISTED, rather than listed as "(null)" -- which is what printf did
+       with it, and which is undefined behaviour that glibc happens to survive. */
+    for (size_t i = 0; iotdata_node_con_app && i < iotdata_node_con_app_n; i++)
+        if (iotdata_node_con_app[i].name)
+            emit("  %-8s %s\n", iotdata_node_con_app[i].name, iotdata_node_con_app[i].help ? iotdata_node_con_app[i].help : "");
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
-static void iotdata_node_console_dispatch(const uint32_t now_ms, char *line) {
-    char *argv[IOTDATA_NODE_CONSOLE_ARGC_MAX];
-    int argc = 0;
-    for (char *tok = strtok(line, " \t"); tok != NULL && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
-        argv[argc++] = tok;
-    if (argc > 0) {
-        if (strcmp(argv[0], "help") == 0) {
+/* A NULL LINE IS NOT A BLANK LINE, and the difference is not academic: strtok(NULL, ...) as a FIRST
+   call resumes whatever was tokenised last, so this would re-run a stale command rather than
+   nothing at all -- and on a fresh process it faults. */
+static void iotdata_node_console_dispatch(const uint32_t now_ms, char *const line) {
+    if (line) {
+        char *argv[IOTDATA_NODE_CONSOLE_ARGC_MAX];
+        int argc = 0;
+        for (char *tok = strtok(line, " \t"); tok && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
+            argv[argc++] = tok;
+        if (argc == 0)
+            return;
+        if (!strcmp(argv[0], "help")) {
             iotdata_node_con_cmd_help(iotdata_node_console_reply);
-        } else {
-            for (size_t i = 0; iotdata_node_con_builtin[i].name != NULL; i++) /* built-ins win a name clash */
-                if (strcmp(argv[0], iotdata_node_con_builtin[i].name) == 0) {
-                    iotdata_node_con_builtin[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
-                    return;
-                }
-            for (size_t i = 0; i < iotdata_node_con_app_n; i++)
-                if (strcmp(argv[0], iotdata_node_con_app[i].name) == 0) {
-                    iotdata_node_con_app[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
-                    return;
-                }
-            iotdata_node_console_reply("unknown command '%s' (try 'help')\n", argv[0]);
+            return;
         }
+        for (size_t i = 0; iotdata_node_con_builtin[i].name; i++) /* built-ins win a name clash */
+            if (!strcmp(argv[0], iotdata_node_con_builtin[i].name)) {
+                iotdata_node_con_builtin[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
+                return;
+            }
+        /* AN ENTRY WITH NO NAME OR NO HANDLER IS SKIPPED, not dereferenced -- it reads as a verb that
+         * is simply not there, which is what it is.
+         *
+         * THE TWO TABLES HERE USE DIFFERENT CONVENTIONS, which is why this needs saying: the built-ins
+         * above are NULL-TERMINATED and walked to the terminator, the application's is COUNTED. So a
+         * caller who hands over a NULL-terminated table with a count that includes the terminator is
+         * making an easy mistake, and until 2026-11-26 it was a SEGFAULT -- not at startup, but on the
+         * first unrecognised verb anybody typed, because that is the only path that reaches the
+         * comparison. A console that crashes the node on a typo is a bad console. */
+        for (size_t i = 0; iotdata_node_con_app && i < iotdata_node_con_app_n; i++)
+            if (iotdata_node_con_app[i].name && iotdata_node_con_app[i].fn && !strcmp(argv[0], iotdata_node_con_app[i].name)) {
+                iotdata_node_con_app[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
+                return;
+            }
+        iotdata_node_console_reply("unknown command '%s' (try 'help')\n", argv[0]);
     }
 }
 
@@ -293,23 +344,27 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *line) {
  * looking. Built-ins are checked too: they win a clash, so an app verb that collides with one is
  * dead in exactly the same way. */
 static void _iotdata_node_console_check_unique(void) {
-    for (size_t i = 0; i < iotdata_node_con_app_n; i++) {
+    for (size_t i = 0; iotdata_node_con_app && i < iotdata_node_con_app_n; i++) {
         const char *const name = iotdata_node_con_app[i].name;
-        if (name == NULL)
-            continue;
-        for (size_t k = 0; iotdata_node_con_builtin[k].name != NULL; k++)
-            if (strcmp(name, iotdata_node_con_builtin[k].name) == 0)
-                iotdata_node_console_reply("iotdata-console: '%s' is a built-in verb and SHADOWS the one just registered\n", name);
-        for (size_t k = 0; k < i; k++)
-            if (iotdata_node_con_app[k].name != NULL && strcmp(name, iotdata_node_con_app[k].name) == 0)
-                iotdata_node_console_reply("iotdata-console: '%s' is registered twice -- the SECOND one can never be typed\n", name);
+        if (name) {
+            if (!iotdata_node_con_app[i].fn)
+                iotdata_node_console_reply("iotdata-console: '%s' has NO HANDLER and will read as an unknown command\n", name);
+            for (size_t k = 0; iotdata_node_con_builtin[k].name; k++)
+                if (!strcmp(name, iotdata_node_con_builtin[k].name))
+                    iotdata_node_console_reply("iotdata-console: '%s' is a built-in verb and SHADOWS the one just registered\n", name);
+            for (size_t k = 0; k < i; k++)
+                if (iotdata_node_con_app[k].name && !strcmp(name, iotdata_node_con_app[k].name))
+                    iotdata_node_console_reply("iotdata-console: '%s' is registered twice -- the SECOND one can never be typed\n", name);
+        } else
+            iotdata_node_console_reply("iotdata-console: entry %u has NO NAME and can never be typed -- is the count including a NULL terminator?\n", (unsigned)i);
     }
 }
 
 void iotdata_node_console_init(const iotdata_node_console_t *cons, size_t count) {
     iotdata_node_con_app = cons;
-    iotdata_node_con_app_n = count;
+    iotdata_node_con_app_n = iotdata_node_con_app ? count : 0u;
     iotdata_node_con_len = 0;
+    iotdata_node_con_overlong = false;
     (void)console_line_begin(IOTDATA_NODE_CONSOLE_RX_BYTES, IOTDATA_NODE_CONSOLE_TX_BYTES);
     iotdata_node_console_reply("iotdata-console: ready (try 'help')\n");
     _iotdata_node_console_check_unique();
@@ -333,6 +388,7 @@ void iotdata_node_console_sink_set(const iotdata_node_console_sink_fn fn, void *
     iotdata_node_con_sink = fn;
     iotdata_node_con_sink_ctx = ctx;
     iotdata_node_con_len = 0; /* a part-typed line is not part of the transfer */
+    iotdata_node_con_overlong = false;
 }
 
 void iotdata_node_console_sink_clear(void) {
@@ -350,11 +406,11 @@ bool iotdata_node_console_sink_active(void) {
    the middle of one: a verb installs a sink and the data follows it in the same USB packet, and a
    sink finishes and leaves the next command behind it in the same buffer. */
 void iotdata_node_console_tick(const uint32_t now_ms) {
-    uint8_t chunk[64];
+    uint8_t chunk[IOTDATA_NODE_CONSOLE_LINE_MAX];
     size_t n;
-    while ((n = iotdata_node_con_read(chunk, sizeof(chunk))) > 0u) {
+    while ((n = iotdata_node_con_read(chunk, sizeof(chunk))) > 0) {
         for (size_t i = 0; i < n;)
-            if (iotdata_node_con_sink != NULL) {
+            if (iotdata_node_con_sink) {
                 const size_t avail = n - i;
                 size_t took = iotdata_node_con_sink(iotdata_node_con_sink_ctx, now_ms, chunk + i, avail);
                 if (took > avail)
@@ -367,13 +423,23 @@ void iotdata_node_console_tick(const uint32_t now_ms) {
                 if (c == '\r') {
                     //
                 } else if (c == '\n') {
-                    iotdata_node_con_line[iotdata_node_con_len] = '\0';
-                    iotdata_node_con_len = 0; /* cleared BEFORE the dispatch, which may install a sink */
-                    iotdata_node_console_dispatch(now_ms, iotdata_node_con_line);
+                    /* AN OVERLONG LINE IS DISCARDED WHOLE, at its newline, and not quietly
+                       half-executed -- see the note on the flag below. */
+                    if (iotdata_node_con_overlong) {
+                        iotdata_node_con_overlong = false;
+                        iotdata_node_con_len = 0;
+                        iotdata_node_console_reply("line too long (max %u) -- ignored\n", (unsigned)(sizeof(iotdata_node_con_line) - 1u));
+                    } else {
+                        iotdata_node_con_line[iotdata_node_con_len] = '\0';
+                        iotdata_node_con_len = 0; /* cleared BEFORE the dispatch, which may install a sink */
+                        iotdata_node_console_dispatch(now_ms, iotdata_node_con_line);
+                    }
+                } else if (iotdata_node_con_overlong) {
+                    /* already past the limit: swallow the rest of the line without growing */
                 } else if (iotdata_node_con_len < sizeof(iotdata_node_con_line) - 1)
                     iotdata_node_con_line[iotdata_node_con_len++] = c;
                 else
-                    iotdata_node_con_len = 0; /* overlong line -> drop it */
+                    iotdata_node_con_overlong = true;
             }
         if (n < sizeof(chunk))
             break; /* a short read is everything there was */

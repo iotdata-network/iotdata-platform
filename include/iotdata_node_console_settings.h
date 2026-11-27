@@ -16,13 +16,22 @@
 // was the original intent and stays true. The difference is that now the dependency is a file you
 // either include or do not, rather than an order you have to know.
 //
-// THE SETTINGS THEMSELVES are a hard dependency and are included below, so this header works
-// wherever it is put. iotdata_node_console.h deliberately is NOT included: whether a console exists
-// is the application's decision, and the #ifdef is how that decision is read. A header that still
-// demanded an order would have moved the trap rather than removed it.
+// THE SETTINGS THEMSELVES ARE A HARD DEPENDENCY AND ARE NOT INCLUDED, so this header must still
+// come after iotdata_node_settings.h. No node header in this tree includes another one -- the
+// application's include list is the build's manifest, which is the same policy device/* follows --
+// so the dependency is stated here instead of resolved here. (This block claimed the opposite until
+// 2026-11-26. Checked rather than assumed: dropping the settings include from this module's own
+// suite gives ninety-five errors, nine of them an unknown iotdata_node_settings_t, so the claim was
+// false and the trap was real.)
+//
+// WHAT THE SPLIT DID REMOVE is the OTHER order, the one nothing reported. iotdata_node_console.h is
+// deliberately not included either, but whether a console exists is now read from a file you include
+// or do not -- the #ifdef below -- rather than from an order you had to know and nothing checked.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #ifdef IOTDATA_NODE_CONSOLE_H
+
+#include <assert.h>
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE CONSOLE
@@ -77,12 +86,15 @@ static inline void iotdata_node_settings_console_attach(iotdata_node_settings_t 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void _iotdata_node_settings_show_field(const iotdata_node_console_emit_fn emit, const char *const name, const unsigned value, const unsigned dflt, const char *const unit, const bool pinned) {
+    assert(emit);
+    const char *const nm = name ? name : "?";
+    const char *const un = unit ? unit : "";
     if (pinned)
-        emit("  %-14s %u%s PINNED on the command line%s\n", name, value, unit, (value == dflt) ? "" : " (default differs)");
+        emit("  %-14s %u%s PINNED on the command line%s\n", nm, value, un, (value == dflt) ? "" : " (default differs)");
     else if (value == dflt)
-        emit("  %-14s %u%s\n", name, value, unit);
+        emit("  %-14s %u%s\n", nm, value, un);
     else
-        emit("  %-14s %u%s (default %u%s)\n", name, value, unit, dflt, unit);
+        emit("  %-14s %u%s (default %u%s)\n", nm, value, un, dflt, un);
 }
 
 /* ONE EMIT IS ONE LINE, and that is the console's contract rather than a style: every call to the
@@ -94,42 +106,45 @@ static inline void _iotdata_node_settings_show_field(const iotdata_node_console_
  * ONE RULE PER LINE, with the subject's name on the first only, so a multi-rule subject reads as
  * one thing. Built into a buffer and emitted whole. */
 static inline void _iotdata_node_settings_show_report(const iotdata_node_console_emit_fn emit, const iotdata_node_settings_t *const s, const uint8_t subject) {
+    assert(emit);
     const char *const name = iotdata_node_tlv_name(subject);
-    const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
-    if (r == NULL) { /* only a subject the table has no room for -- seeding gives every other one a record */
-        emit("  %-14s (no record: the schedule is full)\n", (name != NULL) ? name : "?");
-        return;
-    }
-    const uint8_t n = iotdata_node_settings_rule_count(s, subject);
-    const char *const pinned = iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "";
-    /* NO RULES READS AS "never", which is an answer: the subject has a record and the record says
-       it is not reported. An absent record would be the other thing, and the line above says so. */
-    if (n == 0u) {
-        emit("  %-14s never%s\n", (name != NULL) ? name : "?", pinned);
-        return;
-    }
-    for (uint8_t i = 0; i < n; i++) {
-        const iotdata_node_settings_rule_t *const rule = iotdata_node_settings_rule_at(s, subject, i);
-        if (rule == NULL)
-            break; /* cannot happen below rule_count, and the compiler is right to want it said */
-        char line[96];
-        size_t at = 0;
-        line[0] = '\0';
-        at += (size_t)snprintf(line + at, sizeof(line) - at, "%-11s", iotdata_node_trigger_str(rule->trigger));
-        /* A FLOOR OF ZERO IS NOT A PERIOD and is left off: on an ON_CHANGE rule it means "as soon as
-           it happens", which `period-m=0` states less clearly than silence does. */
-        if (rule->period_m != 0u && at < sizeof(line))
-            at += (size_t)snprintf(line + at, sizeof(line) - at, " period-m=%-6u", (unsigned)rule->period_m);
-        /* scope and specific mean whatever the SUBJECT says they mean, so they are printed as the
-           numbers they are -- naming them here would be this file inventing a vocabulary it does
-           not own. The exception earns its words: RECEIVE's scope is a window in seconds. */
-        if (at < sizeof(line)) {
-            if (subject == IOTDATA_NODE_TLV_RECEIVE)
-                at += (size_t)snprintf(line + at, sizeof(line) - at, " window-s=%u", (unsigned)rule->scope);
-            else if (rule->scope != 0u || rule->specific != 0u)
-                at += (size_t)snprintf(line + at, sizeof(line) - at, " scope=0x%04X specific=0x%04X", (unsigned)rule->scope, (unsigned)rule->specific);
+    if (!s)
+        emit("  %-14s (no record: no settings)\n", name ? name : "?");
+    else {
+        const iotdata_node_settings_report_t *const r = iotdata_node_settings_report_find(s, subject);
+        if (!r) /* only a subject the table has no room for -- seeding gives every other one a record */
+            emit("  %-14s (no record: the schedule is full)\n", name ? name : "?");
+        else {
+            const uint8_t n = iotdata_node_settings_rule_count(s, subject);
+            const char *const pinned = iotdata_node_settings_report_is_pinned(subject) ? "  PINNED" : "";
+            /* NO RULES READS AS "never", which is an answer: the subject has a record and the record says
+            it is not reported. An absent record would be the other thing, and the line above says so. */
+            if (n == 0)
+                emit("  %-14s never%s\n", name ? name : "?", pinned);
+            else
+                for (uint8_t i = 0; i < n; i++) {
+                    const iotdata_node_settings_rule_t *const rule = iotdata_node_settings_rule_at(s, subject, i);
+                    if (!rule)
+                        break; /* cannot happen below rule_count, and the compiler is right to want it said */
+                    char line[IOTDATA_NODE_CONSOLE_LINE_MAX] = { '\0' };
+                    size_t at = 0;
+                    at += (size_t)snprintf(line + at, sizeof(line) - at, "%-11s", iotdata_node_trigger_str(rule->trigger));
+                    /* A FLOOR OF ZERO IS NOT A PERIOD and is left off: on an ON_CHANGE rule it means "as soon as
+                    it happens", which `period-m=0` states less clearly than silence does. */
+                    if (rule->period_m && at < sizeof(line))
+                        at += (size_t)snprintf(line + at, sizeof(line) - at, " period-m=%-6u", (unsigned)rule->period_m);
+                    /* scope and specific mean whatever the SUBJECT says they mean, so they are printed as the
+                    numbers they are -- naming them here would be this file inventing a vocabulary it does
+                    not own. The exception earns its words: RECEIVE's scope is a window in seconds. */
+                    if (at < sizeof(line)) {
+                        if (subject == IOTDATA_NODE_TLV_RECEIVE)
+                            at += (size_t)snprintf(line + at, sizeof(line) - at, " window-s=%u", (unsigned)rule->scope);
+                        else if (rule->scope || rule->specific)
+                            at += (size_t)snprintf(line + at, sizeof(line) - at, " scope=0x%04X specific=0x%04X", (unsigned)rule->scope, (unsigned)rule->specific);
+                    }
+                    emit("  %-14s %s%s\n", (i == 0u) ? (name ? name : "?") : "", line, (i == 0u) ? pinned : "");
+                }
         }
-        emit("  %-14s %s%s\n", (i == 0u) ? ((name != NULL) ? name : "?") : "", line, (i == 0u) ? pinned : "");
     }
 }
 
@@ -155,12 +170,13 @@ static inline int _iotdata_node_settings_field(const char *const want) {
    not have to be exact -- but it does have to be bounded. */
 static inline bool _iotdata_node_settings_join(char *const out, const size_t size, const int argc, char **const argv, const int from) {
     size_t n = 0;
-    out[0] = '\0';
-    for (int i = from; i < argc; i++) {
-        if (i > from && !_iotdata_node_settings_cat(out, size, &n, " "))
-            return false;
-        if (!_iotdata_node_settings_cat(out, size, &n, argv[i]))
-            return false;
+    if (out && size > 0 && argv) {
+        out[0] = '\0';
+        for (int i = from; i < argc; i++)
+            if (i > from && !_iotdata_node_settings_cat(out, size, &n, " "))
+                return false;
+            else if (!_iotdata_node_settings_cat(out, size, &n, argv[i]))
+                return false;
     }
     return n > 0;
 }
@@ -169,9 +185,16 @@ static inline bool _iotdata_node_settings_join(char *const out, const size_t siz
    decisions. A node with a console that does not offer this one still compiles it, and that is
    cheaper to allow than to make every application prove it wired the command up. */
 __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_node_console_emit_fn emit, const uint32_t now_ms, const int argc, char **const argv) {
+    assert(emit);
     iotdata_node_settings_t *const s = _iotdata_node_settings_console;
-    if (s == NULL) {
+    if (!s) {
         emit("sett: this node keeps no protocol settings\n");
+        return;
+    }
+    /* AND THE WORDS HAVE TO EXIST TO BE READ. The console hands over its own argv, so this is
+       unreachable from a live path; it is here because every word below is argv[k]. */
+    if (argc > 0 && !argv) {
+        emit("sett: malformed command (no arguments)\n");
         return;
     }
     const bool persists = iotdata_node_settings_persists(_iotdata_node_settings_console_state);
@@ -194,8 +217,7 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
        the range check and the pin check live in one place rather than in two that can part. */
     if (iotdata_node_settings_scalar_index(argv[1]) == 0) {
         if (argc < 3) {
-            _iotdata_node_settings_show_field(emit, argv[1], (unsigned)iotdata_node_settings_station(s), (unsigned)_iotdata_node_settings_default.station, "",
-                                              iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION));
+            _iotdata_node_settings_show_field(emit, argv[1], (unsigned)iotdata_node_settings_station(s), (unsigned)_iotdata_node_settings_default.station, "", iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION));
             return;
         }
         /* the console is refused too, not only the radio: the argument was somebody's decision about
@@ -244,7 +266,7 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
             int at = -1;
             for (uint8_t j = 0; j < n; j++) {
                 const iotdata_node_settings_rule_t *const have = iotdata_node_settings_rule_at(s, (uint8_t)subject, j);
-                if (have == NULL)
+                if (!have)
                     break;
                 rules[j] = *have;
                 if (have->trigger == trigger)
@@ -273,13 +295,11 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
         } else {
             /* THE LIST FORM, through the key bridge, so the console, the config file and the command
                line cannot disagree about what a list means or what it refuses. */
-            char value[IOTDATA_NODE_SETTINGS_RULES_STR_MAX];
-            char key[IOTDATA_NODE_SETTINGS_KEY_MAX];
+            char value[IOTDATA_NODE_SETTINGS_RULES_STR_MAX], key[IOTDATA_NODE_SETTINGS_KEY_MAX] = { '\0' };
             size_t kn = 0;
-            key[0] = '\0';
             const char *const sname = iotdata_node_tlv_name((uint8_t)subject);
-            if (!_iotdata_node_settings_join(value, sizeof(value), argc, argv, 3) || !_iotdata_node_settings_cat(key, sizeof(key), &kn, IOTDATA_NODE_SETTINGS_KEY_PREFIX) ||
-                !_iotdata_node_settings_cat(key, sizeof(key), &kn, "report-") || !_iotdata_node_settings_cat(key, sizeof(key), &kn, sname)) {
+            if (!_iotdata_node_settings_join(value, sizeof(value), argc, argv, 3) || !_iotdata_node_settings_cat(key, sizeof(key), &kn, IOTDATA_NODE_SETTINGS_KEY_PREFIX) || !_iotdata_node_settings_cat(key, sizeof(key), &kn, "report-") ||
+                !_iotdata_node_settings_cat(key, sizeof(key), &kn, sname)) {
                 emit("report %s: that is too long to be a schedule\n", argv[2]);
                 return;
             }
@@ -318,17 +338,17 @@ __attribute__((unused)) static void iotdata_node_settings_console(const iotdata_
  * that already knows every key generates this rather than a hand-kept paragraph going stale.
  */
 static inline void iotdata_node_settings_help(const iotdata_node_console_emit_fn emit, const iotdata_node_settings_t *const s) {
+    assert(emit);
     char key[IOTDATA_NODE_SETTINGS_KEY_MAX], val[32];
     emit("\n  the protocol's own settings -- stating one here PINS it for the run:\n");
     for (int k = 0; k < IOTDATA_NODE_SETTINGS_KEY_COUNT; k++)
         if (iotdata_node_settings_key_name(k, key, sizeof(key))) {
-            char opt[IOTDATA_NODE_SETTINGS_KEY_MAX + 4];
-            opt[0] = opt[1] = '-';
+            char opt[IOTDATA_NODE_SETTINGS_KEY_MAX + 4] = { '-', '-' };
             size_t at = 2;
             for (const char *p = key; *p != '\0' && at + 1u < sizeof(opt); p++)
                 opt[at++] = *p;
             opt[at] = '\0';
-            if (s != NULL && iotdata_node_settings_key_read(s, k, val, sizeof(val)))
+            if (s && iotdata_node_settings_key_read(s, k, val, sizeof(val)))
                 emit("  %-34s default %s\n", opt, val);
             else
                 emit("  %-34s\n", opt);

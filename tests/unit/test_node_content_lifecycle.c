@@ -46,7 +46,7 @@
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
 #include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
-#include "iotdata_node_status.h"   /* before the offers table, which fills a STATUS group (§15 step 4),
+#include "iotdata_node_status.h"  /* before the offers table, which fills a STATUS group (§15 step 4),
                                       and before control.h, which resolves status scopes */
 #include "iotdata_node_content_manifest.h"
 #include "iotdata_node_control.h" /* the resolver: what a control result IS */
@@ -110,7 +110,7 @@ static bool item_of(node_t *const nd, const uint32_t id, iotdata_content_invento
     uint8_t buf[IOTDATA_TLV_VALUE_MAX];
     const uint8_t sel[4] = { (uint8_t)IOTDATA_NODE_CONTENT_SCOPE_ITEMS, (uint8_t)(id >> 16), (uint8_t)(id >> 8), (uint8_t)id };
     const int len = iotdata_node_content_inventory_build(&nd->content, &nd->offers, buf, sizeof(buf), sel, (uint8_t)sizeof(sel), NULL, now_ms);
-    return len > 0 && iotdata_content_inventory_item_parse(buf, (size_t)len, 0, out);
+    return len > 0 && iotdata_content_inventory_item_decode(buf, (size_t)len, 0, out);
 }
 static void volume_of(node_t *const nd, iotdata_node_status_content_t *const out) {
     iotdata_node_content_summary(&nd->content, &nd->offers, out, now_ms);
@@ -214,7 +214,7 @@ static int node_on_down(node_t *const n, const uint8_t *const buf, const size_t 
         if (t->format != IOTDATA_TLV_FMT_RAW || t->type != IOTDATA_NODE_TLV_CONTENT)
             continue;
         uint8_t kind = 0;
-        if (!iotdata_content_header_parse(t->raw, t->length, &kind, NULL, NULL))
+        if (!iotdata_content_header_decode(t->raw, t->length, &kind, NULL, NULL))
             continue;
         if (kind != IOTDATA_CONTENT_MANIFEST)
             continue; /* RANGES and CHUNKS belong to the transfer, which is not built yet */

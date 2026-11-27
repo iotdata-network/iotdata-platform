@@ -46,6 +46,7 @@
 #include "d_common.h"
 #include "d_format.h"
 #include "d_module_version_esp32.h"
+#include "d_firmware_esp32.h"
 #include "d_module_datastore_esp32.h"
 #include "d_module_filestore_esp32.h"
 #include "d_module_otaslot_esp32.h"
@@ -151,7 +152,7 @@ static bool _iapp_on_batt_changed(const iotdata_node_config_row_t *row, __attrib
 
 static void _iapp_node_status(const uint16_t station, iotdata_node_status_t *const out);
 static bool _iapp_node_transmit(const uint8_t *const packet, const size_t len);
-static int _iapp_node_config_build(uint8_t *buf, size_t size, iotdata_node_partial_t *partial);
+static int _iapp_node_config_build(uint8_t *buf, size_t size, iotdata_node_partial_t *partial, const uint8_t *sel, size_t sellen);
 static int _iapp_node_config_build_written(uint8_t *buf, size_t size);
 static bool _iapp_node_config_apply(const uint8_t *buf, size_t len, bool *reboot_out);
 
@@ -165,7 +166,7 @@ static iotdata_node_content_manifests_t _iapp_offers; /* what it has been TOLD c
 
 static void _iapp_node_content(const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms) {
     uint8_t kind = 0;
-    if (iotdata_content_header_parse(val, vlen, &kind, NULL, NULL) && kind == IOTDATA_CONTENT_MANIFEST) {
+    if (iotdata_content_header_decode(val, vlen, &kind, NULL, NULL) && kind == IOTDATA_CONTENT_MANIFEST) {
         uint32_t id = 0u;
         const iotdata_node_content_status_t rc = iotdata_node_content_manifest_on_wire(&_iapp_offers, &_iapp_content, val, vlen, now_ms, &id);
         char line[IOTDATA_NODE_CONTENT_MANIFEST_STR_MAX + 1];
@@ -218,12 +219,12 @@ typedef struct {
     iotdata_node_version_caps_t caps;
     iotdata_node_t node;
     uint32_t restarts;
-    uint32_t tx_cycles;        /* wake cycles since the last restart              */
-    uint32_t tx_count;         /* packets transmitted                             */
-    uint32_t tx_errors;        /* packets the radio would not take                */
-    int16_t battery_mv;        /* last reading, for the charging trend bit        */
-    bool battery_present;      /* a divider answered the probe at restart         */
-    bool lora_present;         /* E22 NVM configuration verified this power cycle */
+    uint32_t tx_cycles;   /* wake cycles since the last restart              */
+    uint32_t tx_count;    /* packets transmitted                             */
+    uint32_t tx_errors;   /* packets the radio would not take                */
+    int16_t battery_mv;   /* last reading, for the charging trend bit        */
+    bool battery_present; /* a divider answered the probe at restart         */
+    bool lora_present;    /* E22 NVM configuration verified this power cycle */
     /* WHEN ANYTHING IS REPORTED is not kept here any more: the schedule lives in the settings
        block and is driven by iotdata_node_schedule_* over the node, which is in this same RTC
        struct and so survives deep sleep with its stamps intact. This held a startup bitmap and a
@@ -240,6 +241,7 @@ typedef struct {
     const iotdata_node_params_t node_config;
     uint8_t packet_buffer[IOTDATA_MAX_PACKET_SIZE];
     uint32_t cycle_due_ms; /* absolute tick the NEXT cycle is due; 0 until anchored  */
+    bool console_up;       /* the console was brought up this wake -- see IOTDATA_CONSOLE_EXTERNAL_RESETS_ONLY */
     app_running_t app;
 } iapp_running_t;
 
@@ -307,6 +309,11 @@ typedef struct {
     app_func_init_entry_t func_init_entry;
     app_func_init_rtc_t func_init_rtc;
     app_func_init_datastore_t func_init_datastore;
+    /* THE APP'S OWN CONSOLE COMMANDS, beside the platform's built-ins. NULL and 0 are a complete
+       answer: a node with nothing of its own to offer still gets `help`, `vers`, `stat`, `conf`
+       and `sett`, which is the whole point of the console being mandatory rather than optional. */
+    const iotdata_node_console_t *console;
+    size_t console_count;
     app_func_init_final_t func_init_final;
     app_func_sleep_t func_sleep;
     app_func_exec_packet_t func_exec_packet;
@@ -324,6 +331,45 @@ extern const app_descr_t *app_spec;
 #define CONSOLE_DRAIN_MS 0 /* a release image: logging is compiled out, nothing to drain */
 #else
 #define CONSOLE_DRAIN_MS 100 /* let the console flush before deep sleep    */
+#endif
+#endif
+/* WHETHER THE CONSOLE COMES UP AT ALL, and the only concession a battery gets (2026-11-26).
+ *
+ * THE CONSOLE IS MANDATORY ON THE NODE PLATFORM NOW. It used to be each application's business, and
+ * the result was predictable: this template has included d_console_esp32.h and drained the console
+ * before every sleep since it was written, while never once initialising or polling one -- so every
+ * sensor built from it had no console at all, and no way to be configured. A node you cannot talk to
+ * is not a cheaper node, it is an unserviceable one.
+ *
+ * DEBUG BRINGS IT UP ON EVERY WAKE; a RELEASE image brings it up only after a reset a HOST caused --
+ * a hard power-on or a USB reset -- because those are the only resets somebody is standing there
+ * for. A deep-sleep wake in the field brings up nothing. The gate is `restarted` in iapp_init(),
+ * which this template already computed for the diagnostics, and the debug/release split is the one
+ * CONSOLE_DRAIN_MS above already uses. */
+/* HOW LONG THE CONSOLE IS POLLED WHEN IT COMES UP, before the cycle proper begins.
+ *
+ * WITHOUT THIS A MANDATORY CONSOLE IS STILL UNREACHABLE, which is a thing we measured rather than
+ * reasoned about: the only loop this template runs while awake is the receive-window loop, whose
+ * condition is iotdata_node_window_active(). So the console is polled only inside a receive window,
+ * and a deployed sensor's STORED interval is six hours -- six tries over ninety seconds at a
+ * freshly-flashed sensor's console got nothing at all, with the port present throughout.
+ *
+ * THIS IS THE MOMENT A SLEEPY NODE IS RELIABLY REACHABLE, and it is the only one: a host has just
+ * reset it and is standing there. Two seconds is the cost, paid on every boot the gate above
+ * admits -- so a field node waking from deep sleep in a release image pays nothing at all.
+ *
+ * ONE LINE IS ENOUGH TO CONFIGURE A NODE: a reset followed by `sett version on-period:1m` lands
+ * through the ordinary dispatch and the ordinary vocabulary, with nothing special about either. A
+ * multi-command interactive session needs the device held awake, which is `lock acquire` and comes
+ * next; this is the half that makes a sensor serviceable at all. */
+#ifndef IOTDATA_CONSOLE_STARTUP_MS
+#define IOTDATA_CONSOLE_STARTUP_MS 2000
+#endif
+#ifndef IOTDATA_CONSOLE_EXTERNAL_RESETS_ONLY
+#if D_BUILD_RELEASE
+#define IOTDATA_CONSOLE_EXTERNAL_RESETS_ONLY 1
+#else
+#define IOTDATA_CONSOLE_EXTERNAL_RESETS_ONLY 0
 #endif
 #endif
 #ifndef BROWNOUT_SLEEP_MS
@@ -358,11 +404,11 @@ static bool _iapp_node_transmit(const uint8_t *const packet, const size_t len) {
     return lora_write_complete(packet, len, /*wait_complete=*/true) == ESP_OK;
 }
 
-static int _iapp_node_config_build(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const partial) {
-    return iotdata_node_config_pack(buf, size, partial);
+static int _iapp_node_config_build(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const partial, const uint8_t *const sel, const size_t sellen) {
+    return iotdata_node_config_encode(buf, size, partial, sel, sellen);
 }
 static int _iapp_node_config_build_written(uint8_t *const buf, const size_t size) {
-    return iotdata_node_config_pack_written(buf, size);
+    return iotdata_node_config_encode_written(buf, size);
 }
 static bool _iapp_node_config_apply(const uint8_t *const buf, const size_t len, bool *const reboot_out) {
     return iotdata_node_config_apply(buf, len, &iapp_state.running->datastore, reboot_out);
@@ -419,6 +465,8 @@ static void iapp_node_receive(iapp_state_t *const as) {
     unsigned frames = 0, acted = 0;
     for (uint32_t now_ms = (uint32_t)hw_time_ms(); iotdata_node_window_active(n, now_ms); now_ms = (uint32_t)hw_time_ms()) {
         iotdata_node_diagnostics_tick(now_ms); /* clock + canary, and a DUMP that arrived in this window drains inside it */
+        if (as->running->console_up)
+            iotdata_node_console_tick(now_ms); /* a line typed at the console is read HERE, like any other input */
         (void)iotdata_node_content_tick(&_iapp_content, now_ms);
         (void)iotdata_node_content_manifests_tick(&_iapp_offers, &_iapp_content, now_ms);
         int len = 0, rssi_dbm = 0;
@@ -582,13 +630,33 @@ static bool iapp_init(iapp_state_t *const as) {
            begin() resets all of its timing: taken and discarded, or the arm undoes itself */
         (void)iotdata_node_settings_dirty_take();
         iotdata_node_schedule_begin(&as->operating->node, (uint32_t)hw_time_ms(), (uint32_t)esp_random());
-        ESP_LOGI(__tag_iapp, "startup: schedule armed, this node's place in the window is %ums (%s boot)",
-                 (unsigned)iotdata_node_schedule_jitter_ms(&as->operating->node), reset_reason == ESP_RST_USB ? "usb" : "cold");
+        ESP_LOGI(__tag_iapp, "startup: schedule armed, this node's place in the window is %ums (%s boot)", (unsigned)iotdata_node_schedule_jitter_ms(&as->operating->node), reset_reason == ESP_RST_USB ? "usb" : "cold");
     }
 
     // record power state
     if (cold_boot)
         power_describe(as->operating->battery_present);
+
+    /* THE CONSOLE, AFTER THE DATASTORE AND THE SETTINGS, because `conf` and `sett` are the two
+       commands anybody actually wants at one -- bringing it up before them would offer a console
+       that cannot answer the questions it exists for. */
+    as->running->console_up = (!IOTDATA_CONSOLE_EXTERNAL_RESETS_ONLY || restarted);
+    if (as->running->console_up) {
+        iotdata_node_settings_console_attach(&as->running->node_settings, &as->running->node);
+        iotdata_node_config_console_attach(&as->running->datastore);
+        iotdata_node_console_init(ad->console, ad->console_count);
+        ESP_LOGI(__tag_iapp, "console: ready (try `help`), %u config entries", (unsigned)IOTDATA_NODE_CFG_COUNT);
+        /* AND POLL IT NOW, for IOTDATA_CONSOLE_STARTUP_MS -- see the note on that define. Nothing
+           is special-cased here: this is the same iotdata_node_console_tick() the awake loop calls,
+           run early because early is when anybody is listening. A line that arrives is dispatched
+           through the ordinary table, so `sett`, `conf`, `vers` and an app's own commands all work
+           without knowing they were typed at boot. */
+        for (uint32_t until_ms = (uint32_t)hw_time_ms() + (uint32_t)IOTDATA_CONSOLE_STARTUP_MS; (int32_t)(until_ms - (uint32_t)hw_time_ms()) > 0;) {
+            iotdata_node_console_tick((uint32_t)hw_time_ms());
+            hw_delay_ms_yieldable(10);
+        }
+    } else
+        ESP_LOGD(__tag_iapp, "console: not brought up -- release image, and this was a deep-sleep wake");
 
     // the content store, last: it is the one thing here a sensor can do without, and on a node
     // that sleeps it is off unless a row says otherwise -- see the note by the config entries

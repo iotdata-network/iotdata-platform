@@ -17,6 +17,7 @@
 #include "iotdata_node_settings.h"
 #include "iotdata_node_config.h"
 #include "iotdata_node_control.h"
+// #include "iotdata_node_request.h"
 #define IOTDATA_NODE_DIAGNOSTICS 2
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
@@ -26,9 +27,8 @@
 
 // console specific
 #include "iotdata_node_console.h"
-// #include "iotdata_node_console_config.h"
-#include "iotdata_node_console_settings.h"
 #include "iotdata_node_console_diagnostics.h"
+#include "iotdata_node_console_settings.h"
 #include "iotdata_node_console_content.h"
 
 // content specific
@@ -40,10 +40,11 @@
 
 // platform runtime
 #include "iotdata_node_runtime.h"
+#include "iotdata_node_schedule.h"
 
 // ------------------------------------------------------------------------------------------------------------------------
 
-#if defined(PLATFORM_ESP32)
+#if defined(ESP_PLATFORM)
 
 // ------------------------------------------------------------------------------------------------------------------------
 
@@ -88,12 +89,15 @@ static inline bool iotdata_node_platform_init(const char *const tag, const iotda
         if (conf->caps_fn)
             conf->caps_fn(&s_node_platform_state.caps);
     }
-    char vbuf[IOTDATA_NODE_VERSION_STR_MAX + 1];
-    ESP_LOGI(tag, "version: %s", iotdata_node_version_str(vbuf, sizeof(vbuf), &(const iotdata_node_version_t){ .caps = &s_node_platform_state.caps }));
+#define _BUF_MAX(a, b) ((a) < (b) ? (a) : (b))
+#define _BUF_SIZ       _BUF_MAX(IOTDATA_NODE_VERSION_STR_MAX + 1, IOTDATA_NODE_FIRMWARE_STR_MAX + 1)
+    char buf[_BUF_SIZ];
+#undef _BUF_SIZ
+#undef _BUF_MAX
+    ESP_LOGI(tag, "version: %s", iotdata_node_version_str(buf, IOTDATA_NODE_VERSION_STR_MAX + 1, &(const iotdata_node_version_t){ .caps = &s_node_platform_state.caps }));
     if (!iotdata_node_version_stamp_is_real())
-        ESP_LOGW(tag, "version: build stamp is unset -- this binary cannot say when it was built");
-    char ibuf[IOTDATA_NODE_FIRMWARE_STR_MAX + 1];
-    ESP_LOGI(tag, "firmware: %s", iotdata_node_firmware_str(ibuf, sizeof(ibuf)));
+        ESP_LOGW(tag, "version: build stamp is unset (cannot determine build time)");
+    ESP_LOGI(tag, "firmware: %s", iotdata_node_firmware_str(buf, IOTDATA_NODE_FIRMWARE_STR_MAX + 1));
 
     return true;
 }

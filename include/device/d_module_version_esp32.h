@@ -102,8 +102,8 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
 static inline const char *version_firmware(char *const buf, const size_t size) {
     const esp_app_desc_t *const app = esp_app_get_description();
     size_t n = 0;
-    if (size > 0)
-        buf[0] = '\0';
+    if (buf != NULL && size > 0)
+        buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, "idf");
     version_sep(buf, size, &n, '/');
     /* idf_ver is "v6.1" or "v6.1-dev-1234-g..." -- the leading 'v' is noise next to a field that

@@ -37,6 +37,7 @@
 #include "iotdata_node_settings.h"
 #include "iotdata_node_firmware.h" /* runtime.h resolves NODE_ROLLBACK through it */
 #include "iotdata_node_runtime.h"
+#include "iotdata_node_schedule.h"
 
 /* --- stubs standing in for an application ------------------------------------------------- */
 
@@ -56,6 +57,9 @@ static bool tx_cb(const uint8_t *p, size_t n) {
    as NO selection because the seam defines absent and zero as the same answer -- which matters for
    SETTINGS, whose selection is a LIST OF KEYS: one zero byte would select the station alone. */
 #define SCOPE_SEL(s) (((s) != 0) ? (const uint8_t *)(const uint8_t[]){ (uint8_t)(s) } : (const uint8_t *)NULL), (uint8_t)(((s) != 0) ? 1u : 0u)
+/* A KEY LIST, for the subjects whose selection is one: unlike SCOPE_SEL a key of 0x00 is a real
+   key and must still travel, so this one never collapses to NULL. */
+#define KEY_SEL(k)   (const uint8_t *)(const uint8_t[]){ (uint8_t)(k) }, (uint8_t)1u
 
 /* THE FILTERS TABLE, scripted. It used to be the CONTENT table here, which was the one an end
    device actually kept -- and that table has since become a STATUS GROUP plus the CONTENT TLV's own
@@ -77,8 +81,9 @@ static bool tbl_row_cb(const uint8_t entry, const uint8_t index, uint8_t *const 
    that has its own suite (§15 step 4). */
 static bool vol_present = false;
 static void vol_cb(iotdata_node_status_content_t *const out) {
-    *out = (iotdata_node_status_content_t){ .present = vol_present, .objects = 3u, .complete = 1u, .manifests = 2u, .bytes_held = 512u,
-                                            .chunks_held = 16u, .chunks_wanted = 112u, .idle_avg_s = 7u, .space_free_bytes = 4096u, .has_space = true, .persistent = true };
+    *out = (iotdata_node_status_content_t){
+        .present = vol_present, .objects = 3u, .complete = 1u, .manifests = 2u, .bytes_held = 512u, .chunks_held = 16u, .chunks_wanted = 112u, .idle_avg_s = 7u, .space_free_bytes = 4096u, .has_space = true, .persistent = true
+    };
 }
 
 /* How many entries of `key` a report carries. */
@@ -294,7 +299,7 @@ int main(void) {
             CHECK(iotdata_node_variant_field_at(v, vl, 0) == iotdata_node_variant_field_id(d0->fields[0].type), "slot 0 is the field the build put there");
 
     /* ask for the names and they come, still keyed per variant */
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_VARIANT_WANT_NAMES), &vp);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_VARIANT_NAMES), &vp);
     CHECK(len > 0, "names reported when asked for");
     cur = 0;
     bool got_name = false, got_entry = false;
@@ -410,7 +415,6 @@ int main(void) {
     /* A written schedule OVERRIDES the node's default; an absent entry DEFERS to it. That is the
        whole composition rule, and it is why every reader takes the default as a parameter. */
     CHECK(iotdata_node_settings_period_s(&settings, IOTDATA_NODE_TLV_STATUS) == 600, "a written period wins, reported in seconds");
-    CHECK(iotdata_node_settings_period_s(NULL, IOTDATA_NODE_TLV_STATUS) == 0, "and a node with no block at all schedules nothing");
     /* a stated entry with no PERIODIC rule says NEVER, which is an answer and not an absence */
     iotdata_node_settings_report_t never = { .subject = IOTDATA_NODE_TLV_VERSION, .rule = { { .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP } } };
     CHECK(iotdata_node_settings_report_set(&settings, &never), "stated");
@@ -447,22 +451,24 @@ int main(void) {
        being one dispatch: the library claims nine types are reportable, and a claim no builder
        honours is what left RECEIVE and CONTENT unanswerable on every node class at once with
        nothing able to see it. Asked of every type the library admits, this header answers all of
-       them -- emptily where it has nothing, because an empty answer is an answer -- except RECEIVE.
-       RECEIVE is the one deliberate hole: its rule is a WINDOW SPECIFICATION rather than a request
-       to report (iotdata_node_settings.h), so a builder would turn every node's window into a
-       six-hour periodic report. H1 decides that. If this test starts failing because a type stopped
-       answering, that is a hole; if it fails because RECEIVE started answering, H1 landed and this
-       assertion is what should change. */
+       them -- emptily where it has nothing, because an empty answer is an answer -- and RECEIVE is
+       no longer the exception. H1 LANDED 2026-11-26, which is the change this comment said to make:
+       the hole was never the builder, it was that RECEIVE's rule is a WINDOW SPECIFICATION rather
+       than a request to report (iotdata_node_settings.h), so a builder ALONE turned every node's
+       window into a six-hour periodic report. The rule is skipped in the scheduler now
+       (_iotdata_node_sched_is_specification), so answering a REQUEST and firing a RULE are finally
+       two different things. If this test starts failing, a type stopped answering and that is a
+       hole. */
     iotdata_node_attach(&n, &plain);
     for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
         if (!iotdata_node_tlv_is_reportable(t))
             continue;
-        const int answered = iotdata_node_build(&n, t, buf, sizeof(buf), SCOPE_SEL(0), NULL);
-        if (t == IOTDATA_NODE_TLV_RECEIVE)
-            CHECK(answered < 0, "RECEIVE is the one type with no builder, and deliberately");
-        else
-            CHECK(answered >= 0, iotdata_node_tlv_name(t));
+        CHECK(iotdata_node_build(&n, t, buf, sizeof(buf), SCOPE_SEL(0), NULL) >= 0, iotdata_node_tlv_name(t));
     }
+    /* AND RECEIVE ANSWERS WHAT IT HAS AND NOTHING MORE. Only TYPES has nothing to say on any node,
+       because no node stores an accepted-types mask (E2/U2). Asking for it is where a key selection
+       earns its keep: understood, and zero pairs back. */
+    CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_RECEIVE, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_RECEIVE_TYPES), NULL) == 0, "`recv types` is an EMPTY report, not a refusal: no node stores that mask (E2/U2)");
     /* and a type the library does NOT call reportable is refused for the opposite reason */
     CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_DISCRIMINATOR, buf, sizeof(buf), SCOPE_SEL(0), NULL) < 0, "an unreportable type is not answered either");
 
@@ -566,6 +572,228 @@ int main(void) {
         const iotdata_node_params_t unreachable = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0u, .receive_window_s = 30u };
         iotdata_node_attach(&n, &unreachable);
         CHECK(iotdata_node_window_every_ms(&n) == 0u, "while 0 stays 0, and still means never");
+    }
+
+    /* WHEN CAN I REACH YOU -- the question a RECEIVE report exists to answer, and the reason H1 was
+       worth closing rather than just naming. A manager probes RECEIVE and gets back "not now, in X".
+     *
+     * The node tracks this already: elapsed_ms since the last window closed, against the cadence.
+       So the delay is a subtraction over state rather than a second opinion about the time, which
+       is why iotdata_node_window_delay_s() takes no clock. */
+    {
+        uint32_t delay_s = 0;
+        iotdata_node_init(&n, 0x0539, NULL, 0u);
+        iotdata_node_attach(&n, &sleeper); /* 60s cadence, 30s window */
+        CHECK(iotdata_node_window_delay_s(&n, &delay_s) && delay_s == 60u, "a fresh node is a full cadence away from its next window");
+        (void)iotdata_node_window_advance(&n, 20u * 1000u);
+        CHECK(iotdata_node_window_delay_s(&n, &delay_s) && delay_s == 40u, "and twenty seconds later, forty to go -- the delay COUNTS DOWN");
+        (void)iotdata_node_window_advance(&n, 40u * 1000u);
+        CHECK(iotdata_node_window_pending(&n) && !iotdata_node_window_delay_s(&n, &delay_s), "once it is due there is no delay to state: the next frame carries the advert");
+        iotdata_node_window_begin(&n, 1000u);
+        CHECK(!iotdata_node_window_delay_s(&n, &delay_s), "nor while the window is OPEN -- absent means now, which is the advert's own convention");
+        /* AND THE REPORT CARRIES IT, which is the half a manager sees. */
+        iotdata_node_init(&n, 0x053A, NULL, 0u);
+        iotdata_node_attach(&n, &sleeper);
+        (void)iotdata_node_window_advance(&n, 15u * 1000u);
+        const int rl = iotdata_node_build(&n, IOTDATA_NODE_TLV_RECEIVE, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_RECEIVE_DELAY_S), NULL);
+        size_t rcur = 0;
+        uint8_t rkey, rvlen;
+        const uint8_t *rval;
+        CHECK(rl > 0 && iotdata_kvr_next(buf, (size_t)rl, &rcur, &rkey, &rval, &rvlen) && rkey == IOTDATA_NODE_RECEIVE_DELAY_S && rvlen == 4, "`recv delay-s` comes back as one u32 pair and nothing else");
+        CHECK(((uint32_t)rval[0] << 24 | (uint32_t)rval[1] << 16 | (uint32_t)rval[2] << 8 | rval[3]) == 45u, "and it says 45 seconds, which is the cadence less the fifteen that passed");
+        /* A NODE THAT NEVER OPENS A WINDOW states no delay either -- see the ambiguity named on
+           iotdata_node_window_delay_s(): absent reads as "now", and DELAY_S_MAX would be a worse
+           lie than silence. */
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0u, .receive_window_s = 30u });
+        CHECK(!iotdata_node_window_delay_s(&n, &delay_s), "a cadence of zero means never, and never is not a delay");
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+
+    printf("\nthe room in a report, and the limits of the numbers around it\n");
+    {
+        /* THE MEASURED CEILINGS, which the header states as 246 and 240 and which are the reason
+           iotdata_node_value_room() exists at all (the X2 bug). Pinned so that a change to the
+           header or presence overhead shows up here rather than as a report that silently comes
+           back EMPTY -- a kv block of 256 reads as length 0 through a uint8_t. */
+        CHECK(iotdata_node_value_room(IOTDATA_MAX_PACKET_SIZE, false) == 246u, "a lone report has 246 bytes of value room in a full packet");
+        CHECK(iotdata_node_value_room(IOTDATA_MAX_PACKET_SIZE, true) == 240u, "and 240 with a PARTIAL riding along");
+        CHECK(iotdata_node_value_room(IOTDATA_MAX_PACKET_SIZE, false) - iotdata_node_value_room(IOTDATA_MAX_PACKET_SIZE, true) == IOTDATA_NODE_PARTIAL_TLV_BYTES, "the difference between them IS the partial's own cost, not a guess");
+
+        /* A PACKET TOO SMALL TO HOLD A HEADER HAS NO ROOM, and says 0 rather than underflowing --
+           the subtraction is unsigned, so getting this wrong gives a room of about four billion. */
+        CHECK(iotdata_node_value_room(0u, false) == 0u, "a packet of nothing has no room");
+        CHECK(iotdata_node_value_room(1u, false) == 0u, "nor has one of a single byte");
+        CHECK(iotdata_node_value_room(8u, true) == 0u, "nor a tiny one that must also carry a partial");
+        {
+            /* THE EXACT KNEE: the first packet size with any room at all, found rather than
+               asserted, so the claim survives a change to the overhead. */
+            size_t first = 0;
+            for (size_t probe = 0; probe <= IOTDATA_MAX_PACKET_SIZE; probe++)
+                if (iotdata_node_value_room(probe, false) > 0u) {
+                    first = probe;
+                    break;
+                }
+            CHECK(first > 0u, "there is a smallest packet that has room for something");
+            CHECK(iotdata_node_value_room(first - 1u, false) == 0u, "one byte below it has none");
+            CHECK(iotdata_node_value_room(first, false) == 1u, "and at it there is room for exactly one byte");
+        }
+        /* AND IT IS CAPPED BY WHAT A TLV LENGTH CAN SAY, however big the packet. */
+        CHECK(iotdata_node_value_room(100000u, false) == (size_t)IOTDATA_TLV_LENGTH_MAX, "a huge packet is still capped at the widest length a TLV can state");
+
+        /* THE PACKET BUDGET's own three cases. */
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .packet_max = 0u });
+        CHECK(iotdata_node_packet_budget(&n) == (size_t)IOTDATA_MAX_PACKET_SIZE, "packet_max 0 means the protocol's own maximum");
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .packet_max = 1u });
+        CHECK(iotdata_node_packet_budget(&n) == 1u, "a one-byte limit is honoured, absurd though it is");
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .packet_max = 65535u });
+        CHECK(iotdata_node_packet_budget(&n) == (size_t)IOTDATA_MAX_PACKET_SIZE, "and one larger than the protocol allows is clamped down, not trusted");
+
+        /* THE CADENCE SATURATES rather than wrapping. A uint32 of milliseconds runs out at 49.7
+           days, and an absurd cadence must not wrap round into a frantic one -- which is the
+           difference between a node that never listens and one that never stops. */
+        const uint32_t knee = 0xFFFFFFFFu / 1000u;
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .receive_every_s = knee });
+        CHECK(iotdata_node_window_every_ms(&n) == knee * 1000u, "the largest cadence that fits in milliseconds converts exactly");
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .receive_every_s = knee + 1u });
+        CHECK(iotdata_node_window_every_ms(&n) == 0xFFFFFFFFu, "ONE SECOND MORE saturates, rather than wrapping to something frantic");
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .receive_every_s = 0xFFFFFFFFu });
+        CHECK(iotdata_node_window_every_ms(&n) == 0xFFFFFFFFu, "and so does the largest cadence expressible");
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .receive_every_s = 0u });
+        CHECK(iotdata_node_window_every_ms(&n) == 0u, "while zero stays zero, because zero already means never");
+
+        /* THE WINDOW cannot overflow at all -- u16 seconds is 18.2 hours -- and the top of it is
+           still exact rather than clipped. */
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .receive_window_s = 65535u });
+        CHECK(iotdata_node_window_s(&n) == 65535u, "the widest window a u16 can hold survives");
+        CHECK(iotdata_node_window_ms(&n) == 65535u * 1000u, "and converts to milliseconds without wrapping");
+
+        /* THE STATION's own range, at both ends and one inside each. */
+        iotdata_node_init(&n, 1u, NULL, 0u);
+        CHECK(!iotdata_node_station_adopt(&n, 0u), "station 0 is not a station and is refused");
+        CHECK(!iotdata_node_station_adopt(&n, IOTDATA_STATION_MAX), "nor is the one past the top of the range");
+        CHECK(iotdata_node_station_adopt(&n, IOTDATA_STATION_MAX - 1u), "the highest real station is adopted");
+        CHECK(iotdata_node_station(&n) == IOTDATA_STATION_MAX - 1u, "and is what the node then reports");
+        CHECK(!iotdata_node_station_adopt(&n, IOTDATA_STATION_MAX - 1u), "adopting the station we already are changes nothing");
+
+        /* THE SEQUENCE WRAPS through the library's own successor, and adopting resets it -- which
+           matters because a receiver dedupes on (station, sequence). */
+        iotdata_node_init(&n, 1u, NULL, 0u);
+        CHECK(iotdata_node_sequence(&n) == 0u, "a fresh node starts at sequence 0");
+        iotdata_node_sequence_used(&n);
+        CHECK(iotdata_node_sequence(&n) == iotdata_sequence_next(0u), "and advances by the library's own rule, not by ++");
+        (void)iotdata_node_station_adopt(&n, 42u);
+        CHECK(iotdata_node_sequence(&n) == 0u, "adopting a new station restarts the sequence: it is that pair a receiver dedupes on");
+
+        /* A FRAME SHORTER THAN THE SMALLEST PACKET is refused on its length alone, before anything
+           reads a byte of it. */
+        {
+            uint8_t tiny[IOTDATA_MIN_PACKET_SIZE];
+            memset(tiny, 0, sizeof(tiny));
+            bool rb = false;
+            CHECK(!iotdata_node_on_frame(&n, tiny, 0u, 0u, &rb), "a frame of no bytes is refused");
+            CHECK(!iotdata_node_on_frame(&n, tiny, IOTDATA_MIN_PACKET_SIZE - 1u, 0u, &rb), "and one a single byte short of the minimum");
+        }
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+
+    /* AN UNATTACHED NODE IS A REAL CONFIGURATION. The gateway's and the relay's own node layers
+     * keep their state in their own structs and never call iotdata_node_attach(), which is exactly
+     * why iotdata_node_value_room() takes a packet size rather than a node -- the header says so in
+     * as many words. So `n->cfg == NULL` is a supported state and not a programming error, and
+     * every accessor must answer rather than fault.
+     *
+     * UNTIL 2026-11-26 ALMOST ALL OF THEM FAULTED. One -- window_delay_s -- was guarded, with a
+     * note that the relay's suite caught it "the moment this function was first written without
+     * it"; the hazard was understood and then not generalised. */
+    printf("\na node whose parameters were never attached answers, rather than faulting\n");
+    {
+        iotdata_node_t u;
+        iotdata_node_init(&u, 0x111u, NULL, 0u); /* no attach, deliberately */
+        CHECK(iotdata_node_params(&u) == NULL, "it has no parameters, and says so");
+        CHECK(iotdata_node_window_s(&u) == 0u, "no window");
+        CHECK(iotdata_node_window_every_s(&u) == 0u, "no cadence");
+        CHECK(iotdata_node_window_ms(&u) == 0u, "and neither in milliseconds");
+        CHECK(iotdata_node_window_every_ms(&u) == 0u, "nor the saturating one");
+        CHECK(iotdata_node_packet_budget(&u) == (size_t)IOTDATA_MAX_PACKET_SIZE, "its packet budget is the protocol's maximum: the same answer as an attached node that named no limit");
+        CHECK(!iotdata_node_window_pending(&u), "no window is pending");
+        CHECK(!iotdata_node_window_active(&u, 1000u), "and none is active -- NOT always-on: a node nobody configured is unconfigured, not listening");
+        CHECK(!iotdata_node_window_advance(&u, 60000u), "time passing brings no window due");
+        {
+            uint32_t d;
+            CHECK(!iotdata_node_window_delay_s(&u, &d), "and there is no delay to state");
+        }
+        CHECK(iotdata_node_station(&u) == 0x111u, "its station still works, because that is its own and not the parameters'");
+        CHECK(iotdata_node_build_version(&u, buf, sizeof(buf), NULL, 0u) == -1, "VERSION cannot be built");
+        CHECK(iotdata_node_build_status(&u, buf, sizeof(buf), NULL, 0u, NULL) == -1, "nor STATUS");
+        CHECK(iotdata_node_build_control(&u, buf, sizeof(buf), NULL, 0u) == -1, "nor CONTROL");
+        CHECK(iotdata_node_build_settings(&u, buf, sizeof(buf), NULL, 0u) == -1, "nor SETTINGS");
+        CHECK(iotdata_node_build_receive(&u, buf, sizeof(buf), NULL, 0u) == -1, "nor RECEIVE");
+        CHECK(iotdata_node_build_config(&u, buf, sizeof(buf), NULL, 0u, NULL) == -1, "nor CONFIG");
+        CHECK(iotdata_node_build_content(&u, buf, sizeof(buf), NULL, 0u, NULL) == -1, "nor CONTENT");
+        CHECK(iotdata_node_build_diagnostics(&u, buf, sizeof(buf), NULL) == -1, "nor DIAGNOSTICS");
+        CHECK(!iotdata_node_report(&u, IOTDATA_NODE_TLV_VERSION), "and nothing can be reported, because there is no transmit function to report with");
+        CHECK(!iotdata_node_receive_announce(&u), "nor a window advertised");
+        {
+            bool rb = false;
+            iotdata_node_process_config(&u, buf, 4u, &rb);
+            CHECK(!rb, "a CONFIG block reaches nobody and demands no reboot");
+        }
+        {
+            bool rb = false;
+            iotdata_node_process_control(&u, buf, 4u, 0u, &rb);
+            CHECK(!rb, "and so does a CONTROL block");
+        }
+        {
+            bool rb = false;
+            iotdata_node_process_settings(&u, buf, 4u, &rb);
+            CHECK(!rb, "and a SETTINGS block");
+        }
+    }
+
+    /* ------------------------------------------------------------------------------------- */
+    /* NULL: every pointer, on every function that takes one, other than the context pointer, which is always asserted
+     */
+    printf("\nevery pointer may be NULL, and each answers with its own neutral value\n");
+    {
+        {
+            static iotdata_node_settings_t se;
+            iotdata_node_settings_defaults(&se, 0x537u);
+            CHECK(!iotdata_node_bind(&n, NULL, 1u), "bind: refused");
+        }
+        CHECK(!iotdata_node_station_restore(&n, NULL), "station_restore with no settings: refused");
+        CHECK(!iotdata_node_window_delay_s(&n, NULL), "window_delay_s with nowhere to report: false");
+        CHECK(iotdata_node_build_version(&n, NULL, sizeof(buf), NULL, 0u) == -1, "build_version with no buffer: -1");
+        CHECK(iotdata_node_build_variant(&n, NULL, sizeof(buf), NULL, 0u, NULL) == -1, "build_variant with no buffer: -1");
+        CHECK(iotdata_node_build_status(&n, buf, sizeof(buf), NULL, 0u, NULL) == -1, "build_status: -1");
+        CHECK(iotdata_node_build_config(&n, buf, sizeof(buf), NULL, 0u, NULL) == -1, "build_config: -1");
+        CHECK(iotdata_node_build_control(&n, buf, sizeof(buf), NULL, 0u) == -1, "build_control: -1");
+        CHECK(iotdata_node_build_diagnostics(&n, buf, sizeof(buf), NULL) == -1, "build_diagnostics: -1");
+        CHECK(iotdata_node_build_settings(&n, buf, sizeof(buf), NULL, 0u) == -1, "build_settings: -1");
+        CHECK(iotdata_node_build_receive(&n, buf, sizeof(buf), NULL, 0u) == -1, "build_receive: -1");
+        CHECK(iotdata_node_build_content(&n, buf, sizeof(buf), NULL, 0u, NULL) == -1, "build_content: -1");
+        CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_VERSION, buf, sizeof(buf), NULL, 0u, NULL) == -1, "build: -1");
+        CHECK(!iotdata_node_report_paged(&n, IOTDATA_NODE_TLV_VERSION, NULL, 0u, NULL), "report_paged: false");
+        CHECK(!iotdata_node_report_select(&n, IOTDATA_NODE_TLV_VERSION, NULL, 0u), "report_select: false");
+        /* THE VOID ONES: nothing to return, so what is asserted is that the call is survivable and
+           that it did not quietly touch the node beside it. */
+        iotdata_node_attach(&n, NULL);
+        iotdata_node_init(&n, 1u, NULL, 0u);
+        iotdata_node_build_attach(&n, NULL, NULL);
+        /* AND THE KV BLOCK, which is the one pointer here that comes off the air. */
+        iotdata_node_attach(&n, &(const iotdata_node_params_t){ .tx = tx_cb });
+        {
+            bool rb = false;
+            iotdata_node_process_config(&n, NULL, 4u, &rb);
+            iotdata_node_process_control(&n, NULL, 4u, 0u, &rb);
+            iotdata_node_process_settings(&n, NULL, 4u, &rb);
+            CHECK(!rb, "and with no kv block -- a length but no bytes -- they do nothing rather than read through it");
+        }
+        iotdata_node_process_config(&n, buf, 4u, NULL);
+        iotdata_node_process_control(&n, buf, 4u, 0u, NULL);
+        CHECK(true, "a caller that cannot reboot may pass no flag: that one IS optional");
+        CHECK(true, "every void call above returned");
     }
 
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);

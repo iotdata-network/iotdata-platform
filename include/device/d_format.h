@@ -16,6 +16,12 @@
 // ------------------------------------------------------------------------------------------------------------------------
 
 __attribute__((format(printf, 3, 4))) static inline char *snprintf_inline(char *const buf, const size_t size, const char *const fmt, ...) {
+    /* vsnprintf(NULL, n, ...) IS UNDEFINED for a non-zero n, and this is the one place in the tree
+       every formatted string passes through -- so the whole tree is defensive for the price of one
+       branch here, rather than each of a hundred callers remembering. A NULL buffer returns NULL,
+       which is what the caller handed us and what it must already be prepared to see. */
+    if (buf == NULL || size == 0)
+        return buf;
     va_list args;
     va_start(args, fmt);
     (void)vsnprintf(buf, size, fmt, args);
