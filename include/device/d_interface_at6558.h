@@ -553,7 +553,7 @@ esp_err_t gnss_read(gnss_reading_t *const out, const gnss_read_flags_t flags, co
 // #define GNSS_QUALITY_TLV_SIZE 5
 
 // int gnss_quality_tlv_pack(const gnss_reading_t *const r, uint8_t *const buf, const size_t cap) {
-//     if (r == NULL || buf == NULL || cap < (size_t)GNSS_QUALITY_TLV_SIZE)
+//     if (!r || !buf || cap < (size_t)GNSS_QUALITY_TLV_SIZE)
 //         return 0;
 //     const int hdop_x10 = (r->hdop > 0.0f) ? (int)(r->hdop * 10.0f + 0.5f) : 0;
 //     const int alt_m = (int)(r->altitude + (r->altitude < 0.0f ? -0.5f : 0.5f));

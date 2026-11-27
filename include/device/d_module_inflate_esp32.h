@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
 
 #include "miniz.h"
 
@@ -54,6 +55,7 @@ typedef struct {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _inflate_esp32_release(inflate_esp32_t *const s) {
+    assert(s);
     if (s->d) {
         free(s->d);
         s->d = NULL;
@@ -68,15 +70,14 @@ static inline void _inflate_esp32_release(inflate_esp32_t *const s) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool _inflate_esp32_begin(void *const ctx) {
+    assert(ctx);
     inflate_esp32_t *const s = (inflate_esp32_t *)ctx;
-    if (s == NULL)
-        return false;
     _inflate_esp32_release(s);
-    if ((s->d = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor))) == NULL) {
+    if (!(s->d = (tinfl_decompressor *)malloc(sizeof(tinfl_decompressor)))) {
         ESP_LOGE(__tag_device_inflate, "begin: %u bytes refused", (unsigned)sizeof(tinfl_decompressor));
         return false;
     }
-    if ((s->dict = (uint8_t *)malloc(TINFL_LZ_DICT_SIZE)) == NULL) {
+    if (!(s->dict = (uint8_t *)malloc(TINFL_LZ_DICT_SIZE))) {
         ESP_LOGE(__tag_device_inflate, "begin: %u bytes refused", (unsigned)TINFL_LZ_DICT_SIZE);
         free(s->d);
         s->d = NULL;
@@ -93,49 +94,51 @@ static inline bool _inflate_esp32_begin(void *const ctx) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline int _inflate_esp32_step(void *const ctx, const void *const in, const size_t inlen, size_t *const consumed, void *const out, const size_t outlen) {
+    assert(ctx);
     inflate_esp32_t *const s = (inflate_esp32_t *)ctx;
-    if (consumed != NULL)
+    if (consumed)
         *consumed = 0u;
-    if (s == NULL || !s->open || out == NULL || outlen == 0u)
-        return -1;
+    if (s->open && out && outlen > 0) {
 
-    /* the backlog, if the last call made more than the caller could take */
-    if (s->pending > 0u) {
+        /* the backlog, if the last call made more than the caller could take */
+        if (s->pending > 0u) {
+            const size_t give = (s->pending < outlen) ? s->pending : outlen;
+            memcpy(out, &s->dict[s->pending_at], give);
+            s->pending_at += give;
+            s->pending -= give;
+            return (int)give;
+        }
+        if (s->done)
+            return 0; /* nothing left, and nothing consumed: the caller's end() decides if that is right */
+
+        size_t in_bytes = inlen;
+        size_t out_bytes = TINFL_LZ_DICT_SIZE - s->dict_ofs; /* to the end of the window, never past it */
+        const mz_uint32 flags = (inlen > 0u) ? (mz_uint32)TINFL_FLAG_HAS_MORE_INPUT : 0u;
+        const tinfl_status st = tinfl_decompress(s->d, (const mz_uint8 *)in, &in_bytes, s->dict, &s->dict[s->dict_ofs], &out_bytes, flags);
+        if (st < TINFL_STATUS_DONE) {
+            ESP_LOGE(__tag_device_inflate, "step: tinfl says %d after %llu in / %llu out", (int)st, (unsigned long long)s->in_total, (unsigned long long)s->out_total);
+            return -1;
+        }
+        if (consumed)
+            *consumed = in_bytes;
+        s->in_total += in_bytes;
+        s->out_total += out_bytes;
+        if (st == TINFL_STATUS_DONE)
+            s->done = true;
+
+        s->pending_at = s->dict_ofs;
+        s->pending = out_bytes;
+        s->dict_ofs = (s->dict_ofs + out_bytes) & (size_t)(TINFL_LZ_DICT_SIZE - 1u);
+
         const size_t give = (s->pending < outlen) ? s->pending : outlen;
-        memcpy(out, &s->dict[s->pending_at], give);
-        s->pending_at += give;
-        s->pending -= give;
+        if (give > 0u) {
+            memcpy(out, &s->dict[s->pending_at], give);
+            s->pending_at += give;
+            s->pending -= give;
+        }
         return (int)give;
     }
-    if (s->done)
-        return 0; /* nothing left, and nothing consumed: the caller's end() decides if that is right */
-
-    size_t in_bytes = inlen;
-    size_t out_bytes = TINFL_LZ_DICT_SIZE - s->dict_ofs; /* to the end of the window, never past it */
-    const mz_uint32 flags = (inlen > 0u) ? (mz_uint32)TINFL_FLAG_HAS_MORE_INPUT : 0u;
-    const tinfl_status st = tinfl_decompress(s->d, (const mz_uint8 *)in, &in_bytes, s->dict, &s->dict[s->dict_ofs], &out_bytes, flags);
-    if (st < TINFL_STATUS_DONE) {
-        ESP_LOGE(__tag_device_inflate, "step: tinfl says %d after %llu in / %llu out", (int)st, (unsigned long long)s->in_total, (unsigned long long)s->out_total);
-        return -1;
-    }
-    if (consumed != NULL)
-        *consumed = in_bytes;
-    s->in_total += in_bytes;
-    s->out_total += out_bytes;
-    if (st == TINFL_STATUS_DONE)
-        s->done = true;
-
-    s->pending_at = s->dict_ofs;
-    s->pending = out_bytes;
-    s->dict_ofs = (s->dict_ofs + out_bytes) & (size_t)(TINFL_LZ_DICT_SIZE - 1u);
-
-    const size_t give = (s->pending < outlen) ? s->pending : outlen;
-    if (give > 0u) {
-        memcpy(out, &s->dict[s->pending_at], give);
-        s->pending_at += give;
-        s->pending -= give;
-    }
-    return (int)give;
+    return -1;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -143,29 +146,29 @@ static inline int _inflate_esp32_step(void *const ctx, const void *const in, con
 /* The stream ENDED, rather than ran out. tinfl says DONE only when it has read a final block, so a
    truncated payload is caught here and not as a hash mismatch three steps later. */
 static inline bool _inflate_esp32_end(void *const ctx) {
+    assert(ctx);
     inflate_esp32_t *const s = (inflate_esp32_t *)ctx;
-    if (s == NULL || !s->open)
-        return false;
-    const bool ok = s->done && s->pending == 0u;
-    if (!ok)
-        ESP_LOGW(__tag_device_inflate, "end: stream %s after %llu in / %llu out", s->done ? "has output left" : "did not finish", (unsigned long long)s->in_total, (unsigned long long)s->out_total);
-    _inflate_esp32_release(s);
+    bool ok = false;
+    if (s->open) {
+        if (!(ok = s->done && s->pending == 0u))
+            ESP_LOGW(__tag_device_inflate, "end: stream %s after %llu in / %llu out", s->done ? "has output left" : "did not finish", (unsigned long long)s->in_total, (unsigned long long)s->out_total);
+        _inflate_esp32_release(s);
+    }
     return ok;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _inflate_esp32_abort(void *const ctx) {
+    assert(ctx);
     inflate_esp32_t *const s = (inflate_esp32_t *)ctx;
-    if (s != NULL)
-        _inflate_esp32_release(s);
+    _inflate_esp32_release(s);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const ota_codec_t *inflate_esp32_init(inflate_esp32_t *const s) {
-    if (s == NULL)
-        return NULL;
+    assert(s);
     *s = (inflate_esp32_t){ 0 };
     s->_ota_codec = (const ota_codec_t){
         .ctx = s,

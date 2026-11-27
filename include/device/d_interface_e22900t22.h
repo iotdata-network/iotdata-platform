@@ -718,10 +718,10 @@ static void _lora_hex_emit(const char *const line) {
 
 esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, int *const out_rssi_dbm, const int first_byte_timeout_ms) {
 
-    ESP_RETURN_ON_FALSE(buf != NULL && out_len != NULL && max > 0, ESP_ERR_INVALID_ARG, __tag_device_e22900t22, "read: bad args");
+    ESP_RETURN_ON_FALSE(buf && out_len && max > 0, ESP_ERR_INVALID_ARG, __tag_device_e22900t22, "read: bad args");
 
     *out_len = 0;
-    if (out_rssi_dbm != NULL)
+    if (out_rssi_dbm)
         *out_rssi_dbm = LORA_RSSI_NONE;
 
 #if LORA_RX_FORENSICS
@@ -750,7 +750,7 @@ esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, in
             ESP_LOGW(__tag_device_e22900t22, "rx-forensic: DROPPED TAIL, %u bytes [%s] -- the remainder of the packet that split, not a frame", (unsigned)total, _lora_rx_hex(hex, sizeof(hex), buf, total));
             return ESP_OK; /* *out_len stays 0: nothing arrived that we can honestly hand upwards */
         }
-        if (out_rssi_dbm != NULL)
+        if (out_rssi_dbm)
             *out_rssi_dbm = _e22_rssi_dbm(buf[total - 1]);
 #if LORA_RX_FORENSICS
         /* 0x00 and 0xFF are the two values the module never legitimately reports: -256 dBm is
@@ -777,7 +777,7 @@ esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, in
     *out_len = (int)total;
 
     if (*out_len > 0) {
-        ESP_LOGD(__tag_device_e22900t22, "read: %d bytes, rssi=%d dBm", *out_len, out_rssi_dbm != NULL ? *out_rssi_dbm : 0);
+        ESP_LOGD(__tag_device_e22900t22, "read: %d bytes, rssi=%d dBm", *out_len, out_rssi_dbm ? *out_rssi_dbm : 0);
         d_bytes_hex_log(_lora_hex_emit, buf, *out_len);
     }
 

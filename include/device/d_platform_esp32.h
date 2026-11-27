@@ -106,7 +106,7 @@ static inline uint32_t platform_identity_alt32(void) {
 }
 
 static inline const char *platform_identity_alt_name(char *const buf, const size_t size) {
-    if (buf != NULL && size > 0)
+    if (buf && size > 0)
         buf[0] = '\0';
     return buf;
 }

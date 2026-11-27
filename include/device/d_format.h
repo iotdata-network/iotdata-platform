@@ -20,12 +20,12 @@ __attribute__((format(printf, 3, 4))) static inline char *snprintf_inline(char *
        every formatted string passes through -- so the whole tree is defensive for the price of one
        branch here, rather than each of a hundred callers remembering. A NULL buffer returns NULL,
        which is what the caller handed us and what it must already be prepared to see. */
-    if (buf == NULL || size == 0)
-        return buf;
-    va_list args;
-    va_start(args, fmt);
-    (void)vsnprintf(buf, size, fmt, args);
-    va_end(args);
+    if (buf && size > 0) {
+        va_list args;
+        va_start(args, fmt);
+        (void)vsnprintf(buf, size, fmt, args);
+        va_end(args);
+    }
     return buf;
 }
 
@@ -43,15 +43,15 @@ __attribute__((format(printf, 3, 4))) static inline char *snprintf_inline(char *
  * than lost or overrun.
  */
 static inline void version_append(char *const dst, const size_t size, size_t *const n, const char *const src) {
-    if (dst != NULL && size > 0) {
-        for (const char *p = src; p != NULL && *p != '\0' && *n + 1u < size; p++)
+    if (dst && size > 0) {
+        for (const char *p = src; p && *p != '\0' && *n + 1u < size; p++)
             dst[(*n)++] = (*p == '/' || *p == '+' || *p == ',' || *p == ' ' || *p < 0x20) ? '-' : ((*p >= 'A' && *p <= 'Z') ? (char)(*p + ('a' - 'A')) : *p);
         dst[*n] = '\0';
     }
 }
 
 static inline void version_sep(char *const dst, const size_t size, size_t *const n, const char ch) {
-    if (dst != NULL && size > 0 && *n + 1u < size) {
+    if (dst && size > 0 && *n + 1u < size) {
         dst[(*n)++] = ch;
         dst[*n] = '\0';
     }
@@ -131,34 +131,35 @@ static inline char *secs2str(const long sec, char *const out, const int len) {
  */
 static inline bool format_hexdump_line(char *const out, const size_t size, const uint8_t *const data, const size_t len, const size_t offset) {
     static const char hexdigit[] = "0123456789ABCDEF";
-    if (out == NULL || size < FORMAT_HEXDUMP_LINE_MAX || data == NULL || offset >= len)
-        return false; /* a diagnostic that does not fit is refused, not silently cut short */
-    size_t n = 0;
-    out[n++] = '[';
-    for (int shift = 12; shift >= 0; shift -= 4) /* 4 digits: frames are far below 64K */
-        out[n++] = hexdigit[(offset >> shift) & 0xFu];
-    out[n++] = ']';
-    out[n++] = ' ';
-    for (size_t i = 0; i < FORMAT_HEXDUMP_COLUMNS; i++) {
-        if (i == FORMAT_HEXDUMP_COLUMNS / 2)
-            out[n++] = ' '; /* a gap at the halfway mark, to count columns by eye */
-        if (offset + i < len) {
-            const uint8_t b = data[offset + i];
-            out[n++] = hexdigit[b >> 4];
-            out[n++] = hexdigit[b & 0x0Fu];
-        } else {
-            out[n++] = ' ';
+    if (out && size >= FORMAT_HEXDUMP_LINE_MAX && data && offset < len) {
+        size_t n = 0;
+        out[n++] = '[';
+        for (int shift = 12; shift >= 0; shift -= 4) /* 4 digits: frames are far below 64K */
+            out[n++] = hexdigit[(offset >> shift) & 0xFu];
+        out[n++] = ']';
+        out[n++] = ' ';
+        for (size_t i = 0; i < FORMAT_HEXDUMP_COLUMNS; i++) {
+            if (i == FORMAT_HEXDUMP_COLUMNS / 2)
+                out[n++] = ' '; /* a gap at the halfway mark, to count columns by eye */
+            if (offset + i < len) {
+                const uint8_t b = data[offset + i];
+                out[n++] = hexdigit[b >> 4];
+                out[n++] = hexdigit[b & 0x0Fu];
+            } else {
+                out[n++] = ' ';
+                out[n++] = ' ';
+            }
             out[n++] = ' ';
         }
-        out[n++] = ' ';
+        /* delimited, so trailing spaces in a short last line are unambiguous */
+        out[n++] = '|';
+        for (size_t i = 0; i < FORMAT_HEXDUMP_COLUMNS; i++)
+            out[n++] = (offset + i < len) ? (isprint(data[offset + i]) ? (char)data[offset + i] : '.') : ' ';
+        out[n++] = '|';
+        out[n] = '\0';
+        return true;
     }
-    /* delimited, so trailing spaces in a short last line are unambiguous */
-    out[n++] = '|';
-    for (size_t i = 0; i < FORMAT_HEXDUMP_COLUMNS; i++)
-        out[n++] = (offset + i < len) ? (isprint(data[offset + i]) ? (char)data[offset + i] : '.') : ' ';
-    out[n++] = '|';
-    out[n] = '\0';
-    return true;
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

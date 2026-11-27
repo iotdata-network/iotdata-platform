@@ -964,11 +964,12 @@ static void test_control_argv_agrees(void) {
     uint8_t key = 0, vlen = 0;
     const uint8_t *val = NULL;
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen), "one entry");
-    CHECK(key == IOTDATA_NODE_CONTROL_CONTROL, "a CONTROL");
-    CHECK(vlen == 5u, "subject, action and three bytes of id");
-    CHECK(val[0] == IOTDATA_NODE_TLV_CONTENT && val[1] == IOTDATA_NODE_ACTION_CONTENT_DELETE, "for the store");
+    CHECK(iotdata_node_control_tlv(c) == (uint8_t)IOTDATA_NODE_TLV_CONTROL, "a CONTROL");
+    CHECK(key == IOTDATA_NODE_TLV_CONTENT, "keyed by its SUBJECT, which is the content store");
+    CHECK(vlen == 4u, "action and three bytes of id -- the subject is the key, not the first byte");
+    CHECK(val[0] == IOTDATA_NODE_ACTION_CONTENT_DELETE, "and the value leads with the verb");
     uint32_t id = 0u;
-    CHECK(_iotdata_node_content_control_id(val + 2, (uint8_t)(vlen - 2u), &id), "the handler reads it");
+    CHECK(_iotdata_node_content_control_id(val + 1, (uint8_t)(vlen - 1u), &id), "the handler reads it");
     CHECK(id == 0x1a2b3cu, "as the same id");
 
     /* And what is not an id is refused before it can be mistaken for one. */

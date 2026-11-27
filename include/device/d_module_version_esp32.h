@@ -102,14 +102,14 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
 static inline const char *version_firmware(char *const buf, const size_t size) {
     const esp_app_desc_t *const app = esp_app_get_description();
     size_t n = 0;
-    if (buf != NULL && size > 0)
+    if (buf && size > 0)
         buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, "idf");
     version_sep(buf, size, &n, '/');
     /* idf_ver is "v6.1" or "v6.1-dev-1234-g..." -- the leading 'v' is noise next to a field that
        already says which stack this is, and everything from the first non-version character is
        provenance rather than version */
-    const char *v = (app != NULL && app->idf_ver[0] != '\0') ? app->idf_ver : "unknown";
+    const char *v = (app && app->idf_ver[0] != '\0') ? app->idf_ver : "unknown";
     if (*v == 'v' || *v == 'V')
         v++;
     char ver[16];
@@ -124,7 +124,7 @@ static inline const char *version_firmware(char *const buf, const size_t size) {
 #if defined(ESP_BOOTLOADER_DESC_MAGIC_WORD)
     /* the bootloader is the [+low] part: flashed separately, and it outlives an OTA */
     const esp_bootloader_desc_t *const bl = esp_bootloader_get_description();
-    if (bl != NULL) {
+    if (bl) {
         char blv[12];
         version_sep(buf, size, &n, '+');
         version_append(buf, size, &n, snprintf_inline(blv, sizeof(blv), "bl%u", (unsigned)bl->version));
@@ -148,14 +148,14 @@ static inline bool version_image(uint8_t *const out, const size_t size) {
     static bool done = false, have = false;
     if (!done) {
         const esp_partition_t *const running = esp_ota_get_running_partition();
-        if (running != NULL && esp_partition_get_sha256(running, hash) == ESP_OK)
+        if (running && esp_partition_get_sha256(running, hash) == ESP_OK)
             have = true;
         done = true;
     }
     /* THE CALLER SAYS HOW MUCH OF THE DIGEST IT WANTS, because the field's width is the protocol's
        business and not this header's -- it takes the leading bytes, which is what a truncated
        digest means everywhere else. */
-    if (out == NULL || size == 0 || size > sizeof(hash) || !have)
+    if (!out || size == 0 || size > sizeof(hash) || !have)
         return false;
     memcpy(out, hash, size);
     return true;
@@ -183,7 +183,7 @@ static inline bool version_stamp(char *const buf, const size_t size) {
     const esp_app_desc_t *const app = esp_app_get_description();
     int mday = 0, year = 0, hour = 0, minute = 0;
     /* app->date is __DATE__, "Sep 12 2026", with the day space-padded; app->time is "17:45:09" */
-    const int m = (app != NULL) ? _version_month(app->date) : 0;
+    const int m = app ? _version_month(app->date) : 0;
     if (m <= 0 || sscanf(app->date + 3, "%d %d", &mday, &year) != 2 || sscanf(app->time, "%d:%d", &hour, &minute) != 2)
         return false;
     (void)snprintf_inline(buf, size, "%04d%02d%02d%02d%02d", year, m, mday, hour, minute);

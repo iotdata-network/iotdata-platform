@@ -507,6 +507,24 @@ static void iapp_fail(iapp_state_t *const as) {
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* The node layer's boot lines, in this application's logging -- see iotdata_node_platform_print_fn.
+   PLATFORM_LOG_* is an ordered ceiling (ERROR 1 < WARN 2 < INFO 3). */
+static void _iapp_platform_print(const platform_log_level_t level, const char *const what, const char *const detail) {
+    if (level <= PLATFORM_LOG_WARN)
+        ESP_LOGW(__tag_iapp, "%s: %s", what, detail);
+    else
+        ESP_LOGI(__tag_iapp, "%s: %s", what, detail);
+}
+
+/* THE FITTED-HARDWARE PROBE, cold boot only, called through the caps hook. `battery_present` is this
+   template's own fact about the same probe, and the descriptor's func_init_rtc is the one place an
+   application built on this template adds capabilities of its own. */
+static void _iapp_platform_caps(iotdata_node_version_caps_t *const caps) {
+    iapp_state.operating->battery_present = BATTERY_PROBE ? battery_probe() : false;
+    if (app_spec->func_init_rtc)
+        (void)app_spec->func_init_rtc(&app_state, &iapp_state.operating->node, caps);
+}
+
 static bool iapp_init(iapp_state_t *const as) {
 
     const app_descr_t *const ad = app_spec;
@@ -514,10 +532,8 @@ static bool iapp_init(iapp_state_t *const as) {
     const esp_reset_reason_t reset_reason = esp_reset_reason();
     const bool restarted = (reset_reason != ESP_RST_DEEPSLEEP);
 
-    iotdata_node_diagnostics_emit_set(_iapp_diagnostics_emit);
-    if (!iotdata_node_diagnostics_begin((uint8_t)reset_reason, restarted))
+    if (!iotdata_node_platform_diagnostics_begin(_iapp_diagnostics_emit))
         ESP_LOGW(__tag_iapp, "diag: the recorder did not start");
-    iotdata_node_diagnostics_flush();
 
     iotdata_node_t *const node = &as->operating->node;
 
@@ -525,7 +541,7 @@ static bool iapp_init(iapp_state_t *const as) {
     if (restarted)
         as->operating->restarts++;
 
-    const bool cold_boot = reset_reason == ESP_RST_USB || !_RTC_DATA_VALID(as->operating, IAPP_STATE_MAGIC);
+    const bool cold_boot = IOTDATA_NODE_PLATFORM_COLD_BOOT(as->operating, IAPP_STATE_MAGIC);
     const int16_t brownout_mv = cold_boot ? 0 : as->operating->battery_mv;
     if (cold_boot) {
         _RTC_DATA_INIT(as->operating, IAPP_STATE_MAGIC);
@@ -576,19 +592,18 @@ static bool iapp_init(iapp_state_t *const as) {
     (void)battery_test(BATTERY_SELFTEST_MS);
 #endif
 
-    // capabilities and the fitted-hardware probe, cold boot only
-    if (cold_boot) {
-        iotdata_node_version_caps_init(&as->operating->caps);
-        as->operating->battery_present = BATTERY_PROBE ? battery_probe() : false;
-        if (ad->func_init_rtc)
-            ad->func_init_rtc(&app_state, node, &as->operating->caps);
-    }
-
-    // dump out version information
-    char vbuf[IOTDATA_NODE_VERSION_STR_MAX + 1];
-    ESP_LOGI(__tag_iapp, "version: %s", iotdata_node_version_str(vbuf, sizeof(vbuf), &(const iotdata_node_version_t){ .caps = &as->operating->caps }));
-    if (!iotdata_node_version_stamp_is_real())
-        ESP_LOGW(__tag_iapp, "version: build stamp is unset -- this binary cannot say when it was built");
+    /* CAPABILITIES, THE FITTED-HARDWARE PROBE AND THE BANNER -- cold boot only for the first two.
+       THIS IS WHY THE SHARED BOOT STEPS ARE TWO FUNCTIONS AND NOT ONE (2026-11-27): the recorder
+       started sixty lines above, and between there and here sits the brownout guard, which can go
+       straight back to deep sleep and NOT RETURN, plus the application's own entry hook and a
+       battery selftest. See iotdata_node_platform.h. */
+    if (!iotdata_node_platform_begin(&(const iotdata_node_platform_conf_t){
+            .caps = &as->operating->caps,
+            .caps_fn = _iapp_platform_caps,
+            .cold_boot = cold_boot,
+            .print_fn = _iapp_platform_print,
+        }))
+        return false;
 
     // protocol settings start from defaults with or without a store to load over them
     iotdata_node_settings_defaults(&as->running->node_settings, iotdata_node_station(&as->operating->node));

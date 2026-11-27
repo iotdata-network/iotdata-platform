@@ -420,7 +420,7 @@ static inline void cart_close(cart_t *const c, const uint32_t now_ms, const char
         _cart_power(c, false);
         c->state = CART_OFF;
         c->closed_ms = now_ms;
-        ESP_LOGI(__tag_cart, "window: closed after %us (%s)", (unsigned)((now_ms - c->opened_ms) / 1000u), (why != NULL) ? why : "asked");
+        ESP_LOGI(__tag_cart, "window: closed after %us (%s)", (unsigned)((now_ms - c->opened_ms) / 1000u), why ? why : "asked");
     }
 }
 

@@ -251,7 +251,11 @@ int main(void) {
                 }
             }
         CHECK(named > IOTDATA_NODE_SETTINGS_SCALAR_COUNT, "and there were rows to check");
-        CHECK(named == IOTDATA_NODE_SETTINGS_SCALAR_COUNT + 9, "one per reportable subject, plus the station");
+        /* TEN, since the REQUEST split (2026-11-27) made a tenth subject reportable -- so a node's
+           request inventory can be scheduled like any other report. The number is written out and
+           not derived on purpose: a reportable subject appearing or vanishing must break a test
+           rather than be absorbed by one. */
+        CHECK(named == IOTDATA_NODE_SETTINGS_SCALAR_COUNT + 10, "one per reportable subject, plus the station");
         CHECK(iotdata_node_settings_key_index("node-report-receive") >= 0, "a subject's list is reachable by its name");
         CHECK(iotdata_node_settings_key_index("node-report-status") >= 0, "every one of them");
         /* the three retired spellings, each of which must now FAIL to resolve rather than resolve

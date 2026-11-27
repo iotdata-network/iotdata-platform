@@ -37,16 +37,16 @@ static inline bool console_line_begin(__attribute__((unused)) const unsigned rx_
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline size_t console_line_read(uint8_t *const buf, const size_t max) {
-    if (!_console_open)
-        return 0u;
-    struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
-    if (poll(&pfd, 1, 0) <= 0 || (pfd.revents & POLLIN) == 0)
-        return 0u;
-    const ssize_t n = read(STDIN_FILENO, buf, max);
-    if (n > 0)
-        return (size_t)n;
-    if (n == 0)
-        _console_open = false; /* EOF: stop asking, or a closed stdin spins the loop */
+    if (_console_open && buf && max > 0) {
+        struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN, .revents = 0 };
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+            const ssize_t n = read(STDIN_FILENO, buf, max);
+            if (n > 0)
+                return (size_t)n;
+            if (n == 0)
+                _console_open = false; /* EOF: stop asking, or a closed stdin spins the loop */
+        }
+    }
     return 0u;
 }
 
@@ -68,8 +68,10 @@ static inline bool console_heap(__attribute__((unused)) uint32_t *const free_byt
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const char *console_platform_str(char *const buf, const size_t size) {
-    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
-    (void)snprintf(buf, size, "host pid=%ld cores=%ld", (long)getpid(), cores > 0 ? cores : 1L);
+    if (buf && size > 0) {
+        const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+        return snprintf_inline(buf, size, "host pid=%ld cores=%ld", (long)getpid(), cores > 0 ? cores : 1L);
+    }
     return buf;
 }
 

@@ -449,6 +449,7 @@ static inline uint8_t _iotdata_node_sched_select(const uint8_t subject, const ui
         return 0u;
     case IOTDATA_NODE_TLV_VERSION:
     case IOTDATA_NODE_TLV_VARIANT:
+    case IOTDATA_NODE_TLV_REQUEST:
     case IOTDATA_NODE_TLV_CONTROL:
     case IOTDATA_NODE_TLV_SETTINGS:
         return iotdata_node_select_from_key_window(scope, out, outmax);

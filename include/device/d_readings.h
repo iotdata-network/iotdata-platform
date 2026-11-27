@@ -28,8 +28,7 @@ typedef struct {
 
 #define STRATEGY_STR_MAX 64
 const char *reading_strategy_to_str(const reading_strategy_t *const s, char *const buf, const int buf_size) {
-    snprintf(buf, (size_t)buf_size, "(%d-%d>%d@%.0f-%.0f#%.1f+%.1f)", s->num_total, s->num_discard, s->min_accepted, (double)s->range_min, (double)s->range_max, (double)s->outlier_pct, (double)s->outlier_abs);
-    return buf;
+    return snprintf_inline(buf, (size_t)buf_size, "(%d-%d>%d@%.0f-%.0f#%.1f+%.1f)", s->num_total, s->num_discard, s->min_accepted, (double)s->range_min, (double)s->range_max, (double)s->outlier_pct, (double)s->outlier_abs);
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

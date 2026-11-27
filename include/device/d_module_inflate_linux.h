@@ -39,9 +39,8 @@ typedef struct {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool _inflate_linux_begin(void *const ctx) {
+    assert(ctx);
     inflate_linux_t *const s = (inflate_linux_t *)ctx;
-    if (s == NULL)
-        return false;
     if (s->open)
         (void)inflateEnd(&s->z);
     s->z = (z_stream){ 0 };
@@ -57,27 +56,29 @@ static inline bool _inflate_linux_begin(void *const ctx) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline int _inflate_linux_step(void *const ctx, const void *const in, const size_t inlen, size_t *const consumed, void *const out, const size_t outlen) {
+    assert(ctx);
     inflate_linux_t *const s = (inflate_linux_t *)ctx;
-    if (consumed != NULL)
+    if (consumed)
         *consumed = 0u;
-    if (s == NULL || !s->open || out == NULL || outlen == 0u)
-        return -1;
-    s->z.next_in = (Bytef *)(uintptr_t)in;
-    s->z.avail_in = (uInt)inlen;
-    s->z.next_out = (Bytef *)out;
-    s->z.avail_out = (uInt)outlen;
-    const int rc = inflate(&s->z, Z_NO_FLUSH);
-    /* Z_BUF_ERROR is not an error here: it is zlib saying it could do nothing with what it was
-       given, which for a caller that feeds in bounded steps is an ordinary "come back with more". */
-    if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
-        return -1;
-    const size_t used = inlen - (size_t)s->z.avail_in;
-    const size_t made = outlen - (size_t)s->z.avail_out;
-    if (consumed != NULL)
-        *consumed = used;
-    s->in_total += used;
-    s->out_total += made;
-    return (int)made;
+    if (s->open && out && outlen > 0) {
+        s->z.next_in = (Bytef *)(uintptr_t)in;
+        s->z.avail_in = (uInt)inlen;
+        s->z.next_out = (Bytef *)out;
+        s->z.avail_out = (uInt)outlen;
+        const int rc = inflate(&s->z, Z_NO_FLUSH);
+        /* Z_BUF_ERROR is not an error here: it is zlib saying it could do nothing with what it was
+           given, which for a caller that feeds in bounded steps is an ordinary "come back with more". */
+        if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR)
+            return -1;
+        const size_t used = inlen - (size_t)s->z.avail_in;
+        const size_t made = outlen - (size_t)s->z.avail_out;
+        if (consumed)
+            *consumed = used;
+        s->in_total += used;
+        s->out_total += made;
+        return (int)made;
+    }
+    return -1;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -85,27 +86,30 @@ static inline int _inflate_linux_step(void *const ctx, const void *const in, con
 /* The stream ENDED, rather than merely stopped. A truncated deflate stream consumes every byte it
    is given and asks for more, so this is the only thing that can tell the difference. */
 static inline bool _inflate_linux_end(void *const ctx) {
+    assert(ctx);
     inflate_linux_t *const s = (inflate_linux_t *)ctx;
-    if (s == NULL || !s->open)
-        return false;
-    /* one more call with no input: a stream whose last symbol was complete reports STREAM_END here */
-    uint8_t scratch[1];
-    s->z.next_in = NULL;
-    s->z.avail_in = 0u;
-    s->z.next_out = scratch;
-    s->z.avail_out = (uInt)sizeof(scratch);
-    const int rc = inflate(&s->z, Z_FINISH);
-    const bool done = (rc == Z_STREAM_END);
-    (void)inflateEnd(&s->z);
-    s->open = false;
-    return done;
+    if (s->open) {
+        /* one more call with no input: a stream whose last symbol was complete reports STREAM_END here */
+        uint8_t scratch[1];
+        s->z.next_in = NULL;
+        s->z.avail_in = 0u;
+        s->z.next_out = scratch;
+        s->z.avail_out = (uInt)sizeof(scratch);
+        const int rc = inflate(&s->z, Z_FINISH);
+        const bool done = (rc == Z_STREAM_END);
+        (void)inflateEnd(&s->z);
+        s->open = false;
+        return done;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _inflate_linux_abort(void *const ctx) {
+    assert(ctx);
     inflate_linux_t *const s = (inflate_linux_t *)ctx;
-    if (s != NULL && s->open) {
+    if (s->open) {
         (void)inflateEnd(&s->z);
         s->open = false;
     }
@@ -114,8 +118,7 @@ static inline void _inflate_linux_abort(void *const ctx) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const ota_codec_t *inflate_linux_init(inflate_linux_t *const s) {
-    if (s == NULL)
-        return NULL;
+    assert(s);
     *s = (inflate_linux_t){ 0 };
     s->_ota_codec = (const ota_codec_t){
         .ctx = s,

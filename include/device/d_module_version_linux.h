@@ -40,7 +40,7 @@
 
 static inline bool _version_slurp(const char *const path, char *const dst, const size_t size) {
     FILE *const f = fopen(path, "r");
-    if (f == NULL)
+    if (!f)
         return false;
     char raw[128];
     const bool got = fgets(raw, (int)sizeof(raw), f) != NULL;
@@ -67,7 +67,7 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
     if (!_version_slurp("/proc/device-tree/model", board, sizeof(board)) && !_version_slurp("/sys/class/dmi/id/product_name", board, sizeof(board)))
         board[0] = '\0';
     size_t n = 0;
-    if (buf != NULL && size > 0)
+    if (buf && size > 0)
         buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     if (board[0] != '\0') {
         version_append(buf, size, &n, board);
@@ -85,7 +85,7 @@ static inline const char *version_hardware(char *const buf, const size_t size) {
 static inline const char *version_firmware(char *const buf, const size_t size) {
     struct utsname u;
     size_t n = 0;
-    if (buf != NULL && size > 0)
+    if (buf && size > 0)
         buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, "linux");
     version_sep(buf, size, &n, '/');
@@ -116,12 +116,12 @@ static inline const char *version_firmware(char *const buf, const size_t size) {
 static inline const char *version_serial(char *const buf, const size_t size) {
     char raw[64] = { 0 };
     FILE *const f = fopen("/proc/cpuinfo", "r");
-    if (f != NULL) {
+    if (f) {
         char line[160];
-        while (fgets(line, (int)sizeof(line), f) != NULL)
+        while (fgets(line, (int)sizeof(line), f))
             if (strncmp(line, "Serial", 6) == 0) {
                 const char *const colon = strchr(line, ':');
-                if (colon != NULL) {
+                if (colon) {
                     const char *v = colon + 1;
                     while (*v == ' ' || *v == '\t')
                         v++;
@@ -140,7 +140,7 @@ static inline const char *version_serial(char *const buf, const size_t size) {
     while (*p == '0' && *(p + 1) != '\0')
         p++;
     size_t n = 0;
-    if (buf != NULL && size > 0)
+    if (buf && size > 0)
         buf[0] = '\0'; /* the SIZE was checked and the POINTER dereferenced: both, or neither */
     version_append(buf, size, &n, p[0] != '\0' ? p : "unknown");
     return buf;

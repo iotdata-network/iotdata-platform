@@ -324,7 +324,7 @@ void bme280_diagnose(void) {
 
 bool bme280_detect(const bme280_config_t *const config) {
 
-    const uint8_t addr = (config != NULL && config->i2c_addr != 0u) ? config->i2c_addr : (uint8_t)BME280_I2C_ADDR;
+    const uint8_t addr = (config && config->i2c_addr) ? config->i2c_addr : (uint8_t)BME280_I2C_ADDR;
 
     if (hw_i2c_start(PIN_DEVICE_I2C_SDA, PIN_DEVICE_I2C_SCL, I2C_FREQ_DEFAULT, addr, BME280_I2C_MAX_PAYLOAD) != ESP_OK) {
         ESP_LOGD(__tag_device_bme280, "detect: i2c start failed");

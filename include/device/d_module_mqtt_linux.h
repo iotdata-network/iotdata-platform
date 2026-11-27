@@ -150,7 +150,7 @@ static bool _mqtt_parse_server_string(const char *string, char *host, const int 
 
 static bool _mqtt_resolve_ipv4(const char *const host, char *const addr, const size_t size) {
     struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *res = NULL;
-    if (getaddrinfo(host, NULL, &hints, &res) != 0 || res == NULL)
+    if (getaddrinfo(host, NULL, &hints, &res) || !res)
         return false;
     struct sockaddr_in sin; /* copied, not cast: sockaddr is less aligned than sockaddr_in */
     memcpy(&sin, res->ai_addr, sizeof(sin));

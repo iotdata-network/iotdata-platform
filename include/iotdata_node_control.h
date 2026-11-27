@@ -11,6 +11,14 @@
 // whatever it has -- JSON members here, argv on a console later -- and the packaging is shared.
 // Adding a medium should not touch the vocabulary, and adding a command should not touch a medium.
 //
+// ONE VOCABULARY, TWO TLVS (2026-11-27). A word in the table below is either a QUESTION or a
+// COMMAND, and since the split those travel as two types: REQUEST (0x0A) and CONTROL (0x03). The
+// `key` field says which, iotdata_node_control_tlv() turns that into the type, and a medium asks
+// IT rather than assuming -- which is the whole seam, because every medium that hardcoded CONTROL
+// had to be found once and must not be guessable again. The split's reason is in iotdata_node.h's
+// System TLV types block: REQUEST pairs with SETTINGS and is the platform's, CONTROL pairs with
+// CONFIG and is the application's.
+//
 // A NODE PLUGS IN ITS OWN. iotdata_node_control_init() registers commands specific to one device (a
 // TSA's "calibrate", say). The built-ins are searched FIRST, so an application cannot quietly
 // shadow `boot` or `stat` and leave an operator holding a word that means something else here.
@@ -133,9 +141,13 @@ typedef enum {
  * Two shapes compete for the maximum: ONE PAIR carrying the widest argument, which is a manifest;
  * and REPORTS, which is not one pair but one per reportable type.
  */
-#define _IOTDATA_NODE_CONTROL_PAIR_MAX          (2u + 2u + 9u + IOTDATA_NODE_CONTROL_CONTENT_NAME_MAX + 1u) /* key, vlen, subject, action, the fixed fields, the name, its NUL */
-#define _IOTDATA_NODE_CONTROL_KEYS_MAX          (2u + 1u + IOTDATA_NODE_CONTROL_KEYS_MAX)                   /* key, vlen, subject, one byte per key asked for */
-#define _IOTDATA_NODE_CONTROL_REPORTS_MAX       (3u * IOTDATA_NODE_TLV_SYSTEM_COUNT)                        /* key, vlen, subject -- once per reportable type */
+/* EACH SHAPE LOST ITS SUBJECT BYTE (2026-11-27): the subject is the kvr KEY, which every shape was
+   already paying 2u for, so each of these three is one byte narrower than it was. */
+#define _IOTDATA_NODE_CONTROL_PAIR_MAX          (2u + 1u + 9u + IOTDATA_NODE_CONTROL_CONTENT_NAME_MAX + 1u) /* key(=subject), vlen, action, the fixed fields, the name, its NUL */
+#define _IOTDATA_NODE_CONTROL_KEYS_MAX          (2u + IOTDATA_NODE_CONTROL_KEYS_MAX)                        /* key(=subject), vlen, one byte per key asked for */
+#define _IOTDATA_NODE_CONTROL_REPORTS_MAX       (2u * IOTDATA_NODE_TLV_SYSTEM_COUNT)                        /* key(=subject), vlen -- once per reportable type, no value */
+/* REPORTS grows with the system type space, which the REQUEST split moved -- so the fold below is
+   what kept this number right without an edit, exactly as its own note said it would. */
 /* THE WIDEST OF THE THREE SHAPES, written as a fold rather than as the one that happens to win
    today -- which is the whole lesson of the two staleness stories above: the manifest leads now,
    the key list is a third shape, and whichever grows next does so without an edit here. */
@@ -146,9 +158,13 @@ typedef enum {
 
 typedef struct {
     const char *name;
-    uint8_t key;     /* IOTDATA_NODE_CONTROL_REQUEST or _CONTROL */
-    uint8_t subject; /* a TLV type, or NODE / MESH */
-    uint8_t action;  /* only meaningful when key == _CONTROL */
+    /* WHICH TLV THIS WORD TRAVELS AS -- REQUEST for a question, CONTROL for a verb, and nothing
+       else. It was the kvr KEY until 2026-11-27, when the subject became the key: the field that
+       said "which half" was then carrying a constant onto the wire, so it says only which half and
+       stays here. Set by _REQ / _CMD and read by iotdata_node_control_tlv(). */
+    uint8_t tlv;
+    uint8_t subject; /* a TLV type, or NODE / MESH -- and the kvr KEY of the built entry */
+    uint8_t action;  /* only meaningful when tlv == IOTDATA_NODE_TLV_CONTROL */
     iotdata_node_control_arg_t arg;
     uint8_t fixed; /* FIXED: the value. STATION: the action. SCOPE: an override, or FROM_REQUEST. */
 } iotdata_node_control_command_t;
@@ -156,14 +172,34 @@ typedef struct {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* Every CONTROL value begins the same way: the subject, and for a command its action. Whatever the
-   argument kind adds, it adds after this. */
+/* WHICH TLV THIS WORD TRAVELS AS, which is the one question every medium used to answer for itself
+   by assuming CONTROL. A question is a REQUEST and a verb is a CONTROL; there is no third answer,
+   and an application's own command is a verb by construction (it registers with _CMD). ASKED rather
+   than derived at each site, so the next medium cannot get it wrong and the next type -- if the
+   pairs ever grow a third -- changes one function.
+   IT IS NOW A FIELD READ rather than a derivation from the kvr key, because since the subject
+   became the key there is no key to derive it from: `tlv' is the axis and `subject' is the wire.
+   The seam stays a function anyway -- every medium already calls it, and a field that every caller
+   reaches through one accessor is a field that can change again without a sweep.
+   GUARDED AND NOT ASSERTED, because this module guards: it is one of the twelve still on that style
+   and the context-pointer rule was settled as closed for the modules it reached, not as a sweep. A
+   NULL command answers IOTDATA_NODE_TLV_NONE, which is not encodeable -- so the bug surfaces as a
+   frame nobody will build rather than as a verb quietly becoming a question. */
+static inline uint8_t iotdata_node_control_tlv(const iotdata_node_control_command_t *const c) {
+    if (c == NULL)
+        return (uint8_t)IOTDATA_NODE_TLV_NONE;
+    return c->tlv;
+}
+
+/* WHAT A VALUE BEGINS WITH, now that the SUBJECT IS THE KEY and so is no longer in the value: a
+   REQUEST's begins with nothing at all and is its selection entire, a CONTROL's begins with the
+   action. Whatever the argument kind adds, it adds after this -- so an argument-less request is a
+   ZERO-LENGTH value, which is exactly what the inventory on the other side of the wire sends back. */
 static inline uint8_t _iotdata_node_control_prefix(const iotdata_node_control_command_t *const c, uint8_t *const out) {
-    out[0] = c->subject;
-    if (c->key == IOTDATA_NODE_CONTROL_REQUEST)
-        return 1;
-    out[1] = c->action;
-    return 2;
+    if (c->tlv == (uint8_t)IOTDATA_NODE_TLV_REQUEST)
+        return 0;
+    out[0] = c->action;
+    return 1;
 }
 
 /* Everything a command might need, however the medium expressed it. One struct rather than a
@@ -288,8 +324,8 @@ static inline const char *iotdata_node_control_result_name(const iotdata_node_co
 static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
 
 /* Shorthands, so the table reads as a table rather than as a wall of prefixes. */
-#define _REQ(subject)         IOTDATA_NODE_CONTROL_REQUEST, (subject), 0
-#define _CMD(subject, action) IOTDATA_NODE_CONTROL_CONTROL, (subject), (action)
+#define _REQ(subject)         IOTDATA_NODE_TLV_REQUEST, (subject), 0
+#define _CMD(subject, action) IOTDATA_NODE_TLV_CONTROL, (subject), (action)
 
     /* --- the system TLVs, one request each --------------------------------------------------
        RECEIVE is here now. Under the old scheme its derived key was 0x00, which REBOOT already
@@ -300,7 +336,13 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
        was written ("Now it is [ VERSION ][ SERIAL ]") and nothing could ask. */
     { "vers", _REQ(IOTDATA_NODE_TLV_VERSION), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
     { "vari", _REQ(IOTDATA_NODE_TLV_VARIANT), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    /* THE TWO HALVES OF THE OLD INVENTORY, which are now two subjects because they are two types.
+       `ctrl` asked both and `ctrl request` / `ctrl control` picked one; after the split each type
+       answers for itself and the selection that picked a half has nothing left to pick -- so
+       `ctrl request` is now correctly refused ("'request' is not a control key") and `requ` is the
+       question it used to be a way of asking. */
     { "ctrl", _REQ(IOTDATA_NODE_TLV_CONTROL), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
+    { "requ", _REQ(IOTDATA_NODE_TLV_REQUEST), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
     { "stat", _REQ(IOTDATA_NODE_TLV_STATUS), IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
     { "conf", _REQ(IOTDATA_NODE_TLV_CONFIG), IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS, 0 },
     { "diag", _REQ(IOTDATA_NODE_TLV_DIAGNOSTICS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
@@ -313,7 +355,10 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
        since it was written, and until now no medium could produce one. `sett station` is the
        commissioning answer without the schedule behind it. */
     { "sett", _REQ(IOTDATA_NODE_TLV_SETTINGS), IOTDATA_NODE_CONTROL_ARG_KEYS, 0 },
-    { "reports", 0, 0, 0, IOTDATA_NODE_CONTROL_ARG_REPORTS, 0 }, /* every report, in type order */
+    /* EVERY REPORT, IN TYPE ORDER -- the one row that names no single subject, because it asks for
+       all of them. Its `subject' is therefore unused: ARG_REPORTS writes one entry per reportable
+       type and never reaches the prefix. Spelled with the TLV said explicitly, as every row is. */
+    { "reports", IOTDATA_NODE_TLV_REQUEST, 0, 0, IOTDATA_NODE_CONTROL_ARG_REPORTS, 0 },
 
     /* --- node control ------------------------------------------------------------------------ */
     { "boot", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_REBOOT), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
@@ -536,27 +581,29 @@ static inline bool iotdata_node_control_build(iotdata_kvr_t *const kv, const iot
     }
     case IOTDATA_NODE_CONTROL_ARG_REPORTS:
         /* every report that can be asked for, which is now every system type: a node with nothing
-           to say for one answers it empty, and empty is an answer */
+           to say for one answers it empty, and empty is an answer. ONE BARE SUBJECT EACH -- the
+           subject is the key and an unqualified request has no value, so `kvr_add_flag' says it. */
         for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
             if (iotdata_node_tlv_is_reportable(type))
-                iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_REQUEST, &type, 1);
+                iotdata_kvr_add_flag(kv, type);
         return !kv->overflow && kv->len > 0;
     default:
         return false;
     }
-    return iotdata_kvr_add(kv, c->key, v, n);
+    return iotdata_kvr_add(kv, c->subject, v, n);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE REPORT
+// THE REPORTS -- plural since the split, one per type
 //
-// The other direction: not a command being sent to a node, but a node saying which commands it
-// ACCEPTS. That answer is how a manager discovers a device instead of being configured with a list
-// of what it ought to support, so it has to be true rather than aspirational -- a node that
-// advertises a key it does not service sends whoever asked on a wild goose chase.
+// The other direction: not a command being sent to a node, but a node saying what it may be ASKED
+// (REQUEST's own report) and which commands it ACCEPTS (CONTROL's). That answer is how a manager
+// discovers a device instead of being configured with a list of what it ought to support, so it has
+// to be true rather than aspirational -- a node that advertises a key it does not service sends
+// whoever asked on a wild goose chase.
 //
-// EVERY node answers the same seven, so they are unconditional: the five reports the node layer
-// builds -- version, variant, control, status, config -- plus DIAGNOSTICS and REBOOT.
+// EVERY node answers the same eight, so they are unconditional: the six reports the node layer
+// builds -- version, variant, request, control, status, config -- plus DIAGNOSTICS and REBOOT.
 //
 // Those last two are universal by DEFINITION rather than by coincidence. A reboot means restarting
 // whatever this node is: an MCU restarts itself, an application restarts its own process, and
@@ -573,31 +620,61 @@ typedef struct {
     uint8_t actions_count;  /* the number of PAIRS, not of bytes */
 } iotdata_node_control_report_t;
 
-/* AN INVENTORY HAS TWO HALVES, which is why this takes a selection like every other kvr subject
-   (2026-11-26). TABLE 2b said CONTROL's scope was "none defined (an inventory has no parts)" and
-   that was wrong in the same way VERSION's row was wrong: `REQUEST` is what you may ASK this node
-   for and `CONTROL` is what you may TELL it to do, they are gathered from different places, and a
-   manager that wants one does not want the other. `ctrl request` is now that question. */
+/*
+ * THE INVENTORY IS NOW TWO INVENTORIES, one per type, which is the split finishing what the
+ * selection started (2026-11-27).
+ *
+ * TABLE 2b said CONTROL's scope was "none defined (an inventory has no parts)" and that was wrong
+ * in the same way VERSION's row was wrong: `REQUEST` is what you may ASK this node for and
+ * `CONTROL` is what you may TELL it to do, they are gathered from different places, and a manager
+ * that wants one does not want the other. 2026-11-26 made them separately SELECTABLE, which was
+ * that finding expressed as two keys of one report; this is the same finding expressed as two
+ * reports.
+ *
+ * AND THE SELECTION INSIDE EACH IS A LIST OF SUBJECTS (2026-11-27), which is the second half of
+ * the same correction. While each report had one fixed key, its selection had that key to narrow
+ * and nothing else -- the same answer said twice -- so an inventory could only be asked wholesale.
+ * Keying by SUBJECT makes the narrowing the useful one, and `iotdata_node_select_has_key` is now
+ * asked PER SUBJECT inside the loop rather than once outside it:
+ *
+ *     requ version status     which of VERSION and STATUS may I ask you for?
+ *     ctrl mesh               what may I tell you to do about the mesh?
+ *
+ * An empty selection is still everything, and a selection naming a subject this node does not
+ * admit still comes back EMPTY rather than whole -- the rule the seam keeps everywhere.
+ *
+ * Both are literally a list of the messages you could send: each entry is the VALUE a REQUEST or a
+ * CONTROL would carry, in the encoding it would take on the wire. That is more informative than the
+ * old list of key flags, which could say a node took diagnostics commands but never which -- and it
+ * needs no second format to describe the first.
+ */
+static inline int iotdata_node_request_encode(iotdata_kvr_t *const kv, const uint8_t *const sel, const size_t sellen) {
+    if (kv == NULL)
+        return -1;
+    /* ONE EMPTY-VALUED ENTRY PER ASKABLE SUBJECT, and the selection is tested PER SUBJECT rather
+       than once for the whole report -- which is what the subject-as-key change bought here. */
+    for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
+        if (iotdata_node_tlv_is_reportable(type) && iotdata_node_select_has_key(sel, sellen, type))
+            iotdata_kvr_add_flag(kv, type);
+    return kv->overflow ? -1 : (int)kv->len;
+}
+
 static inline int iotdata_node_control_encode(iotdata_kvr_t *const kv, const iotdata_node_control_report_t *const r, const uint8_t *const sel, const size_t sellen) {
     if (kv == NULL || r == NULL)
         return -1;
-    const bool want_request = iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_CONTROL_REQUEST);
-    const bool want_control = iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_CONTROL_CONTROL);
-    /* The inventory is literally a list of the messages you could send: each entry is the VALUE of
-       a REQUEST or a CONTROL, in the encoding it would take on the wire. That is more informative
-       than the old list of key flags, which could say a node took diagnostics commands but never
-       which -- and it needs no second format to describe the first. */
-    if (want_request)
-        for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
-            if (iotdata_node_tlv_is_reportable(type))
-                iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_REQUEST, &type, 1);
-    if (want_control) {
+    /* THE SAME SHAPE A COMMAND TAKES, which is the point of the inventory: key = subject, value =
+       the action. One entry per verb, and a selection naming a subject keeps only that subject's. */
+    if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_SUBJECT_NODE)) {
         static const uint8_t node_actions[] = { IOTDATA_NODE_ACTION_NODE_REBOOT, IOTDATA_NODE_ACTION_NODE_RESET };
         for (size_t i = 0; i < sizeof(node_actions) / sizeof(node_actions[0]); i++)
-            iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, (uint8_t[2]){ IOTDATA_NODE_SUBJECT_NODE, node_actions[i] }, (uint8_t)2);
-        /* whatever the device adds of its own, in the same (subject, action) shape */
-        for (uint8_t i = 0; i < r->actions_count; i++)
-            iotdata_kvr_add(kv, IOTDATA_NODE_CONTROL_CONTROL, r->actions + (size_t)i * 2u, 2);
+            iotdata_kvr_add(kv, IOTDATA_NODE_SUBJECT_NODE, &node_actions[i], 1);
+    }
+    /* whatever the device adds of its own, which it still declares as (subject, action) PAIRS: the
+       pair is how a device NAMES a verb, and the split of it across key and value is the wire's. */
+    for (uint8_t i = 0; i < r->actions_count; i++) {
+        const uint8_t *const pair = r->actions + (size_t)i * 2u;
+        if (iotdata_node_select_has_key(sel, sellen, pair[0]))
+            iotdata_kvr_add(kv, pair[0], pair + 1, 1);
     }
     return kv->overflow ? -1 : (int)kv->len;
 }
@@ -971,6 +1048,19 @@ static inline const char *iotdata_node_control_argv_help(const iotdata_node_cont
 /* THE KEY NAMES A COMMAND WILL ACCEPT, pipe-separated, straight out of the key table -- so the
    words a usage line offers and the words the parser resolves cannot drift. Empty for a command
    that takes no key list, which is what lets a caller print it unconditionally. */
+/* one word onto the pipe-separated list; false when it did not fit, and nothing half-written */
+static inline bool _iotdata_node_control_help_word(char *const out, const size_t size, size_t *const at, const char *const word) {
+    if (word == NULL)
+        return true;
+    const int n = snprintf(out + *at, size - *at, "%s%s", (*at > 0u) ? " | " : "", word);
+    if (n < 0 || (size_t)n >= size - *at) {
+        out[*at] = '\0'; /* what does not fit is dropped WHOLE: half a key name is not a word */
+        return false;
+    }
+    *at += (size_t)n;
+    return true;
+}
+
 static inline const char *iotdata_node_control_keys_help(const iotdata_node_control_command_t *const c, char *const out, const size_t size) {
     size_t at = 0;
     if (out == NULL || size == 0u)
@@ -978,18 +1068,29 @@ static inline const char *iotdata_node_control_keys_help(const iotdata_node_cont
     out[0] = '\0';
     if (c == NULL || (c->arg != IOTDATA_NODE_CONTROL_ARG_KEYS && c->arg != IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS))
         return out;
+    /* A SUBJECT-KEYED COMMAND OFFERS SUBJECT NAMES, and WHICH subjects depends on the direction:
+       `requ' offers what can be ASKED (the reportable types) and `ctrl' what can be TOLD (the
+       subjects that bear verbs, NODE and MESH among them, which are not types and so come after
+       the type loop). The proprietary half is not offered because it cannot be enumerated -- a
+       vendor subject is still accepted by name if its type names itself. */
+    if (iotdata_node_tlv_keys_by_subject(c->subject)) {
+        const bool asking = (c->subject == (uint8_t)IOTDATA_NODE_TLV_REQUEST);
+        for (uint8_t sub = 0; sub < IOTDATA_NODE_TLV_SYSTEM_COUNT; sub++)
+            if ((asking ? iotdata_node_tlv_is_reportable(sub) : iotdata_node_subject_has_action(sub)) && !_iotdata_node_control_help_word(out, size, &at, iotdata_node_subject_name(sub)))
+                return out;
+        if (!asking) {
+            static const uint8_t nontypes[] = { IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_SUBJECT_MESH };
+            for (size_t i = 0; i < sizeof(nontypes) / sizeof(nontypes[0]); i++)
+                if (!_iotdata_node_control_help_word(out, size, &at, iotdata_node_subject_name(nontypes[i])))
+                    return out;
+        }
+        return out;
+    }
     size_t count = 0;
     const iotdata_node_keydef_t *const tbl = iotdata_node_tlv_keys(c->subject, &count);
-    for (size_t i = 0; tbl != NULL && i < count; i++) {
-        if (tbl[i].name == NULL)
-            continue;
-        const int n = snprintf(out + at, size - at, "%s%s", (at > 0u) ? " | " : "", tbl[i].name);
-        if (n < 0 || (size_t)n >= size - at) {
-            out[at] = '\0'; /* what does not fit is dropped WHOLE: half a key name is not a word */
+    for (size_t i = 0; tbl != NULL && i < count; i++)
+        if (!_iotdata_node_control_help_word(out, size, &at, tbl[i].name))
             break;
-        }
-        at += (size_t)n;
-    }
     return out;
 }
 

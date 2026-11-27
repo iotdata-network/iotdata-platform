@@ -853,6 +853,22 @@ static inline int iotdata_node_build_config(const iotdata_node_t *const n, uint8
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* WHAT THIS NODE MAY BE ASKED FOR -- the half of the old CONTROL inventory that became its own type
+   (2026-11-27). It needs no report struct: the answer is the reportable type set, which is the
+   protocol's and not this device's, so there is nothing for an application to contribute. That
+   asymmetry IS the split -- REQUEST is fixed and CONTROL is the application's. */
+static inline int iotdata_node_build_request(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
+    assert(n);
+    if (n->cfg) {
+        iotdata_kvr_t kv;
+        iotdata_kvr_init(&kv, buf, size);
+        return iotdata_node_request_encode(&kv, sel, sellen);
+    }
+    return -1;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 static inline int iotdata_node_build_control(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
     assert(n);
     if (n->cfg) {
@@ -1054,6 +1070,8 @@ static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_
                     return iotdata_node_build_status(n, buf, size, sel, sellen, partial);
                 case IOTDATA_NODE_TLV_CONFIG:
                     return iotdata_node_build_config(n, buf, size, sel, sellen, partial);
+                case IOTDATA_NODE_TLV_REQUEST:
+                    return iotdata_node_build_request(n, buf, size, sel, sellen);
                 case IOTDATA_NODE_TLV_CONTROL:
                     return iotdata_node_build_control(n, buf, size, sel, sellen);
                 case IOTDATA_NODE_TLV_DIAGNOSTICS:
@@ -1179,6 +1197,40 @@ static inline void iotdata_node_process_config(iotdata_node_t *const n, const ui
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* A QUESTION ARRIVED. Its own function since the split (2026-11-27), because it is its own TLV --
+   and the halves were always independent anyway: nothing in here looked at a command and nothing in
+   the command loop looked at a request. They shared one loop only because they shared one type.
+   THE KV BLOCK COMES OFF THE AIR, so an absent one is a driver with nothing to hand over. */
+static inline void iotdata_node_process_request(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen) {
+    assert(n);
+    if (n->cfg && kv) {
+        size_t cur = 0;
+        uint8_t key, vlen;
+        const uint8_t *val;
+        while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
+            /* REQUEST: THE KEY IS THE SUBJECT and the value is the selection entire. A subject that
+            is a TLV type is answered by a report of that type, and THE SELECTION GOES THROUGH
+            VERBATIM -- it used to be read here, as one byte, for STATUS alone, which is why no
+            other subject could be asked a narrowed question over the air. What the bytes mean is
+            the subject's, so this layer does not look at them: an EMPTY VALUE is "all of it", which
+            is also the whole of an unqualified request, and a subject with no selection vocabulary
+            ignores whatever came.
+            NO LENGTH FLOOR, and that is the shape of it: an entry carries its subject in the key,
+            so there is no value left that a request needs in order to be one. */
+            const uint8_t subject = key;
+            /* counted a request only once it is one we can answer: NODE and MESH have nothing to
+            report, and a subject we do not implement is unknown rather than serviced */
+            if (iotdata_node_tlv_is_reportable(subject)) {
+                n->stat_requests++;
+                (void)iotdata_node_report_select(n, subject, (vlen > 0u) ? val : NULL, vlen);
+            } else
+                n->stat_unknown++; /* a proprietary subject, or one from a newer manager: skipped, not fatal */
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 static inline void iotdata_node_process_control(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms, bool *const reboot_out) {
     assert(n);
     if (n->cfg && kv) {
@@ -1186,23 +1238,14 @@ static inline void iotdata_node_process_control(iotdata_node_t *const n, const u
         uint8_t key, vlen;
         const uint8_t *val;
         while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
-            /* REQUEST: [subject][selection...]. A subject that is a TLV type is answered by a report of
-            that type, and THE SELECTION GOES THROUGH VERBATIM -- it used to be read here, as one
-            byte, for STATUS alone, which is why no other subject could be asked a narrowed question
-            over the air. What the bytes mean is the subject's, so this layer does not look at them:
-            an empty tail is "all of it" and a subject that has no vocabulary ignores whatever came. */
-            if (key == IOTDATA_NODE_CONTROL_REQUEST && vlen >= 1) {
-                const uint8_t subject = val[0];
-                /* counted a request only once it is one we can answer: NODE and MESH have nothing to
-                report, and a subject we do not implement is unknown rather than serviced */
-                if (iotdata_node_tlv_is_reportable(subject)) {
-                    n->stat_requests++;
-                    (void)iotdata_node_report_select(n, subject, (vlen > 1u) ? val + 1 : NULL, (uint8_t)(vlen - 1u));
-                } else
-                    n->stat_unknown++;
-            } else if (key == IOTDATA_NODE_CONTROL_CONTROL && vlen >= 2) { /* CONTROL: [subject][action][args...] */
-                const uint8_t subject = val[0], action = val[1];
-                const uint8_t *const args = (vlen > 2) ? val + 2 : NULL, arglen = (uint8_t)(vlen - 2);
+            /* CONTROL: the key is the SUBJECT, the value is [action][args...]. The action is the one
+            byte a command cannot do without, so THAT is the length floor -- and the subject is
+            asked whether it bears verbs at all before its value's first byte is read as one, which
+            is what stands in for the axis check the fixed key used to carry. See THE SUBJECT IS THE
+            KEY in iotdata_node.h for how far that reaches. */
+            if (vlen >= 1 && iotdata_node_subject_has_action(key)) {
+                const uint8_t subject = key, action = val[0];
+                const uint8_t *const args = (vlen > 1) ? val + 1 : NULL, arglen = (uint8_t)(vlen - 1);
                 if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_REBOOT) {
                     n->stat_commands++;
                     if (reboot_out)
@@ -1230,7 +1273,7 @@ static inline void iotdata_node_process_control(iotdata_node_t *const n, const u
                     }
                 }
             } else
-                n->stat_unknown++; /* a proprietary key, or one from a newer manager: skipped, not fatal */
+                n->stat_unknown++; /* no action byte, or a subject that bears no verbs: skipped, not fatal */
         }
     }
 }
@@ -1303,6 +1346,9 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
             const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
             if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONFIG) {
                 iotdata_node_process_config(n, t->raw, t->length, reboot_out);
+                acted = true;
+            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_REQUEST) {
+                iotdata_node_process_request(n, t->raw, t->length);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
                 iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);

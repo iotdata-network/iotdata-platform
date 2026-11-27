@@ -55,10 +55,11 @@
  * the layer that depends on it rather than being chosen here.
  */
 static inline bool console_line_begin(const unsigned rx_bytes, const unsigned tx_bytes) {
-    if (usb_serial_jtag_driver_install(&(usb_serial_jtag_driver_config_t){ .tx_buffer_size = (size_t)tx_bytes, .rx_buffer_size = (size_t)rx_bytes }) != ESP_OK)
-        return false;
-    usb_serial_jtag_vfs_use_driver(); /* route stdio through the driver so reads + printf agree */
-    return true;
+    if (usb_serial_jtag_driver_install(&(usb_serial_jtag_driver_config_t){ .tx_buffer_size = (size_t)tx_bytes, .rx_buffer_size = (size_t)rx_bytes }) == ESP_OK) {
+        usb_serial_jtag_vfs_use_driver(); /* route stdio through the driver so reads + printf agree */
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -77,11 +78,11 @@ static inline uint32_t console_stamp_ms(void) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool console_heap(uint32_t *const free_bytes, uint32_t *const min_bytes, uint32_t *const largest_bytes) {
-    if (free_bytes != NULL)
+    if (free_bytes)
         *free_bytes = (uint32_t)esp_get_free_heap_size();
-    if (min_bytes != NULL)
+    if (min_bytes)
         *min_bytes = (uint32_t)esp_get_minimum_free_heap_size();
-    if (largest_bytes != NULL)
+    if (largest_bytes)
         *largest_bytes = (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_DEFAULT);
     return true;
 }
@@ -91,8 +92,7 @@ static inline bool console_heap(uint32_t *const free_bytes, uint32_t *const min_
 static inline const char *console_platform_str(char *const buf, const size_t size) {
     esp_chip_info_t chip;
     esp_chip_info(&chip);
-    (void)snprintf(buf, size, "%s chip-rev=%d cores=%d idf=%s", CONFIG_IDF_TARGET, (int)chip.revision, (int)chip.cores, esp_get_idf_version());
-    return buf;
+    return snprintf_inline(buf, size, "%s chip-rev=%d cores=%d idf=%s", CONFIG_IDF_TARGET, (int)chip.revision, (int)chip.cores, esp_get_idf_version());
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

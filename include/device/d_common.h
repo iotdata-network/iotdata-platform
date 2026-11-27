@@ -82,7 +82,7 @@ const char *d_bytes_hex_str(char *const buf, const int buf_size, const uint8_t *
 typedef void (*d_bytes_emit_fn)(const char *line);
 
 void d_bytes_hex_log(const d_bytes_emit_fn emit, const uint8_t *const data, const int size) {
-    if (emit != NULL && data != NULL) {
+    if (emit && data) {
         const int bpl = 16;
         for (int offset = 0; offset < size; offset += bpl) {
             char line[128];
@@ -237,21 +237,21 @@ static const uint64_t _iotdata_crc64_table[16] = {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline uint64_t _iotdata_crc64(const void *const data, const size_t len, const uint64_t crc_in) {
-    if (data == NULL || len == 0u)
-        return crc_in;
-    const uint8_t *p = (const uint8_t *)data;
     uint64_t crc = ~crc_in;
-    for (size_t i = 0; i < len; i++) {
+    if (data && len > 0) {
+        const uint8_t *p = (const uint8_t *)data;
+        for (size_t i = 0; i < len; i++) {
 #if _IOTDATA_CRC64_TABLE
-        crc = (crc >> 4) ^ _iotdata_crc64_table[(crc ^ (uint64_t)p[i]) & 0xFu];
-        crc = (crc >> 4) ^ _iotdata_crc64_table[(crc ^ ((uint64_t)p[i] >> 4)) & 0xFu];
+            crc = (crc >> 4) ^ _iotdata_crc64_table[(crc ^ (uint64_t)p[i]) & 0xFu];
+            crc = (crc >> 4) ^ _iotdata_crc64_table[(crc ^ ((uint64_t)p[i] >> 4)) & 0xFu];
 #else
-        crc ^= (uint64_t)p[i];
-        for (int bit = 0; bit < 8; bit++)
-            /* a conditional rather than the sign-extended-mask trick: the same instructions after
-               any optimiser, and no signed arithmetic for -Wconversion to object to */
-            crc = (crc & 1u) ? ((crc >> 1) ^ _IOTDATA_CRC64_POLY) : (crc >> 1);
+            crc ^= (uint64_t)p[i];
+            for (int bit = 0; bit < 8; bit++)
+                /* a conditional rather than the sign-extended-mask trick: the same instructions after
+                   any optimiser, and no signed arithmetic for -Wconversion to object to */
+                crc = (crc & 1u) ? ((crc >> 1) ^ _IOTDATA_CRC64_POLY) : (crc >> 1);
 #endif
+        }
     }
     return ~crc;
 }

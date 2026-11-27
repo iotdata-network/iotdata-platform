@@ -138,7 +138,7 @@ static inline bool _filestore_esp32_id(const char *const name, uint32_t *const i
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_esp32_wr_close(filestore_esp32_t *const fs) {
-    if (fs->wr != NULL) {
+    if (fs->wr) {
         (void)fclose(fs->wr);
         fs->wr = NULL;
         fs->wr_id = fs->wr_total = fs->wr_held = 0u;
@@ -148,7 +148,7 @@ static inline void _filestore_esp32_wr_close(filestore_esp32_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_esp32_rd_close(filestore_esp32_t *const fs) {
-    if (fs->rd != NULL) {
+    if (fs->rd) {
         (void)fclose(fs->rd);
         fs->rd = NULL;
         fs->rd_id = 0u;
@@ -158,7 +158,7 @@ static inline void _filestore_esp32_rd_close(filestore_esp32_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_esp32_dr_close(filestore_esp32_t *const fs) {
-    if (fs->dir != NULL) {
+    if (fs->dir) {
         (void)closedir(fs->dir);
         fs->dir = NULL;
         fs->dir_at = 0u;
@@ -168,9 +168,9 @@ static inline void _filestore_esp32_dr_close(filestore_esp32_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_esp32_release(filestore_esp32_t *const fs, const uint32_t id) {
-    if (fs->wr != NULL && fs->wr_id == id)
+    if (fs->wr && fs->wr_id == id)
         _filestore_esp32_wr_close(fs);
-    if (fs->rd != NULL && fs->rd_id == id)
+    if (fs->rd && fs->rd_id == id)
         _filestore_esp32_rd_close(fs);
 }
 
@@ -196,7 +196,7 @@ static inline bool _filestore_esp32_create(void *const ctx, const uint32_t id, c
     char path[FILESTORE_ESP32_PATH_MAX];
     (void)unlink(_filestore_esp32_meta_path(id, path, sizeof(path)));
     /* "wb" truncates, which is the create-over-an-existing-id case and wants no separate unlink. */
-    if ((fs->wr = fopen(_filestore_esp32_path(id, path, sizeof(path)), "wb")) == NULL) {
+    if (!(fs->wr = fopen(_filestore_esp32_path(id, path, sizeof(path)), "wb"))) {
         ESP_LOGE(__tag_device_filestore, "create: fopen(%s): %s", path, strerror(errno));
         fs->stat_create_fail++;
         return false;
@@ -240,15 +240,15 @@ static inline int _filestore_esp32_read(void *const ctx, const uint32_t id, cons
     if (len == 0u)
         return 0;
     /* The file being written is readable, but only once what stdio is holding has gone down. */
-    if (fs->wr != NULL && fs->wr_id == id) {
+    if (fs->wr && fs->wr_id == id) {
         (void)fflush(fs->wr);
         (void)fsync(fileno(fs->wr));
     }
-    if (fs->rd != NULL && fs->rd_id != id)
+    if (fs->rd && fs->rd_id != id)
         _filestore_esp32_rd_close(fs);
     if (fs->rd == NULL) {
         char path[FILESTORE_ESP32_PATH_MAX];
-        if ((fs->rd = fopen(_filestore_esp32_path(id, path, sizeof(path)), "rb")) == NULL) {
+        if (!(fs->rd = fopen(_filestore_esp32_path(id, path, sizeof(path)), "rb"))) {
             fs->stat_read_fail++;
             return -1;
         }
@@ -270,7 +270,7 @@ static inline int _filestore_esp32_read(void *const ctx, const uint32_t id, cons
 
 static inline void _filestore_esp32_destroy(void *const ctx, const uint32_t id) {
     filestore_esp32_t *const fs = (filestore_esp32_t *)ctx;
-    if (fs != NULL && fs->mounted) {
+    if (fs && fs->mounted) {
         _filestore_esp32_release(fs, id);
         _filestore_esp32_dr_close(fs); /* a walk holding this entry is no longer a walk of what is here */
         char path[FILESTORE_ESP32_PATH_MAX];
@@ -354,16 +354,16 @@ static inline bool _filestore_esp32_iterate(void *const ctx, uint32_t *const cur
         return false;
     if (fs->dir == NULL || fs->dir_at != *cursor) {
         _filestore_esp32_dr_close(fs);
-        if ((fs->dir = opendir(FILESTORE_ESP32_BASE)) == NULL)
+        if (!(fs->dir = opendir(FILESTORE_ESP32_BASE)))
             return false;
         for (uint32_t skip = 0u; skip < *cursor; skip++)
-            if (readdir(fs->dir) == NULL) {
+            if (!readdir(fs->dir)) {
                 _filestore_esp32_dr_close(fs);
                 return false;
             }
         fs->dir_at = *cursor;
     }
-    for (const struct dirent *e = readdir(fs->dir); e != NULL; e = readdir(fs->dir)) {
+    for (const struct dirent *e = readdir(fs->dir); e; e = readdir(fs->dir)) {
         fs->dir_at++;
         *cursor = fs->dir_at;
         if (_filestore_esp32_id(e->d_name, id))
@@ -381,19 +381,19 @@ static inline bool _filestore_esp32_stat(void *const ctx, const uint32_t id, uin
         return false;
     /* The one in flight answers from RAM: its intended size is not on the partition, and its length
        there trails whatever stdio has not flushed. */
-    if (fs->wr != NULL && fs->wr_id == id) {
-        if (total != NULL)
+    if (fs->wr && fs->wr_id == id) {
+        if (total)
             *total = fs->wr_total;
-        if (held != NULL)
+        if (held)
             *held = fs->wr_held;
         return true;
     }
     uint32_t size = 0u;
     if (!_filestore_esp32_size(id, &size))
         return false;
-    if (total != NULL)
+    if (total)
         *total = size; /* finished, so intended and actual are the same number */
-    if (held != NULL)
+    if (held)
         *held = size;
     return true;
 }
@@ -449,7 +449,7 @@ static inline bool _filestore_esp32_complete(void *const ctx, const uint32_t id)
     uint32_t total = 0u, held = 0u;
     if (!_filestore_esp32_stat(ctx, id, &total, &held) || held != total)
         return false;
-    if (fs->wr != NULL && fs->wr_id == id) /* complete, so the writer is finished with */
+    if (fs->wr && fs->wr_id == id) /* complete, so the writer is finished with */
         _filestore_esp32_wr_close(fs);
     return true;
 }
@@ -497,7 +497,7 @@ static inline const d_filestore_t *filestore_esp32_mount(filestore_esp32_t *cons
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void filestore_esp32_unmount(filestore_esp32_t *const fs) {
-    if (fs != NULL && fs->mounted) {
+    if (fs && fs->mounted) {
         _filestore_esp32_wr_close(fs);
         _filestore_esp32_rd_close(fs);
         _filestore_esp32_dr_close(fs);
@@ -514,9 +514,9 @@ static inline bool filestore_esp32_info(const filestore_esp32_t *const fs, uint3
     size_t t = 0u, u = 0u;
     if (esp_spiffs_info(FILESTORE_ESP32_LABEL, &t, &u) != ESP_OK)
         return false;
-    if (total != NULL)
+    if (total)
         *total = (uint32_t)t;
-    if (used != NULL)
+    if (used)
         *used = (uint32_t)u;
     return true;
 }

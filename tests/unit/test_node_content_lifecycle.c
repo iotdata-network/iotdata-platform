@@ -197,11 +197,12 @@ static int node_on_down(node_t *const n, const uint8_t *const buf, const size_t 
             uint8_t key, vlen;
             const uint8_t *val;
             while (iotdata_kvr_next(t->raw, t->length, &cur, &key, &val, &vlen)) {
-                if (key != IOTDATA_NODE_CONTROL_CONTROL || vlen < 2u)
+                /* KEY = subject, VALUE = [action][args...] since 2026-11-27 */
+                if (vlen < 1u || !iotdata_node_subject_has_action(key))
                     continue;
                 const char *reason = NULL;
                 control_at(n);
-                const iotdata_node_control_result_t r = iotdata_node_content_control(val[0], val[1], (vlen > 2u) ? val + 2 : NULL, (uint8_t)(vlen - 2u), now_ms, &reason);
+                const iotdata_node_control_result_t r = iotdata_node_content_control(key, val[0], (vlen > 1u) ? val + 1 : NULL, (uint8_t)(vlen - 1u), now_ms, &reason);
                 if (r == IOTDATA_NODE_CONTROL_RESULT_DONE)
                     n->commanded++;
                 else {
@@ -267,14 +268,14 @@ static int air_command(node_t *const from, const uint16_t target, const uint8_t 
     uint8_t kvbuf[IOTDATA_MAX_PACKET_SIZE / 2], cmd[2 + 255];
     iotdata_kvr_t kv;
     size_t len = 0u;
-    if ((size_t)arglen + 2u > sizeof(cmd))
+    if ((size_t)arglen + 1u > sizeof(cmd))
         return -1;
-    cmd[0] = subject;
-    cmd[1] = action;
+    cmd[0] = action;
     if (args != NULL && arglen > 0u)
-        memcpy(cmd + 2, args, arglen);
+        memcpy(cmd + 1, args, arglen);
     iotdata_kvr_init(&kv, kvbuf, sizeof(kvbuf));
-    if (!iotdata_kvr_add(&kv, IOTDATA_NODE_CONTROL_CONTROL, cmd, (uint8_t)(2u + arglen)))
+    /* the SUBJECT is the key; the value is the action and whatever it takes */
+    if (!iotdata_kvr_add(&kv, subject, cmd, (uint8_t)(1u + arglen)))
         return -1;
     if (iotdata_encode_begin(&enc, frame, sizeof(frame), 0, target, IOTDATA_SEQUENCE_DOWN) != IOTDATA_OK || iotdata_encode_tlv(&enc, IOTDATA_NODE_TLV_CONTROL, kvbuf, (uint8_t)kv.len) != IOTDATA_OK ||
         iotdata_encode_end(&enc, &len) != IOTDATA_OK)

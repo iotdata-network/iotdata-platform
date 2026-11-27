@@ -142,7 +142,7 @@ int hw_i2c_bus_scan(uint8_t *const out, const int out_max) {
         if ((addr & 0x0F) == 0)
             (void)esp_task_wdt_reset();
         if (i2c_master_probe(s_i2c_bus, addr, I2C_SCAN_TIMEOUT_MS) == ESP_OK) {
-            if (out != NULL && found < out_max)
+            if (out && found < out_max)
                 out[found] = addr;
             if (at + 6 < sizeof(list))
                 at += (size_t)snprintf(list + at, sizeof(list) - at, "%s0x%02X", at ? " " : "", addr);

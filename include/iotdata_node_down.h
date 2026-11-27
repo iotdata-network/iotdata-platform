@@ -146,9 +146,15 @@
 
 /* Which TLV type a held frame is assumed to carry, for the RECEIVE types mask. A slot does not
    record what is inside its frame -- nothing here decodes one -- so the gate is on the type that
-   downstream traffic overwhelmingly is. Per-slot typing is a later refinement. */
+   downstream traffic overwhelmingly is. Per-slot typing is a later refinement.
+   REQUEST SINCE THE SPLIT (2026-11-27), and the change is the assumption staying true rather than
+   the assumption changing: polls -- `stat`, `vers`, `conf` -- are nearly all of what goes down a
+   link, and verbs like `boot` are rare. They were one type, so the constant did not have to choose;
+   now they are two and the common one is REQUEST. Nothing stores a types mask yet (no producer
+   writes IOTDATA_NODE_RECEIVE_TYPES, so iotdata_node_receive_accepts() admits everything), so this
+   gates nothing today and is a default waiting for the refinement above. */
 #ifndef IOTDATA_NODE_DOWN_ASSUMED_TYPE
-#define IOTDATA_NODE_DOWN_ASSUMED_TYPE IOTDATA_NODE_TLV_CONTROL
+#define IOTDATA_NODE_DOWN_ASSUMED_TYPE IOTDATA_NODE_TLV_REQUEST
 #endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

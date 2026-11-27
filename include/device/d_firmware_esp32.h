@@ -45,6 +45,7 @@
 // ------------------------------------------------------------------------------------------------------------------------
 
 #include <string.h>
+#include <assert.h>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -96,12 +97,12 @@ static inline bool firmware_slot(uint8_t *const out_slot, d_firmware_state_t *co
     const esp_partition_t *const running = esp_ota_get_running_partition();
     if (running) {
         if (out_slot) {
-            uint8_t slot = D_FIRMWARE_SLOT_UNKNOWN;
             if (running->subtype == ESP_PARTITION_SUBTYPE_APP_FACTORY)
-                slot = D_FIRMWARE_SLOT_FACTORY;
+                *out_slot = D_FIRMWARE_SLOT_FACTORY;
             else if (running->subtype >= ESP_PARTITION_SUBTYPE_APP_OTA_MIN && running->subtype < ESP_PARTITION_SUBTYPE_APP_OTA_MAX)
-                slot = (uint8_t)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
-            *out_slot = slot;
+                *out_slot = (uint8_t)(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_MIN);
+            else
+                *out_slot = D_FIRMWARE_SLOT_UNKNOWN;
         }
         if (out_state) {
             esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
@@ -119,31 +120,30 @@ static inline bool firmware_slot(uint8_t *const out_slot, d_firmware_state_t *co
    come back from -- and the empty case is the honest answer on a fresh board, and the reason
    `reset firmware` refuses there. */
 static inline bool firmware_image(d_firmware_image_t *const out) {
-    if (!out) {
-        *out = (d_firmware_image_t){ 0 };
-        out->slot = D_FIRMWARE_SLOT_UNKNOWN;
-        out->state = D_FIRMWARE_STATE_UNKNOWN;
-        const esp_partition_t *const running = esp_ota_get_running_partition();
-        if (running && firmware_slot(&out->slot, &out->state)) {
-            out->address = (uint32_t)running->address;
-            out->size_bytes = (uint32_t)running->size;
-            (void)snprintf(out->label, sizeof(out->label), "%s", running->label);
-            const esp_partition_t *const next = esp_ota_get_next_update_partition(NULL);
-            if (next) {
-                out->fallback_present = true;
-                (void)snprintf(out->fallback_label, sizeof(out->fallback_label), "%s", next->label);
-                /* 256 BYTES OF STACK, deliberately not held: esp_app_desc_t is read, two fields are copied
-                out of it and it goes away with this block. A caller that wanted it cheaper would ask
-                firmware_slot() instead, which is why that one exists. */
-                esp_app_desc_t desc;
-                if (esp_ota_get_partition_description(next, &desc) == ESP_OK) {
-                    out->fallback_described = true;
-                    (void)snprintf(out->fallback_project, sizeof(out->fallback_project), "%s", desc.project_name);
-                    (void)snprintf(out->fallback_version, sizeof(out->fallback_version), "%s", desc.version);
-                }
+    assert(out);
+    *out = (d_firmware_image_t){ 0 };
+    out->slot = D_FIRMWARE_SLOT_UNKNOWN;
+    out->state = D_FIRMWARE_STATE_UNKNOWN;
+    const esp_partition_t *const running = esp_ota_get_running_partition();
+    if (running && firmware_slot(&out->slot, &out->state)) {
+        out->address = (uint32_t)running->address;
+        out->size_bytes = (uint32_t)running->size;
+        (void)snprintf(out->label, sizeof(out->label), "%s", running->label);
+        const esp_partition_t *const next = esp_ota_get_next_update_partition(NULL);
+        if (next) {
+            out->fallback_present = true;
+            (void)snprintf(out->fallback_label, sizeof(out->fallback_label), "%s", next->label);
+            /* 256 BYTES OF STACK, deliberately not held: esp_app_desc_t is read, two fields are copied
+            out of it and it goes away with this block. A caller that wanted it cheaper would ask
+            firmware_slot() instead, which is why that one exists. */
+            esp_app_desc_t desc;
+            if (esp_ota_get_partition_description(next, &desc) == ESP_OK) {
+                out->fallback_described = true;
+                (void)snprintf(out->fallback_project, sizeof(out->fallback_project), "%s", desc.project_name);
+                (void)snprintf(out->fallback_version, sizeof(out->fallback_version), "%s", desc.version);
             }
-            return true;
         }
+        return true;
     }
     return false;
 }

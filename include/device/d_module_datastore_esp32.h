@@ -20,6 +20,8 @@
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 
+#include <assert.h>
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #include "nvs.h"
@@ -44,78 +46,83 @@ typedef struct {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool datastore_persistent(const datastore_t *const ds) {
-    return ds != NULL && ds->open; /* flash: if it opened, it persists */
+    assert(ds);
+    return ds->open; /* flash: if it opened, it persists */
 }
 
 /* `location` is the NVS namespace. Brings the partition up if the application has not: nvs_flash_init
    is idempotent, and a store that refused to work unless someone else had initialised NVS first
    would be a trap for the one application that has no other reason to. */
 static inline bool datastore_open(datastore_t *const ds, const char *const location) {
-    if (ds == NULL || location == NULL)
-        return false;
+    assert(ds);
     *ds = (datastore_t){ 0 };
-    esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        (void)nvs_flash_erase();
-        err = nvs_flash_init();
+    if (location) {
+        esp_err_t err = nvs_flash_init();
+        if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+            (void)nvs_flash_erase();
+            err = nvs_flash_init();
+        }
+        if (err == ESP_OK) {
+            if ((err = nvs_open(location, NVS_READWRITE, &ds->handle)) == ESP_OK) {
+                ds->open = true;
+                return true;
+            } else
+                ESP_LOGE(__tag_device_datastore, "open: nvs_open(%s): %s", location, esp_err_to_name(err));
+        } else
+            ESP_LOGE(__tag_device_datastore, "open: nvs_flash_init: %s", esp_err_to_name(err));
     }
-    if (err != ESP_OK) {
-        ESP_LOGE(__tag_device_datastore, "open: nvs_flash_init: %s", esp_err_to_name(err));
-        return false;
-    }
-    if ((err = nvs_open(location, NVS_READWRITE, &ds->handle)) != ESP_OK) {
-        ESP_LOGE(__tag_device_datastore, "open: nvs_open(%s): %s", location, esp_err_to_name(err));
-        return false;
-    }
-    ds->open = true;
-    return true;
+    return false;
 }
 
 static inline void datastore_close(datastore_t *const ds) {
-    if (ds != NULL && ds->open) {
+    assert(ds);
+    if (ds->open) {
         nvs_close(ds->handle);
         ds->open = false;
     }
 }
 
 static inline bool datastore_read(datastore_t *const ds, const char *const key, void *const buf, const size_t size, size_t *const out_len) {
-    if (ds == NULL || !ds->open || buf == NULL || key == NULL)
-        return false;
-    size_t len = size;
-    const esp_err_t err = nvs_get_blob(ds->handle, key, buf, &len);
-    if (err != ESP_OK) {
+    assert(ds);
+    if (ds->open && buf && key) {
+        size_t len = size;
+        const esp_err_t err = nvs_get_blob(ds->handle, key, buf, &len);
+        if (err == ESP_OK) {
+            ds->stat_read++;
+            if (out_len)
+                *out_len = len;
+            return true;
+        }
         if (err != ESP_ERR_NVS_NOT_FOUND) /* absent is an answer, not a failure */
             ds->stat_read_fail++;
-        return false;
     }
-    ds->stat_read++;
-    if (out_len != NULL)
-        *out_len = len;
-    return true;
+    return false;
 }
 
 static inline bool datastore_write(datastore_t *const ds, const char *const key, const void *const data, const size_t len) {
-    if (ds == NULL || !ds->open || data == NULL || key == NULL || len > DATASTORE_BLOB_MAX)
-        return false;
-    esp_err_t err = nvs_set_blob(ds->handle, key, data, len);
-    if (err == ESP_OK)
-        err = nvs_commit(ds->handle); /* the commit is what makes it atomic */
-    if (err != ESP_OK) {
+    assert(ds);
+    if (ds->open && data && key && len <= DATASTORE_BLOB_MAX) {
+        esp_err_t err = nvs_set_blob(ds->handle, key, data, len);
+        if (err == ESP_OK)
+            err = nvs_commit(ds->handle); /* the commit is what makes it atomic */
+        if (err == ESP_OK) {
+            ds->stat_write++;
+            return true;
+        }
         ESP_LOGW(__tag_device_datastore, "write(%s): %s", key, esp_err_to_name(err));
         ds->stat_write_fail++;
-        return false;
     }
-    ds->stat_write++;
-    return true;
+    return false;
 }
 
 static inline bool datastore_erase(datastore_t *const ds, const char *const key) {
-    if (ds == NULL || !ds->open || key == NULL)
-        return false;
-    const esp_err_t err = nvs_erase_key(ds->handle, key);
-    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND)
-        return false;
-    return nvs_commit(ds->handle) == ESP_OK;
+    assert(ds);
+    if (ds->open && key) {
+        const esp_err_t err = nvs_erase_key(ds->handle, key);
+        if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND)
+            return nvs_commit(ds->handle) == ESP_OK;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------

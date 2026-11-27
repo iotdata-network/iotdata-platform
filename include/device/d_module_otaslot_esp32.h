@@ -32,6 +32,7 @@
 // ------------------------------------------------------------------------------------------------------------------------
 
 #include <string.h>
+#include <assert.h>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -60,13 +61,12 @@ typedef struct {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool _ota_slot_esp32_begin(void *const ctx, const uint32_t size) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL)
-        return false;
     if (s->open)
         (void)esp_ota_abort(s->handle); /* nothing should get here twice, but a leak is worse */
     s->open = false;
-    if ((s->part = esp_ota_get_next_update_partition(NULL)) == NULL) {
+    if (!(s->part = esp_ota_get_next_update_partition(NULL))) {
         ESP_LOGE(__tag_device_otaslot, "begin: no update partition -- this build has no second slot");
         return false;
     }
@@ -87,15 +87,17 @@ static inline bool _ota_slot_esp32_begin(void *const ctx, const uint32_t size) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline int _ota_slot_esp32_write(void *const ctx, const void *const buf, const size_t len) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL || !s->open || buf == NULL)
-        return -1;
-    const esp_err_t err = esp_ota_write(s->handle, buf, len);
-    if (err != ESP_OK) {
-        ESP_LOGE(__tag_device_otaslot, "write: %u bytes: %s", (unsigned)len, esp_err_to_name(err));
-        return -1;
+    if (s->open && buf) {
+        const esp_err_t err = esp_ota_write(s->handle, buf, len);
+        if (err != ESP_OK) {
+            ESP_LOGE(__tag_device_otaslot, "write: %u bytes: %s", (unsigned)len, esp_err_to_name(err));
+            return -1;
+        }
+        return (int)len;
     }
-    return (int)len;
+    return -1;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -103,16 +105,18 @@ static inline int _ota_slot_esp32_write(void *const ctx, const void *const buf, 
 /* Finalises and VERIFIES, and boots nothing. A failure here is the image being malformed -- the
    wrong magic, a bad appended hash */
 static inline bool _ota_slot_esp32_end(void *const ctx) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL || !s->open)
-        return false;
-    const esp_err_t err = esp_ota_end(s->handle);
-    s->open = false; /* esp_ota_end consumes the handle whether it succeeded or not */
-    if (err != ESP_OK) {
-        ESP_LOGE(__tag_device_otaslot, "end: %s%s", esp_err_to_name(err), (err == ESP_ERR_OTA_VALIDATE_FAILED) ? " -- the written image is not a valid app" : "");
-        return false;
+    if (s->open) {
+        const esp_err_t err = esp_ota_end(s->handle);
+        s->open = false; /* esp_ota_end consumes the handle whether it succeeded or not */
+        if (err != ESP_OK) {
+            ESP_LOGE(__tag_device_otaslot, "end: %s%s", esp_err_to_name(err), (err == ESP_ERR_OTA_VALIDATE_FAILED) ? " -- the written image is not a valid app" : "");
+            return false;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -120,16 +124,17 @@ static inline bool _ota_slot_esp32_end(void *const ctx) {
 /* THE IRREVERSIBLE ONE. The next reset runs the new image, and the only things standing between a
    bad image and a dead node are the bootloader's rollback and the consumer's attempt counter */
 static inline bool _ota_slot_esp32_activate(void *const ctx) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL || s->part == NULL)
-        return false;
-    const esp_err_t err = esp_ota_set_boot_partition(s->part);
-    if (err != ESP_OK) {
-        ESP_LOGE(__tag_device_otaslot, "activate: %s: %s", s->part->label, esp_err_to_name(err));
-        return false;
+    if (s->part) {
+        const esp_err_t err = esp_ota_set_boot_partition(s->part);
+        if (err == ESP_OK) {
+            ESP_LOGW(__tag_device_otaslot, "activate: next boot is %s -- on probation until it confirms itself", s->part->label);
+            return true;
+        } else
+            ESP_LOGE(__tag_device_otaslot, "activate: %s: %s", s->part->label, esp_err_to_name(err));
     }
-    ESP_LOGW(__tag_device_otaslot, "activate: next boot is %s -- on probation until it confirms itself", s->part->label);
-    return true;
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -154,34 +159,36 @@ static inline bool _ota_slot_esp32_activate(void *const ctx) {
  * would reconstruct garbage from the first copy instruction that reached it. */
 
 static inline bool _ota_slot_esp32_read_base(__attribute__((unused)) void *const ctx, const uint32_t at, void *const buf, const size_t len) {
+    assert(ctx);
     const esp_partition_t *const running = esp_ota_get_running_partition();
-    if (running == NULL || buf == NULL)
-        return false;
-    if ((uint64_t)at + (uint64_t)len > (uint64_t)running->size)
-        return false;
-    return esp_partition_read(running, (size_t)at, buf, len) == ESP_OK;
+    if (running && buf)
+        if ((uint64_t)at + (uint64_t)len <= (uint64_t)running->size)
+            return esp_partition_read(running, (size_t)at, buf, len) == ESP_OK;
+    return false;
 }
 
 static inline bool _ota_slot_esp32_digest(void *const ctx, uint8_t *const out, const size_t outlen) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s == NULL || s->part == NULL || out == NULL)
-        return false;
-    uint8_t full[32];
-    const esp_err_t err = esp_partition_get_sha256(s->part, full);
-    if (err != ESP_OK) {
-        ESP_LOGE(__tag_device_otaslot, "digest: %s on %s: %s", "esp_partition_get_sha256", s->part->label, esp_err_to_name(err));
-        return false;
+    if (s->part && out) {
+        uint8_t full[32];
+        const esp_err_t err = esp_partition_get_sha256(s->part, full);
+        if (err == ESP_OK) {
+            memset(out, 0, outlen);
+            memcpy(out, full, (outlen < sizeof(full)) ? outlen : sizeof(full));
+            return true;
+        } else
+            ESP_LOGE(__tag_device_otaslot, "digest: %s on %s: %s", "esp_partition_get_sha256", s->part->label, esp_err_to_name(err));
     }
-    memset(out, 0, outlen);
-    memcpy(out, full, (outlen < sizeof(full)) ? outlen : sizeof(full));
-    return true;
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _ota_slot_esp32_abort(void *const ctx) {
+    assert(ctx);
     ota_slot_esp32_t *const s = (ota_slot_esp32_t *)ctx;
-    if (s != NULL && s->open) {
+    if (s->open) {
         (void)esp_ota_abort(s->handle);
         s->open = false;
         ESP_LOGW(__tag_device_otaslot, "abort: the write was abandoned -- what boots is unchanged");
@@ -192,8 +199,7 @@ static inline void _ota_slot_esp32_abort(void *const ctx) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const ota_slot_t *ota_slot_esp32_init(ota_slot_esp32_t *const s) {
-    if (s == NULL)
-        return NULL;
+    assert(s);
     *s = (ota_slot_esp32_t){ 0 };
     s->_ota_slot = (const ota_slot_t){
         .ctx = s,
@@ -217,21 +223,22 @@ static inline uint32_t ota_slot_esp32_bootloader(void) {
 
 static inline uint32_t ota_slot_esp32_size(void) {
     const esp_partition_t *const next = esp_ota_get_next_update_partition(NULL);
-    return (next != NULL) ? (uint32_t)next->size : 0u;
+    return next ? (uint32_t)next->size : 0u;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool ota_slot_esp32_running_digest(uint8_t *const out, const size_t outlen) {
     const esp_partition_t *const running = esp_ota_get_running_partition();
-    if (running == NULL || out == NULL)
-        return false;
-    uint8_t full[32];
-    if (esp_partition_get_sha256(running, full) != ESP_OK)
-        return false;
-    memset(out, 0, outlen);
-    memcpy(out, full, (outlen < sizeof(full)) ? outlen : sizeof(full));
-    return true;
+    if (running && out) {
+        uint8_t full[32];
+        if (esp_partition_get_sha256(running, full) == ESP_OK) {
+            memset(out, 0, outlen);
+            memcpy(out, full, (outlen < sizeof(full)) ? outlen : sizeof(full));
+            return true;
+        }
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -253,6 +260,7 @@ typedef struct {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _ota_hash_esp32_begin(void *const ctx) {
+    assert(ctx);
     ota_hash_esp32_t *const h = (ota_hash_esp32_t *)ctx;
     if (h->open)
         (void)psa_hash_abort(&h->op); /* a previous run that was never finished */
@@ -265,10 +273,13 @@ static inline void _ota_hash_esp32_begin(void *const ctx) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _ota_hash_esp32_update(void *const ctx, const void *const buf, const size_t len) {
+    assert(ctx);
     ota_hash_esp32_t *const h = (ota_hash_esp32_t *)ctx;
-    if (h->open && psa_hash_update(&h->op, (const uint8_t *)buf, len) != PSA_SUCCESS) {
-        (void)psa_hash_abort(&h->op);
-        h->open = false;
+    if (buf && len > 0) {
+        if (h->open && psa_hash_update(&h->op, (const uint8_t *)buf, len) != PSA_SUCCESS) {
+            (void)psa_hash_abort(&h->op);
+            h->open = false;
+        }
     }
 }
 
@@ -282,25 +293,27 @@ static inline void _ota_hash_esp32_update(void *const ctx, const void *const buf
  * refuse. That is the right way round: a digest that could not be computed must not be allowed to
  * pass as a digest that matched. */
 static inline void _ota_hash_esp32_final(void *const ctx, uint8_t *const out, const size_t outlen) {
+    assert(ctx);
     ota_hash_esp32_t *const h = (ota_hash_esp32_t *)ctx;
-    uint8_t full[32];
-    size_t got = 0u;
-    memset(out, 0, outlen);
-    if (h->open) {
-        const psa_status_t st = psa_hash_finish(&h->op, full, sizeof(full), &got);
-        h->open = false;
-        if (st != PSA_SUCCESS || got == 0u)
-            ESP_LOGE(__tag_device_otaslot, "hash: psa_hash_finish failed");
-        else
-            memcpy(out, full, (outlen < got) ? outlen : got);
+    if (out) {
+        memset(out, 0, outlen);
+        if (h->open) {
+            size_t got = 0u;
+            uint8_t full[32];
+            const psa_status_t st = psa_hash_finish(&h->op, full, sizeof(full), &got);
+            h->open = false;
+            if (st != PSA_SUCCESS || got == 0u)
+                ESP_LOGE(__tag_device_otaslot, "hash: psa_hash_finish failed");
+            else
+                memcpy(out, full, (outlen < got) ? outlen : got);
+        }
     }
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const ota_hash_t *ota_hash_esp32_init(ota_hash_esp32_t *const h) {
-    if (h == NULL)
-        return NULL;
+    assert(h);
     *h = (ota_hash_esp32_t){ 0 };
     h->_ota_hash = (const ota_hash_t){
         .ctx = h,

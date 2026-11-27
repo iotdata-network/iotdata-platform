@@ -255,16 +255,17 @@ int main(void) {
     size_t cur = 0;
     uint8_t k, vl;
     const uint8_t *v;
-    /* the inventory lists (subject, action) pairs, in the same encoding a command would take */
+    /* the inventory lists verbs in the same encoding a command would take: KEY = subject, VALUE =
+       the action. It was one fixed key carrying the pair in its value until 2026-11-27. */
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
-        if (k == IOTDATA_NODE_CONTROL_CONTROL && vl == 2 && v[0] == IOTDATA_NODE_SUBJECT_MESH && v[1] == IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR)
+        if (k == IOTDATA_NODE_SUBJECT_MESH && vl == 1 && v[0] == IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR)
             adv = true;
     CHECK(adv, "CONTROL advertises the app's action");
     iotdata_node_attach(&n, &plain);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     cur = 0;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
-        if (k == IOTDATA_NODE_CONTROL_CONTROL && vl == 2 && v[0] == IOTDATA_NODE_SUBJECT_MESH)
+        if (k == IOTDATA_NODE_SUBJECT_MESH)
             adv_plain = true;
     CHECK(!adv_plain, "a node with no hook advertises no app actions");
 
@@ -496,12 +497,12 @@ int main(void) {
     uint8_t kv[8];
     iotdata_kvr_t b;
     iotdata_kvr_init(&b, kv, sizeof(kv));
-    const uint8_t mine[2] = { IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR };
-    iotdata_kvr_add(&b, IOTDATA_NODE_CONTROL_CONTROL, mine, (uint8_t)sizeof(mine));
+    const uint8_t mine = IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR;
+    iotdata_kvr_add(&b, IOTDATA_NODE_SUBJECT_MESH, &mine, 1);
     /* a subject the app does not claim: the hook refuses it and it is counted unknown rather than
        being fatal, which is the rule that lets an older node meet a newer manager */
-    const uint8_t theirs[2] = { IOTDATA_NODE_SUBJECT_MESH, 0x7F };
-    iotdata_kvr_add(&b, IOTDATA_NODE_CONTROL_CONTROL, theirs, (uint8_t)sizeof(theirs));
+    const uint8_t theirs = 0x7F;
+    iotdata_kvr_add(&b, IOTDATA_NODE_SUBJECT_MESH, &theirs, 1);
     bool reboot = false;
     iotdata_node_attach(&n, &both);
     iotdata_node_process_control(&n, kv, b.len, 7000u, &reboot);
@@ -515,8 +516,8 @@ int main(void) {
     iotdata_kvr_t b2;
     uint8_t kv2[64];
     iotdata_kvr_init(&b2, kv2, sizeof(kv2));
-    const uint8_t declined[2] = { IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_DUMP };
-    iotdata_kvr_add(&b2, IOTDATA_NODE_CONTROL_CONTROL, declined, (uint8_t)sizeof(declined));
+    const uint8_t declined = IOTDATA_NODE_ACTION_MESH_PEERS_DUMP;
+    iotdata_kvr_add(&b2, IOTDATA_NODE_SUBJECT_MESH, &declined, 1);
     iotdata_node_process_control(&n, kv2, b2.len, 7000u, &reboot);
     CHECK(n.stat_refused == 1, "a claimed-and-declined action is refused");
     CHECK(n.stat_commands == 1, "and is NOT counted as serviced");
@@ -529,8 +530,8 @@ int main(void) {
        how `node rollback` came to read as a firmware built without the verb. */
     const uint32_t was_refused = n.stat_refused, was_unknown = n.stat_unknown;
     iotdata_kvr_init(&b2, kv2, sizeof(kv2));
-    const uint8_t roll[2] = { IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_ROLLBACK };
-    iotdata_kvr_add(&b2, IOTDATA_NODE_CONTROL_CONTROL, roll, (uint8_t)sizeof(roll));
+    const uint8_t roll = IOTDATA_NODE_ACTION_NODE_ROLLBACK;
+    iotdata_kvr_add(&b2, IOTDATA_NODE_SUBJECT_NODE, &roll, 1);
     iotdata_node_process_control(&n, kv2, b2.len, 7000u, &reboot);
     CHECK(n.stat_refused == was_refused + 1, "rollback with no fallback slot is refused");
     CHECK(n.stat_unknown == was_unknown, "and not called unimplemented");

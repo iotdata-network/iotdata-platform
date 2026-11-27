@@ -107,7 +107,7 @@ static inline bool _filestore_linux_id(const char *const name, uint32_t *const i
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_linux_wr_close(filestore_linux_t *const fs) {
-    if (fs->wr != NULL) {
+    if (fs->wr) {
         (void)fclose(fs->wr);
         fs->wr = NULL;
         fs->wr_id = fs->wr_total = fs->wr_held = 0u;
@@ -117,7 +117,7 @@ static inline void _filestore_linux_wr_close(filestore_linux_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_linux_rd_close(filestore_linux_t *const fs) {
-    if (fs->rd != NULL) {
+    if (fs->rd) {
         (void)fclose(fs->rd);
         fs->rd = NULL;
         fs->rd_id = 0u;
@@ -127,7 +127,7 @@ static inline void _filestore_linux_rd_close(filestore_linux_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_linux_walk_close(filestore_linux_t *const fs) {
-    if (fs->walk != NULL) {
+    if (fs->walk) {
         (void)closedir(fs->walk);
         fs->walk = NULL;
         fs->walk_at = 0u;
@@ -137,9 +137,9 @@ static inline void _filestore_linux_walk_close(filestore_linux_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void _filestore_linux_release(filestore_linux_t *const fs, const uint32_t id) {
-    if (fs->wr != NULL && fs->wr_id == id)
+    if (fs->wr && fs->wr_id == id)
         _filestore_linux_wr_close(fs);
-    if (fs->rd != NULL && fs->rd_id == id)
+    if (fs->rd && fs->rd_id == id)
         _filestore_linux_rd_close(fs);
 }
 
@@ -176,7 +176,7 @@ static inline bool _filestore_linux_create(void *const ctx, const uint32_t id, c
     /* "wb" truncates, which is the create-over-an-existing-id case and needs no separate unlink. */
     if (_filestore_linux_meta_path(fs, id, path, sizeof(path)))
         (void)unlink(path);
-    if (!_filestore_linux_path(fs, id, path, sizeof(path)) || (fs->wr = fopen(path, "wb")) == NULL) {
+    if (!_filestore_linux_path(fs, id, path, sizeof(path)) || !(fs->wr = fopen(path, "wb"))) {
         fs->stat_create_fail++;
         return false;
     }
@@ -218,13 +218,13 @@ static inline int _filestore_linux_read(void *const ctx, const uint32_t id, cons
     if (len == 0u)
         return 0;
     /* The file being written is readable, but only once what stdio is holding has gone down. */
-    if (fs->wr != NULL && fs->wr_id == id)
+    if (fs->wr && fs->wr_id == id)
         (void)fflush(fs->wr);
-    if (fs->rd != NULL && fs->rd_id != id)
+    if (fs->rd && fs->rd_id != id)
         _filestore_linux_rd_close(fs);
     if (fs->rd == NULL) {
         char path[FILESTORE_LINUX_FULL_MAX];
-        if (!_filestore_linux_path(fs, id, path, sizeof(path)) || (fs->rd = fopen(path, "rb")) == NULL) {
+        if (!_filestore_linux_path(fs, id, path, sizeof(path)) || !(fs->rd = fopen(path, "rb"))) {
             fs->stat_read_fail++;
             return -1;
         }
@@ -246,7 +246,7 @@ static inline int _filestore_linux_read(void *const ctx, const uint32_t id, cons
 
 static inline void _filestore_linux_destroy(void *const ctx, const uint32_t id) {
     filestore_linux_t *const fs = (filestore_linux_t *)ctx;
-    if (fs != NULL && fs->open) {
+    if (fs && fs->open) {
         _filestore_linux_release(fs, id);
         _filestore_linux_walk_close(fs); /* a walk holding this entry is no longer a walk of what is here */
         char path[FILESTORE_LINUX_FULL_MAX];
@@ -308,7 +308,7 @@ static inline bool _filestore_linux_rename(void *const ctx, const uint32_t from,
     filestore_linux_t *const fs = (filestore_linux_t *)ctx;
     if (fs == NULL || !fs->open || from == to)
         return false;
-    if (fs->wr != NULL && fs->wr_id == from) { /* the usual case: the writer IS the source */
+    if (fs->wr && fs->wr_id == from) { /* the usual case: the writer IS the source */
         (void)fflush(fs->wr);
         (void)fsync(fileno(fs->wr));
     }
@@ -339,16 +339,16 @@ static inline bool _filestore_linux_iterate(void *const ctx, uint32_t *const cur
         return false;
     if (fs->walk == NULL || fs->walk_at != *cursor) {
         _filestore_linux_walk_close(fs);
-        if ((fs->walk = opendir(fs->dir)) == NULL)
+        if (!(fs->walk = opendir(fs->dir)))
             return false;
         for (uint32_t skip = 0u; skip < *cursor; skip++)
-            if (readdir(fs->walk) == NULL) {
+            if (!readdir(fs->walk)) {
                 _filestore_linux_walk_close(fs);
                 return false;
             }
         fs->walk_at = *cursor;
     }
-    for (const struct dirent *e = readdir(fs->walk); e != NULL; e = readdir(fs->walk)) {
+    for (const struct dirent *e = readdir(fs->walk); e; e = readdir(fs->walk)) {
         fs->walk_at++;
         *cursor = fs->walk_at;
         /* Anything not named as an id is not content and is left alone -- which is what lets a
@@ -368,19 +368,19 @@ static inline bool _filestore_linux_stat(void *const ctx, const uint32_t id, uin
         return false;
     /* The one in flight answers from RAM: its intended size is nowhere on the disk, and its length
        there trails whatever stdio has not flushed. */
-    if (fs->wr != NULL && fs->wr_id == id) {
-        if (total != NULL)
+    if (fs->wr && fs->wr_id == id) {
+        if (total)
             *total = fs->wr_total;
-        if (held != NULL)
+        if (held)
             *held = fs->wr_held;
         return true;
     }
     uint32_t size = 0u;
     if (!_filestore_linux_size(fs, id, &size))
         return false;
-    if (total != NULL)
+    if (total)
         *total = size; /* finished, so intended and actual are the same number */
-    if (held != NULL)
+    if (held)
         *held = size;
     return true;
 }
@@ -455,7 +455,7 @@ static inline bool _filestore_linux_complete(void *const ctx, const uint32_t id)
     uint32_t total = 0u, held = 0u;
     if (!_filestore_linux_stat(ctx, id, &total, &held) || held != total)
         return false;
-    if (fs->wr != NULL && fs->wr_id == id) { /* complete, so the writer is finished with */
+    if (fs->wr && fs->wr_id == id) { /* complete, so the writer is finished with */
         (void)fflush(fs->wr);
         (void)fsync(fileno(fs->wr));
         _filestore_linux_wr_close(fs);
@@ -509,7 +509,7 @@ static inline const d_filestore_t *filestore_linux_open(filestore_linux_t *const
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline void filestore_linux_close(filestore_linux_t *const fs) {
-    if (fs != NULL && fs->open) {
+    if (fs && fs->open) {
         _filestore_linux_wr_close(fs);
         _filestore_linux_rd_close(fs);
         _filestore_linux_walk_close(fs);
@@ -520,7 +520,7 @@ static inline void filestore_linux_close(filestore_linux_t *const fs) {
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline bool filestore_linux_persistent(const filestore_linux_t *const fs) {
-    return fs != NULL && fs->open && fs->persistent;
+    return fs && fs->open && fs->persistent;
 }
 
 // ------------------------------------------------------------------------------------------------------------------------
@@ -532,9 +532,9 @@ static inline bool filestore_linux_info(filestore_linux_t *const fs, uint32_t *c
     if (fs == NULL || !fs->open)
         return false;
     const uint32_t u = filestore_linux_used(fs);
-    if (used != NULL)
+    if (used)
         *used = u;
-    if (budget != NULL)
+    if (budget)
         *budget = (fs->budget != 0u) ? fs->budget : (u + _filestore_linux_space(fs));
     return true;
 }

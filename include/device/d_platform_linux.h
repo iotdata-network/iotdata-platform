@@ -280,7 +280,7 @@ static inline void vTaskDelay(const uint32_t ms) {
 static inline bool _platform_sysfs(const char *const path, char *const out, const size_t size) {
     bool ok = false;
     FILE *const f = fopen(path, "re");
-    if (f != NULL) {
+    if (f) {
         ok = (fgets(out, (int)size, f) != NULL);
         (void)fclose(f);
         if (ok)
@@ -308,9 +308,9 @@ static inline uint32_t _platform_hash32(const char *s) {
 static inline bool platform_identity_mac(uint8_t mac[6]) {
     char best[256] = { 0 }, path[320], buf[64];
     DIR *const dir = opendir("/sys/class/net");
-    if (dir != NULL) {
+    if (dir) {
         const struct dirent *ent;
-        while ((ent = readdir(dir)) != NULL) {
+        while ((ent = readdir(dir))) {
             if (ent->d_name[0] != '.' && strcmp(ent->d_name, "lo") != 0)
                 if (_platform_sysfs(snprintf_inline(path, sizeof(path), "/sys/class/net/%s/type", ent->d_name), buf, sizeof(buf)) || atoi(buf) != 1)                 /* ARPHRD_ETHER */
                     if (_platform_sysfs(snprintf_inline(path, sizeof(path), "/sys/class/net/%s/addr_assign_type", ent->d_name), buf, sizeof(buf)) || atoi(buf) != 0) /* NET_ADDR_PERM */
@@ -344,7 +344,7 @@ static inline uint32_t platform_identity_alt32(void) {
 }
 
 static inline const char *platform_identity_alt_name(char *const buf, const size_t size) {
-    if (buf != NULL && size > 0) {
+    if (buf && size > 0) {
         if (gethostname(buf, size) != 0)
             buf[0] = '\0';
         buf[size - 1] = '\0';
@@ -421,7 +421,7 @@ static int s_hw_uart_fd = -1;
 static const char *s_hw_uart_device = HW_UART_DEVICE_DEFAULT;
 
 static inline void hw_uart_set_device(const char *const path) {
-    if (path != NULL && *path != '\0')
+    if (path && *path != '\0')
         s_hw_uart_device = path;
 }
 

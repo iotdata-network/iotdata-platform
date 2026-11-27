@@ -50,8 +50,8 @@ typedef struct {
 static hpi_BOOL _patch_read_diff(hpi_TInputStreamHandle h, hpi_byte *out, hpi_size_t *len) {
     hpatch_t *const s = (hpatch_t *)h;
     size_t n = (size_t)*len;
-    if (s == NULL || s->io == NULL || s->io->read_patch == NULL || !s->io->read_patch(s->io, out, &n)) {
-        if (s != NULL)
+    if (!s || !s->io || !s->io->read_patch || !s->io->read_patch(s->io, out, &n)) {
+        if (s)
             s->failed = true;
         return hpi_FALSE;
     }
@@ -61,7 +61,7 @@ static hpi_BOOL _patch_read_diff(hpi_TInputStreamHandle h, hpi_byte *out, hpi_si
 
 static hpi_BOOL _patch_read_old(hpatchi_listener_t *l, hpi_pos_t at, hpi_byte *out, hpi_size_t len) {
     hpatch_t *const s = ((_patch_listener_t *)l)->self;
-    if (s->io->read_base == NULL || !s->io->read_base(s->io, (uint32_t)at, out, (size_t)len)) {
+    if (!s->io->read_base || !s->io->read_base(s->io, (uint32_t)at, out, (size_t)len)) {
         s->failed = true;
         return hpi_FALSE;
     }
@@ -82,7 +82,7 @@ static hpi_BOOL _patch_write_new(hpatchi_listener_t *l, const hpi_byte *data, hp
 
 static bool _patch_apply(void *const ctx, ota_patch_io_t *const io, const uint32_t new_size) {
     hpatch_t *const s = (hpatch_t *)ctx;
-    if (s == NULL || io == NULL || io->read_patch == NULL || io->read_base == NULL || io->write_new == NULL)
+    if (!s || !io || !io->read_patch || !io->read_base || !io->write_new)
         return false;
     s->io = io;
     s->want = new_size;
@@ -108,7 +108,7 @@ static bool _patch_apply(void *const ctx, ota_patch_io_t *const io, const uint32
 // ------------------------------------------------------------------------------------------------------------------------
 
 static inline const ota_patch_t *ota_patch_init(hpatch_t *const s) {
-    if (s == NULL)
+    if (!s)
         return NULL;
     *s = (hpatch_t){ 0 };
     s->_ota_patch = (const ota_patch_t){ .ctx = s, .apply = _patch_apply };

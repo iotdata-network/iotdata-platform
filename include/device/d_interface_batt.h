@@ -55,6 +55,8 @@
 //
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+#include <assert.h>
+
 static const char *__tag_batt = "device-battery";
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -231,10 +233,12 @@ static inline const battery_profile_t *battery_profile(void) {
 }
 
 static inline bool battery_profile_set(const battery_profile_t *const p) {
-    if (p == NULL || p->charge_mv_min >= p->charge_mv_max)
-        return false;
-    _battery_profile = *p;
-    return true;
+    assert(p);
+    if (p->charge_mv_min < p->charge_mv_max) {
+        _battery_profile = *p;
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -294,6 +298,7 @@ static inline const char *battery_status_str(const battery_status_t status) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void battery_range_mv(const battery_profile_t *const p, const bool cold, const bool hot, int *const min_mv, int *const max_mv) {
+    assert(p);
     *min_mv = p->charge_mv_min;
     *max_mv = p->charge_mv_max;
     if (cold)
@@ -458,7 +463,7 @@ static inline battery_status_t battery_status(int *const out_pack_mv) {
     ESP_LOGD(__tag_batt, "status: en=0 -> %dmV (+%ums)", off2, (unsigned)(hw_time_ms() - entered_ms));
 
     const int pack_mv = (on * BATTERY_DIVIDER_RATIO_X100) / 100;
-    if (out_pack_mv != NULL)
+    if (out_pack_mv)
         *out_pack_mv = read ? pack_mv : 0;
     if (!read)
         return BATTERY_STATUS_ADC_FAULT;
