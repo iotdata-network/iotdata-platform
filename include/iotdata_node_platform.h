@@ -1,10 +1,10 @@
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 
-// common utils
+// utilities
 #include "iotdata_node_utils.h"
 
-// persistent state support
+// platform
 #include "iotdata_node_state.h"
 #include "iotdata_node_firmware.h"
 
@@ -25,26 +25,26 @@
 #include "iotdata_node_content_manifest.h"
 #include "iotdata_node_content_ota.h"
 
-// console specific
+// console
 #include "iotdata_node_console.h"
 #include "iotdata_node_console_diagnostics.h"
 #include "iotdata_node_console_settings.h"
 #include "iotdata_node_console_content.h"
 
-// content specific
+// content
 #include "iotdata_node_content_control.h"
 
-// modules: firmware
+// modules
 #define IOTDATA_NODE_HPATCH_IMPLEMENTATION
 #include "iotdata_node_otaupdate.h"
 
-// platform runtime
+// runtime
 #include "iotdata_node_runtime.h"
 #include "iotdata_node_schedule.h"
 
 // ------------------------------------------------------------------------------------------------------------------------
 
-#if defined(ESP_PLATFORM)
+#if defined(PLATFORM_ESP32)
 
 // ------------------------------------------------------------------------------------------------------------------------
 

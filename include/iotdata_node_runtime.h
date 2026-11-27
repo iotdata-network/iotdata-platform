@@ -776,7 +776,7 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
                 n->cfg->status_content(&s.content);
             s.has_image = iotdata_node_firmware_image_status(&s.image);
             s.has_persist = _iotdata_node_persist_status(n->cfg->state, &s.persist);
-            if (iotdata_node_status_encode(&kv, &s, scope, keys, keylen) < 0)
+            if (iotdata_node_status_encode(&s, &kv, scope, keys, keylen) < 0)
                 return -1;
         }
         if (n->cfg->table_count && n->cfg->table_row)

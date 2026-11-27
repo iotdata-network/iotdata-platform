@@ -321,8 +321,6 @@ static inline const char *iotdata_node_version_caps_str(const iotdata_node_versi
     if (buf && size > 0) {
         size_t n = 0;
         buf[0] = '\0';
-        /* AN EMPTY STRING IS THE ANSWER FOR NO TABLE, not a NULL return: every caller here prints
-           what comes back, and "" prints as nothing while NULL prints as a crash. */
         for (uint8_t i = 0; i < c->count; i++) {
             const uint8_t key = (uint8_t)(c->entry[i] >> IOTDATA_NODE_VERSION_CAPS_MASK_BITS);
             const uint16_t mask = (uint16_t)(c->entry[i] & IOTDATA_NODE_VERSION_CAPS_MASK_MAX);

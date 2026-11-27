@@ -48,6 +48,9 @@
 //                              radio that must be reconfigured, a buffer that must be re-sized.
 //                              Reading it every time would not help -- the ACT is what matters.
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#include <assert.h>
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // RECORD -- id(12) | type(4), one 16-bit word, and it is the SAME shape in the datastore and on the wire.
@@ -379,8 +382,9 @@ static inline const char *_iotdata_node_config_type_name(const uint8_t t) {
 }
 
 static inline const char *_iotdata_node_config_fmt(const iotdata_node_config_row_t *const row, const iotdata_node_config_value_t *const v, char *const out, const size_t size) {
+    assert(row);
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) /* quoted, so an empty one and a missing one differ on sight */
-        return snprintf_inline(out, size, "\"%s\"", (v->s.p != NULL) ? v->s.p : "");
+        return snprintf_inline(out, size, "\"%s\"", v->s.p ? v->s.p : "");
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
         return snprintf_inline(out, size, "%s", v->b ? "true" : "false");
     else if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT)
@@ -392,6 +396,7 @@ static inline const char *_iotdata_node_config_fmt(const iotdata_node_config_row
 }
 
 static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *const row, const char *const text, iotdata_node_config_value_t *const out) {
+    assert(row);
     char *end = NULL;
     *out = (iotdata_node_config_value_t){ 0 };
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
@@ -402,9 +407,9 @@ static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *c
         return true;
     }
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_BOOL) {
-        if (strcmp(text, "true") == 0 || strcmp(text, "on") == 0 || strcmp(text, "yes") == 0 || strcmp(text, "1") == 0)
+        if (!strcmp(text, "true") || !strcmp(text, "on") || !strcmp(text, "yes") || !strcmp(text, "1"))
             out->b = true;
-        else if (strcmp(text, "false") == 0 || strcmp(text, "off") == 0 || strcmp(text, "no") == 0 || strcmp(text, "0") == 0)
+        else if (!strcmp(text, "false") || !strcmp(text, "off") || !strcmp(text, "no") || !strcmp(text, "0"))
             out->b = false;
         else
             return false;
@@ -418,7 +423,7 @@ static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *c
         return false; /* strtoull would wrap it into something enormous and comfortably in range */
     else
         out->u = (uint64_t)strtoull(text, &end, 0);
-    return end != NULL && *end == '\0' && end != text;
+    return end && *end == '\0' && end != text;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -639,10 +644,10 @@ static inline const iotdata_node_config_row_t *iotdata_node_config_row(const uin
 static inline void _iotdata_node_config_string_set(const int i, const char *const src, const size_t len) {
     const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
     char *const slot = _iotdata_node_config_slot(row);
-    if (slot != NULL) {
+    if (slot) {
         const size_t cap = _iotdata_node_config_slot_cap(row);
         const size_t n = (len < cap) ? len : cap;
-        if (src != NULL && n > 0)
+        if (src && n > 0)
             memcpy(slot, src, n);
         slot[n] = '\0';
         _iotdata_node_config_value[i].s.p = slot;
@@ -655,23 +660,25 @@ static inline void iotdata_node_config_defaults(void) {
         _iotdata_node_config_value[i] = iotdata_node_config_table[i].dflt;
         if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
             const char *const d = iotdata_node_config_table[i].dflt.s.p;
-            _iotdata_node_config_string_set(i, d, (d != NULL) ? strlen(d) : 0u);
+            _iotdata_node_config_string_set(i, d, d ? strlen(d) : 0u);
         }
     }
 }
 
 static inline bool iotdata_node_config_validate(const iotdata_node_config_row_t *const row, const iotdata_node_config_value_t *const v, const struct iotdata_node_config_update *const u) {
-    if (row == NULL || v == NULL)
-        return false;
-    if (row->validate != NULL)
-        return row->validate(row, v, u);
-    if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) /* the bounds of a string are its LENGTH */
-        return v->s.len >= row->min.u && v->s.len <= row->max.u;
-    if (iotdata_node_config_type_is_signed(row->type))
-        return v->i >= row->min.i && v->i <= row->max.i;
-    if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT)
-        return v->f >= row->min.f && v->f <= row->max.f;
-    return v->u >= row->min.u && v->u <= row->max.u;
+    assert(row);
+    if (v) {
+        if (row->validate)
+            return row->validate(row, v, u);
+        if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) /* the bounds of a string are its LENGTH */
+            return v->s.len >= row->min.u && v->s.len <= row->max.u;
+        if (iotdata_node_config_type_is_signed(row->type))
+            return v->i >= row->min.i && v->i <= row->max.i;
+        if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT)
+            return v->f >= row->min.f && v->f <= row->max.f;
+        return v->u >= row->min.u && v->u <= row->max.u;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -699,10 +706,11 @@ static inline bool iotdata_node_config_validate(const iotdata_node_config_row_t 
 
 static inline bool iotdata_node_config_get(const uint16_t id, iotdata_node_config_value_t *const out) {
     const int i = iotdata_node_config_index(id);
-    if (i < 0 || out == NULL)
-        return false;
-    *out = _iotdata_node_config_value[i];
-    return true;
+    if (i >= 0 && out) {
+        *out = _iotdata_node_config_value[i];
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -747,7 +755,7 @@ static inline void iotdata_node_config_saver_attach(const iotdata_node_config_sa
    a node persists through its datastore and a host through a file of its own, and something that
    only asked about the datastore would tell a host its writes were being thrown away. */
 static inline bool iotdata_node_config_persists(const datastore_t *const ds) {
-    return (_iotdata_node_config_saver != NULL) || (ds != NULL);
+    return _iotdata_node_config_saver || ds;
 }
 
 typedef struct iotdata_node_config_update {
@@ -759,101 +767,107 @@ typedef struct iotdata_node_config_update {
 } iotdata_node_config_update_t;
 
 static inline bool iotdata_node_config_update_peek(const struct iotdata_node_config_update *const u, const uint16_t id, iotdata_node_config_value_t *const out) {
+    assert(u);
     const int i = iotdata_node_config_index(id);
-    if (i < 0 || out == NULL)
-        return false;
-    *out = (u != NULL && u->touched[i]) ? u->staged[i] : _iotdata_node_config_value[i];
-    return true;
+    if (i >= 0 && out) {
+        *out = (u && u->touched[i]) ? u->staged[i] : _iotdata_node_config_value[i];
+        return true;
+    }
+    return false;
 }
 
 static inline void iotdata_node_config_update_begin(iotdata_node_config_update_t *const u, bool remote) {
-    if (u != NULL)
-        *u = (iotdata_node_config_update_t){ 0 };
-    if (remote && u != NULL)
+    assert(u);
+    *u = (iotdata_node_config_update_t){ 0 };
+    if (remote)
         u->remote = true;
 }
 
 static inline bool iotdata_node_config_update_stage(iotdata_node_config_update_t *const u, const uint16_t id, const iotdata_node_config_value_t *const v) {
-    if (u == NULL || v == NULL)
-        return false;
-    const int i = iotdata_node_config_index(id);
-    /* staged FIRST, then validated, so a cross-entry check sees this value too */
-    const bool was_touched = (i >= 0) && u->touched[i];
-    iotdata_node_config_value_t was = { 0 };
-    if (i >= 0) {
-        was = u->staged[i];
-        u->touched[i] = true;
-        u->staged[i] = *v;
-    }
-    const uint8_t refuse = (uint8_t)(IOTDATA_NODE_CONFIG_FLAG_READONLY | (u->remote ? IOTDATA_NODE_CONFIG_FLAG_LOCAL : 0u));
-    /* pinned is checked beside the flags and not among them: same refusal, different authority */
-    if (i < 0 || _iotdata_node_config_pinned[i] || (iotdata_node_config_table[i].flags & refuse) != 0u || !iotdata_node_config_validate(&iotdata_node_config_table[i], v, u)) {
+    assert(u);
+    if (v) {
+        const int i = iotdata_node_config_index(id);
+        /* staged FIRST, then validated, so a cross-entry check sees this value too */
+        const bool was_touched = (i >= 0) && u->touched[i];
+        iotdata_node_config_value_t was = { 0 };
         if (i >= 0) {
-            u->touched[i] = was_touched;
-            u->staged[i] = was;
+            was = u->staged[i];
+            u->touched[i] = true;
+            u->staged[i] = *v;
         }
-        u->rejected = true;
-        return false;
+        const uint8_t refuse = (uint8_t)(IOTDATA_NODE_CONFIG_FLAG_READONLY | (u->remote ? IOTDATA_NODE_CONFIG_FLAG_LOCAL : 0u));
+        /* pinned is checked beside the flags and not among them: same refusal, different authority */
+        if (i < 0 || _iotdata_node_config_pinned[i] || (iotdata_node_config_table[i].flags & refuse) != 0u || !iotdata_node_config_validate(&iotdata_node_config_table[i], v, u)) {
+            if (i >= 0) {
+                u->touched[i] = was_touched;
+                u->staged[i] = was;
+            }
+            u->rejected = true;
+            return false;
+        } else {
+            if (!was_touched)
+                u->count++;
+            return true;
+        }
     }
-    if (!was_touched)
-        u->count++;
-    return true;
+    return false;
 }
 
 /* Everything staged, in one step: commit to the cache, write the image, then tell the handlers.
    Returns false if anything was rejected, in which case NOTHING was applied. */
 static inline bool iotdata_node_config_update_commit(iotdata_node_config_update_t *const u, datastore_t *const ds, bool *const reboot_out) {
-    if (u == NULL || u->rejected)
-        return false;
-    static iotdata_node_config_value_t was[IOTDATA_NODE_CFG_COUNT]; // XXX
-    bool changed = false;
-    /* `touched` is narrowed here from "the update named it" to "and it actually moved", which is
-       what the announce loop below then reads. A string needs this because its slot is its home:
-       the pointer never moves, so `was` cannot be compared against the new value afterwards -- the
-       old bytes are gone the moment the slot is overwritten. Deciding it here, while both are still
-       in hand, is the only place the comparison is honest. */
-    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
-        was[i] = _iotdata_node_config_value[i];
-        if (u->touched[i]) {
-            if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
-                /* A STAGED STRING IS BORROWED: it points at the caller's buffer -- the console's argv,
-                a decoded TLV, a line off a config file. Staging one and committing it later would be
-                a use-after-free; every path commits inside the same call, and this copy is what ends
-                the borrow. */
-                u->touched[i] = !((_iotdata_node_config_value[i].s.len == u->staged[i].s.len) && _iotdata_node_config_value[i].s.p != NULL && u->staged[i].s.p != NULL &&
-                                  memcmp(_iotdata_node_config_value[i].s.p, u->staged[i].s.p, _iotdata_node_config_value[i].s.len) == 0);
-                if (u->touched[i]) {
-                    _iotdata_node_config_string_set(i, u->staged[i].s.p, u->staged[i].s.len);
-                    changed = true;
-                }
-            } else {
-                u->touched[i] = (memcmp(&was[i], &u->staged[i], sizeof(was[i])) != 0);
-                if (u->touched[i]) {
-                    _iotdata_node_config_value[i] = u->staged[i];
-                    changed = true;
+    assert(u);
+    if (!u->rejected) {
+        static iotdata_node_config_value_t was[IOTDATA_NODE_CFG_COUNT]; // XXX
+        bool changed = false;
+        /* `touched` is narrowed here from "the update named it" to "and it actually moved", which is
+        what the announce loop below then reads. A string needs this because its slot is its home:
+        the pointer never moves, so `was` cannot be compared against the new value afterwards -- the
+        old bytes are gone the moment the slot is overwritten. Deciding it here, while both are still
+        in hand, is the only place the comparison is honest. */
+        for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
+            was[i] = _iotdata_node_config_value[i];
+            if (u->touched[i]) {
+                if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+                    /* A STAGED STRING IS BORROWED: it points at the caller's buffer -- the console's argv,
+                    a decoded TLV, a line off a config file. Staging one and committing it later would be
+                    a use-after-free; every path commits inside the same call, and this copy is what ends
+                    the borrow. */
+                    u->touched[i] = !((_iotdata_node_config_value[i].s.len == u->staged[i].s.len) && _iotdata_node_config_value[i].s.p && u->staged[i].s.p &&
+                                      !memcmp(_iotdata_node_config_value[i].s.p, u->staged[i].s.p, _iotdata_node_config_value[i].s.len));
+                    if (u->touched[i]) {
+                        _iotdata_node_config_string_set(i, u->staged[i].s.p, u->staged[i].s.len);
+                        changed = true;
+                    }
+                } else {
+                    u->touched[i] = (memcmp(&was[i], &u->staged[i], sizeof(was[i])) != 0);
+                    if (u->touched[i]) {
+                        _iotdata_node_config_value[i] = u->staged[i];
+                        changed = true;
+                    }
                 }
             }
         }
-    }
-    if (!changed)
-        return true; /* accepted, and nothing to save or announce */
-    if (_iotdata_node_config_saver != NULL)
-        (void)_iotdata_node_config_saver(u);
-    else
-        (void)iotdata_node_config_save(ds);
-    const iotdata_node_config_info_t info = { .validation_only = false, .version_changed = false };
-    bool reboot = false;
-    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
-        if (u->touched[i]) { /* narrowed above to "named AND moved" */
-            if ((iotdata_node_config_table[i].flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) != 0u)
-                reboot = true;
-            if (iotdata_node_config_table[i].notify != NULL && iotdata_node_config_table[i].notify(&iotdata_node_config_table[i], &was[i], &info))
-                reboot = true;
+        if (changed) {
+            if (_iotdata_node_config_saver)
+                (void)_iotdata_node_config_saver(u);
+            else
+                (void)iotdata_node_config_save(ds);
+            bool reboot = false;
+            for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
+                if (u->touched[i]) { /* narrowed above to "named AND moved" */
+                    if ((iotdata_node_config_table[i].flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT))
+                        reboot = true;
+                    if (iotdata_node_config_table[i].notify && iotdata_node_config_table[i].notify(&iotdata_node_config_table[i], &was[i], &(const iotdata_node_config_info_t){ .validation_only = false, .version_changed = false }))
+                        reboot = true;
+                }
+            }
+            if (reboot_out)
+                *reboot_out = reboot;
         }
+        return true;
     }
-    if (reboot_out != NULL)
-        *reboot_out = reboot;
-    return true;
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -865,51 +879,51 @@ static inline bool iotdata_node_config_update_commit(iotdata_node_config_update_
    from buf. Returns the record's length, or 0 when it cannot be read (truncated, or a type with
    neither a width nor a length), after which no later record can be found either. */
 static inline size_t iotdata_node_config_record_peek(const uint8_t *const buf, const size_t len, uint16_t *const id_out, uint8_t *const type_out, iotdata_node_config_value_t *const val_out) {
-    if (buf == NULL || len < 3u)
-        return 0;
-    const uint16_t rec = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
-    const uint8_t type = iotdata_node_config_rec_type(rec), w = iotdata_node_config_type_size(type);
-    iotdata_node_config_value_t v = { 0 };
-    size_t n;
-    /* A string is skippable by a build that has never heard of this id, which is the whole reason
-       the length is on the wire and not only in the table. */
-    if (type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
-        n = 3u + (size_t)buf[2];
-        if (len < n)
-            return 0; /* truncated: stop rather than guess where the next record begins */
-        v.s.p = (const char *)&buf[3];
-        v.s.len = buf[2];
-    } else {
-        n = (size_t)(2u + w);
-        if (w == 0 || len < n)
-            return 0; /* unreadable: stop rather than guess where the next record begins */
-        uint64_t raw = 0;
-        for (uint8_t b = 0; b < w; b++)
-            raw = (raw << 8) | buf[2u + b];
-        if (type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
-            const uint32_t bits = (uint32_t)raw;
-            memcpy(&v.f, &bits, sizeof(float));
-        } else if (iotdata_node_config_type_is_signed(type)) {
-            const uint8_t shift = (uint8_t)(64u - 8u * w);
-            v.i = (int64_t)(raw << shift) >> shift; /* sign-extend */
-        } else if (type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
-            v.b = (raw != 0u);
-        else
-            v.u = raw;
+    size_t n = 0;
+    if (buf && len >= 3) {
+        const uint16_t rec = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+        const uint8_t type = iotdata_node_config_rec_type(rec), w = iotdata_node_config_type_size(type);
+        iotdata_node_config_value_t v = { 0 };
+        /* A string is skippable by a build that has never heard of this id, which is the whole reason
+        the length is on the wire and not only in the table. */
+        if (type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+            n = 3u + (size_t)buf[2];
+            if (len < n)
+                return 0; /* truncated: stop rather than guess where the next record begins */
+            v.s.p = (const char *)&buf[3];
+            v.s.len = buf[2];
+        } else {
+            n = (size_t)(2u + w);
+            if (w == 0 || len < n)
+                return 0; /* unreadable: stop rather than guess where the next record begins */
+            uint64_t raw = 0;
+            for (uint8_t b = 0; b < w; b++)
+                raw = (raw << 8) | buf[2u + b];
+            if (type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
+                const uint32_t bits = (uint32_t)raw;
+                memcpy(&v.f, &bits, sizeof(float));
+            } else if (iotdata_node_config_type_is_signed(type)) {
+                const uint8_t shift = (uint8_t)(64u - 8u * w);
+                v.i = (int64_t)(raw << shift) >> shift; /* sign-extend */
+            } else if (type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
+                v.b = (raw != 0u);
+            else
+                v.u = raw;
+        }
+        if (id_out)
+            *id_out = iotdata_node_config_rec_id(rec);
+        if (type_out)
+            *type_out = type;
+        if (val_out)
+            *val_out = v;
     }
-    if (id_out != NULL)
-        *id_out = iotdata_node_config_rec_id(rec);
-    if (type_out != NULL)
-        *type_out = type;
-    if (val_out != NULL)
-        *val_out = v;
     return n;
 }
 
 /* A record for THIS build: the value only for a row it has, at the type it has -- anything else is
    skipped by its length, the ignore-unknown rule. */
 static inline size_t iotdata_node_config_record_read(const uint8_t *const buf, const size_t len, uint16_t *const id_out, int *const index_out, iotdata_node_config_value_t *const val_out) {
-    if (index_out != NULL)
+    if (index_out)
         *index_out = -1;
     uint16_t id = 0;
     uint8_t type = 0;
@@ -917,12 +931,12 @@ static inline size_t iotdata_node_config_record_read(const uint8_t *const buf, c
     const size_t n = iotdata_node_config_record_peek(buf, len, &id, &type, &v);
     if (n == 0)
         return 0;
-    if (id_out != NULL)
+    if (id_out)
         *id_out = id;
     const int i = iotdata_node_config_index(id);
-    if (i >= 0 && iotdata_node_config_table[i].type == type && val_out != NULL) {
+    if (i >= 0 && iotdata_node_config_table[i].type == type && val_out) {
         *val_out = v;
-        if (index_out != NULL)
+        if (index_out)
             *index_out = i;
     }
     return n;
@@ -943,38 +957,39 @@ static inline size_t iotdata_node_config_decode_row(const uint8_t *const buf, co
 /* Append one entry as [id|type][value], big-endian, the same shape the TLV carries. Returns the
    bytes written, or 0 if it does not fit. */
 static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const buf, const size_t size) {
-    if (i < 0 || i >= (int)IOTDATA_NODE_CFG_COUNT || buf == NULL)
-        return 0;
-    const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
-    const uint16_t rec = iotdata_node_config_rec(row->id, row->type);
-    /* A STRING carries its own length, because it has to: [id|type][len][bytes]. A fixed-width type
-       does not, because the type already said. The 255 ceiling is the length byte's, which is also
-       why a row may not declare a max above it. */
-    if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
-        const uint16_t n = _iotdata_node_config_value[i].s.len;
-        if (n > 255u || (size_t)(3u + n) > size)
-            return 0;
+    if (buf && i >= 0 && i < (int)IOTDATA_NODE_CFG_COUNT) {
+        const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
+        const uint16_t rec = iotdata_node_config_rec(row->id, row->type);
+        /* A STRING carries its own length, because it has to: [id|type][len][bytes]. A fixed-width type
+        does not, because the type already said. The 255 ceiling is the length byte's, which is also
+        why a row may not declare a max above it. */
+        if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+            const uint16_t n = _iotdata_node_config_value[i].s.len;
+            if (n > 255u || (size_t)(3u + n) > size)
+                return 0;
+            buf[0] = (uint8_t)(rec >> 8);
+            buf[1] = (uint8_t)rec;
+            buf[2] = (uint8_t)n;
+            if (n > 0 && _iotdata_node_config_value[i].s.p)
+                memcpy(&buf[3], _iotdata_node_config_value[i].s.p, n);
+            return (size_t)(3u + n);
+        }
+        const uint8_t w = iotdata_node_config_type_size(row->type);
+        if (w == 0 || (size_t)(2u + w) > size)
+            return 0; /* a type with neither a width nor a length: nothing sensible to write */
         buf[0] = (uint8_t)(rec >> 8);
         buf[1] = (uint8_t)rec;
-        buf[2] = (uint8_t)n;
-        if (n > 0 && _iotdata_node_config_value[i].s.p != NULL)
-            memcpy(&buf[3], _iotdata_node_config_value[i].s.p, n);
-        return (size_t)(3u + n);
+        uint64_t raw = iotdata_node_config_type_is_signed(row->type) ? (uint64_t)_iotdata_node_config_value[i].i : _iotdata_node_config_value[i].u;
+        if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
+            uint32_t bits;
+            memcpy(&bits, &_iotdata_node_config_value[i].f, sizeof(bits));
+            raw = bits;
+        }
+        for (uint8_t b = 0; b < w; b++)
+            buf[2u + b] = (uint8_t)(raw >> (8u * (w - 1u - b)));
+        return (size_t)(2u + w);
     }
-    const uint8_t w = iotdata_node_config_type_size(row->type);
-    if (w == 0 || (size_t)(2u + w) > size)
-        return 0; /* a type with neither a width nor a length: nothing sensible to write */
-    buf[0] = (uint8_t)(rec >> 8);
-    buf[1] = (uint8_t)rec;
-    uint64_t raw = iotdata_node_config_type_is_signed(row->type) ? (uint64_t)_iotdata_node_config_value[i].i : _iotdata_node_config_value[i].u;
-    if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
-        uint32_t bits;
-        memcpy(&bits, &_iotdata_node_config_value[i].f, sizeof(bits));
-        raw = bits;
-    }
-    for (uint8_t b = 0; b < w; b++)
-        buf[2u + b] = (uint8_t)(raw >> (8u * (w - 1u - b)));
-    return (size_t)(2u + w);
+    return 0;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -989,31 +1004,31 @@ static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const 
    a split answer, so a reader can tell "this is all of it" from "there is more coming". A narrowed
    request that reported its own narrowed total would say a node has three config rows. */
 static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const p, const uint8_t *const sel, const size_t sellen) {
-    if (buf == NULL)
-        return 0;
     size_t at = 0;
-    uint8_t packed = 0;
-    bool more = false;
-    uint32_t cur = (p != NULL) ? p->cursor : 0u;
-    for (; cur < (uint32_t)IOTDATA_NODE_CFG_COUNT; cur++) {
-        if (!iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id))
-            continue;
-        const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
-        if (n > 0) {
-            at += n;
-            packed++;
-        } else {
-            if (at > 0) {
-                more = true; /* no room left in THIS chunk: the next frame resumes here */
-                break;
+    if (buf) {
+        uint8_t packed = 0;
+        bool more = false;
+        uint32_t cur = p ? p->cursor : 0u;
+        for (; cur < (uint32_t)IOTDATA_NODE_CFG_COUNT; cur++) {
+            if (!iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id))
+                continue;
+            const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
+            if (n > 0) {
+                at += n;
+                packed++;
+            } else {
+                if (at > 0) {
+                    more = true; /* no room left in THIS chunk: the next frame resumes here */
+                    break;
+                }
             }
         }
-    }
-    if (p != NULL) {
-        p->total = (uint8_t)IOTDATA_NODE_CFG_COUNT;
-        p->chunk = packed;
-        p->more = more;
-        p->cursor = more ? cur : 0u; /* 0: the table is done, a later request restarts it */
+        if (p) {
+            p->total = (uint8_t)IOTDATA_NODE_CFG_COUNT;
+            p->chunk = packed;
+            p->more = more;
+            p->cursor = more ? cur : 0u; /* 0: the table is done, a later request restarts it */
+        }
     }
     return (int)at;
 }
@@ -1064,29 +1079,30 @@ static uint8_t _iotdata_node_config_buffer[IOTDATA_NODE_CONFIG_IMAGE_MAX]; // XX
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_config_save(datastore_t *const ds) {
-    if (ds == NULL)
-        return false;
-    size_t at = 0;
-    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
-        at += iotdata_node_config_encode_row(i, _iotdata_node_config_buffer + at, sizeof(_iotdata_node_config_buffer) - at);
-    return datastore_write(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, at);
+    if (ds) {
+        size_t at = 0;
+        for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
+            at += iotdata_node_config_encode_row(i, _iotdata_node_config_buffer + at, sizeof(_iotdata_node_config_buffer) - at);
+        return datastore_write(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, at);
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_config_load(datastore_t *const ds) {
     iotdata_node_config_defaults(); // defaults first
-    if (ds == NULL)
-        return false;
-    size_t len = 0;
-    if (datastore_read(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, sizeof(_iotdata_node_config_buffer), &len)) {
-        for (size_t at = 0; at < len;) {
-            const size_t n = iotdata_node_config_decode_row(_iotdata_node_config_buffer + at, len - at);
-            if (n == 0)
-                break;
-            at += n;
+    if (ds) {
+        size_t len = 0;
+        if (datastore_read(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, sizeof(_iotdata_node_config_buffer), &len)) {
+            for (size_t at = 0; at < len;) {
+                const size_t n = iotdata_node_config_decode_row(_iotdata_node_config_buffer + at, len - at);
+                if (n == 0)
+                    break;
+                at += n;
+            }
+            return true;
         }
-        return true;
     }
     return false;
 }
@@ -1131,7 +1147,7 @@ static inline void _iotdata_node_config_show(const iotdata_node_console_emit_fn 
     if (detail) {
         char lo[32], hi[32];
         emit("%s = %s\n", row->name, val);
-        if (row->help != NULL)
+        if (row->help)
             emit("  %s\n", row->help);
         if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING)
             emit("  id=0x%03X type=%s length=%u..%u (%u byte slot)\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), (unsigned)row->min.u, (unsigned)row->max.u, (unsigned)row->max.u + 1u);
@@ -1173,7 +1189,7 @@ __attribute__((unused)) static void iotdata_node_config_console(const iotdata_no
                     bool reboot = false;
                     if (!iotdata_node_config_update_stage(&u, iotdata_node_config_table[i].id, &v) || !iotdata_node_config_update_commit(&u, _iotdata_node_config_console_ds, &reboot)) {
                         const char *const why = iotdata_node_config_refusal(iotdata_node_config_table[i].id, false);
-                        emit("%s: refused -- %s\n", iotdata_node_config_table[i].name, (why != NULL) ? why : "out of range, or a cross-entry rule");
+                        emit("%s: refused -- %s\n", iotdata_node_config_table[i].name, why ? why : "out of range, or a cross-entry rule");
                         _iotdata_node_config_show(emit, i, true); /* the response is the truth: say what it still is, and why */
                     } else {
                         _iotdata_node_config_show(emit, i, false);
@@ -1192,7 +1208,7 @@ __attribute__((unused)) static void iotdata_node_config_console(const iotdata_no
 
 static inline void iotdata_node_config_help(const iotdata_node_console_emit_fn emit, const char *const prog) {
     char dflt[64];
-    emit("usage: %s [--<setting> <value>] ...\n\n", (prog != NULL) ? prog : "program");
+    emit("usage: %s [--<setting> <value>] ...\n\n", prog ? prog : "program");
     for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
         const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
         char opt[80];
@@ -1202,7 +1218,7 @@ static inline void iotdata_node_config_help(const iotdata_node_console_emit_fn e
         for (const char *p = row->name; *p != '\0' && at + 2u < sizeof(opt); p++)
             opt[at++] = (*p == '_') ? '-' : (char)(*p | 0x20);
         opt[at] = '\0';
-        emit("  %-34s %s\n", opt, (row->help != NULL) ? row->help : "");
+        emit("  %-34s %s\n", opt, row->help ? row->help : "");
         emit("  %-34s   %s, default %s%s%s%s\n", "", _iotdata_node_config_type_name(row->type), _iotdata_node_config_fmt(row, &row->dflt, dflt, sizeof(dflt)), (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? ", read-only" : "",
              (row->flags & IOTDATA_NODE_CONFIG_FLAG_STARTUP) ? ", command line only" : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? ", needs a restart" : "");
     }

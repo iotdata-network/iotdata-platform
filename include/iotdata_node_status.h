@@ -337,18 +337,19 @@ static inline void _iotdata_node_status_encode_content(iotdata_kvr_t *const kv, 
 /* TWO NARROWINGS, AND THEY COMPOSE: the SCOPE picks groups, the KEY LIST picks fields within them,
    and a request may give either, both or neither. `sel`/`sellen` here are the KEY half only -- the
    scope arrived as its own argument, because the builder above already split `[scope][key]*`. */
-static inline int iotdata_node_status_encode(iotdata_kvr_t *const kv, const iotdata_node_status_t *const s, const uint8_t scope, const uint8_t *const sel, const size_t sellen) {
-    if (kv && s) {
+static inline int iotdata_node_status_encode(const iotdata_node_status_t *const s, iotdata_kvr_t *const kv, const uint8_t scope, const uint8_t *const sel, const size_t sellen) {
+    assert(s);
+    if (kv) {
         if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_NODE))
             _iotdata_node_status_encode_node(kv, s, sel, sellen);
         if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_MESH))
             _iotdata_node_status_encode_mesh(kv, &s->mesh, sel, sellen);
-        /* A GROUP RATHER THAN A TABLE, so it is packed here with the other groups and not by the
-           row walk the three builders run after this returns (§15). */
         if (iotdata_node_status_scope_wants(scope, IOTDATA_NODE_STATUS_SCOPE_CONTENT))
             _iotdata_node_status_encode_content(kv, &s->content, sel, sellen);
+        if (!kv->overflow)
+            return (int)kv->len;
     }
-    return kv && s && !kv->overflow ? (int)kv->len : -1;
+    return -1;
 }
 
 #undef _ADD
