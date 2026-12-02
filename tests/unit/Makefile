@@ -60,13 +60,27 @@ test:
 	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON -DPLATFORM_LINUX $(TEST_VERSION_DEFS) test_node_version.c -o $(TEST_DIR)/test_node_version -lm -lcjson
 	@$(TEST_DIR)/test_node_version
 # JSON on: the point of this suite is that the two media agree, so it needs both of them.
+# BUILT BOTH WAYS, and the define is IOTDATA_NODE_DIAGNOSTICS -- it was spelled IOTDATA_DIAGNOSTICS
+# until 2026-12-02, a macro that exists nowhere, so the header's own `#ifndef -> 0` fired in BOTH
+# builds and the "on" build compiled the recorder OUT. Both printed "compiled OUT" and the whole
+# `#if IOTDATA_NODE_DIAGNOSTICS` half of the suite had never run. Every other two-build line in this
+# file names the real macro; this one did not, and nothing can catch that but reading the output.
 # built both ways: the disabled build is the one that used to be a per-app deletion
-	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_on -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_on -lm
 	@$(TEST_DIR)/test_node_diagnostics_on
-	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_DIAGNOSTICS=0 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_off -lm
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=0 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_off -lm
 	@$(TEST_DIR)/test_node_diagnostics_off
 	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON test_node_status.c -o $(TEST_DIR)/test_node_status -lm -lcjson
 	@$(TEST_DIR)/test_node_status
+# THE GROUP SPLIT, built BOTH WAYS -- with the mesh group and without it -- because the whole point
+# of the split is that a node which runs no mesh carries none of it. The suite PRINTS which build it
+# is and #errors if the -D and the actual header presence ever disagree, so the two builds cannot
+# silently become one build (which is what happened to test_node_diagnostics for want of a macro
+# name; see the note on its lines below).
+	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON test_node_status_groups.c -o $(TEST_DIR)/test_node_status_groups_mesh -lm -lcjson
+	@$(TEST_DIR)/test_node_status_groups_mesh
+	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON -DTEST_STATUS_NO_MESH test_node_status_groups.c -o $(TEST_DIR)/test_node_status_groups_nomesh -lm -lcjson
+	@$(TEST_DIR)/test_node_status_groups_nomesh
 # the filestore SEAM lives in include/device now, and content.h is written against it
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_content_ota.c -o $(TEST_DIR)/test_node_content_ota -lm
 	@$(TEST_DIR)/test_node_content_ota

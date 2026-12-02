@@ -398,7 +398,7 @@ static inline void _iotdata_node_console_content_status(__attribute__((unused)) 
 
 /* Only the words that have no wire equivalent. Everything else is answered false and falls through
    to the CONTROL vocabulary, which is the one place `content list` and friends are resolved. */
-static inline bool iotdata_node_console_content(const uint32_t now_ms, const int argc, char **const argv) {
+static inline bool iotdata_node_content_console(const uint32_t now_ms, const int argc, char **const argv) {
     if (_iotdata_node_console_content.store == NULL)
         return false;
     if (argc < 2)

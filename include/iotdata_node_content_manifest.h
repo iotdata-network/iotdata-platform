@@ -940,25 +940,24 @@ static inline uint32_t iotdata_node_content_manifest_due(const iotdata_node_cont
            in the table, it will be served to anybody who asks, and it expires on its own clock --
            and what has stopped is only this node volunteering it. That distinction is the whole
            design: a cap on SAYING is not a revocation, so nothing downstream has to be told. */
-        if (m->told >= (uint8_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX)
-            continue;
+        if (m->told < (uint8_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX)
 #endif
-        if (m->id != 0u && m->local) {
-            if (m->advertised_ms != 0u) {
-                const int32_t since_ms = (int32_t)(now_ms - m->advertised_ms);
-                if (since_ms >= 0 && (uint32_t)since_ms >= (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u)
-                    if (id == 0u || (uint32_t)since_ms > oldest_ms) {
-                        oldest_ms = (uint32_t)since_ms;
+            if (m->id != 0u && m->local) {
+                if (m->advertised_ms != 0u) {
+                    const int32_t since_ms = (int32_t)(now_ms - m->advertised_ms);
+                    if (since_ms >= 0 && (uint32_t)since_ms >= (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u)
+                        if (id == 0u || (uint32_t)since_ms > oldest_ms) {
+                            oldest_ms = (uint32_t)since_ms;
+                            id = m->id;
+                        }
+                } else {
+                    /* never originated: due now, and ahead of anything merely overdue */
+                    if (id == 0u || oldest_ms != 0xFFFFFFFFu) {
+                        oldest_ms = 0xFFFFFFFFu;
                         id = m->id;
                     }
-            } else {
-                /* never originated: due now, and ahead of anything merely overdue */
-                if (id == 0u || oldest_ms != 0xFFFFFFFFu) {
-                    oldest_ms = 0xFFFFFFFFu;
-                    id = m->id;
                 }
             }
-        }
     }
     return id;
 }

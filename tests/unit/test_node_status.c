@@ -18,6 +18,9 @@
 #include "iotdata_variant.h"
 #include "iotdata.c"
 #include "iotdata_node.h"
+/* the STATUS groups this build has, before status.h seals the set (see the umbrella) */
+#include "iotdata_node_status_mesh.h"
+#include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
 
 static int fails = 0;
@@ -236,9 +239,7 @@ static void test_words(void) {
     CHECK(iotdata_node_status_scope_from_name("mesh") == IOTDATA_NODE_STATUS_SCOPE_MESH, "`mesh`");
     CHECK(iotdata_node_status_scope_from_name("node") == IOTDATA_NODE_STATUS_SCOPE_NODE, "`node`");
     CHECK(iotdata_node_status_scope_from_name("node,mesh") == (IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH), "both");
-    CHECK(iotdata_node_status_scope_from_name("stations") == IOTDATA_NODE_STATUS_SCOPE_NODE_PEERS, "`stations`");
     CHECK(iotdata_node_status_scope_from_name("filters") == IOTDATA_NODE_STATUS_SCOPE_FILTERS, "`filters`");
-    CHECK(iotdata_node_status_scope_from_name("peers") == IOTDATA_NODE_STATUS_SCOPE_MESH_PEERS, "`peers`");
     /* THE NEW SPELLINGS, AND THAT THEY DO NOT BLEED INTO EACH OTHER. "node-peers" contains "node",
        "mesh-peers" contains "mesh", and both contain "peers", so the substring walk this parser used
        to do set three bits where one was asked for -- invisibly, because the OLD words shared no

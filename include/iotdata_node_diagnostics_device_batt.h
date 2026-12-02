@@ -101,7 +101,7 @@ static void power_sample(const battery_reading_t *const r, const float *const am
     s.pct = r->percent;
     /* ua and mw stay ABSENT: nothing on this board measures current, and an absent field says so
        where a zero would lie. */
-    if (ambient_c != NULL) /* in the same housing -- the closest thing to the pack's own temperature */
+    if (ambient_c) /* in the same housing -- the closest thing to the pack's own temperature */
         s.degc = (int8_t)lrintf(*ambient_c);
     s.flags = (uint8_t)(IOTDATA_NODE_BB_PW_FLAG_PRESENT | (r->charging ? IOTDATA_NODE_BB_PW_FLAG_CHARGING : IOTDATA_NODE_BB_PW_FLAG_DISCHARGING) | (r->percent <= BATTERY_PCT_LOW ? IOTDATA_NODE_BB_PW_FLAG_LOW : 0u) |
                         (r->percent < BATTERY_PCT_CRITICAL ? IOTDATA_NODE_BB_PW_FLAG_CRITICAL : 0u));

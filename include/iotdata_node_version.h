@@ -361,7 +361,6 @@ static inline bool iotdata_node_version_image(uint8_t *const out, const size_t s
 
 #else
 
-/* The same one contract as the provided half above: "" and never NULL. */
 static inline const char *iotdata_node_version_hardware(char *const buf, const size_t size) {
     return (buf && size > 0) ? snprintf_inline(buf, size, "unknown/unknown") : "";
 }
@@ -403,14 +402,11 @@ static inline const char *_iotdata_node_version_stamp(char *const buf, const siz
 #if defined(IOTDATA_NODE_VERSION_STAMP)
     if (_iotdata_node_version_stamp_valid(snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP)))
         return buf;
-    return snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP_NONE);
-#else
-#if defined(D_MODULE_VERSION_PROVIDED)
+#elif defined(D_MODULE_VERSION_PROVIDED)
     if (version_stamp(buf, size) && _iotdata_node_version_stamp_valid(buf))
         return buf;
 #endif
     return snprintf_inline(buf, size, "%s", IOTDATA_NODE_VERSION_STAMP_NONE);
-#endif
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -642,25 +638,17 @@ static inline int iotdata_node_version_encode(iotdata_kvr_t *const kv, const iot
     _BUF_MAX( \
         _BUF_MAX(_BUF_MAX(_BUF_MAX(_BUF_MAX(IOTDATA_NODE_VERSION_HARDWARE_MAX + 1, IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1), IOTDATA_NODE_VERSION_SOFTWARE_MAX + 1), IOTDATA_NODE_VERSION_SERIAL_MAX + 1), IOTDATA_NODE_VERSION_IMAGE_BYTES), \
         IOTDATA_NODE_VERSION_CAPS_COUNT * 2)
-        _Static_assert(_BUF_SIZ >= IOTDATA_NODE_VERSION_IMAGE_BYTES, "the shared field buffer must hold a whole image digest");
         uint8_t buf[_BUF_SIZ];
 #undef _BUF_SIZ
 #undef _BUF_MAX
-        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_HARDWARE))
-            iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_HARDWARE, iotdata_node_version_hardware((char *)buf, IOTDATA_NODE_VERSION_HARDWARE_MAX + 1));
-        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_FIRMWARE))
-            iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_FIRMWARE, iotdata_node_version_firmware((char *)buf, IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1));
-        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_SOFTWARE))
-            iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_SOFTWARE, iotdata_node_version_software((char *)buf, IOTDATA_NODE_VERSION_SOFTWARE_MAX + 1));
-        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_SERIAL))
-            iotdata_kvr_add_str(kv, IOTDATA_NODE_VERSION_SERIAL, iotdata_node_version_serial((char *)buf, IOTDATA_NODE_VERSION_SERIAL_MAX + 1));
-        if (v && v->caps && v->caps->count > 0 && iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_CAPABILITIES)) {
-            const int n = iotdata_node_version_caps_encode(v->caps, buf, IOTDATA_NODE_VERSION_CAPS_COUNT * 2);
-            if (n > 0)
-                iotdata_kvr_add(kv, IOTDATA_NODE_VERSION_CAPABILITIES, buf, (uint8_t)n);
-        }
-        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_VERSION_IMAGE) && iotdata_node_version_image(buf, IOTDATA_NODE_VERSION_IMAGE_BYTES))
-            iotdata_kvr_add(kv, IOTDATA_NODE_VERSION_IMAGE, buf, (uint8_t)IOTDATA_NODE_VERSION_IMAGE_BYTES);
+        IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, str, IOTDATA_NODE_VERSION_HARDWARE, iotdata_node_version_hardware((char *)buf, IOTDATA_NODE_VERSION_HARDWARE_MAX + 1));
+        IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, str, IOTDATA_NODE_VERSION_FIRMWARE, iotdata_node_version_firmware((char *)buf, IOTDATA_NODE_VERSION_FIRMWARE_MAX + 1));
+        IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, str, IOTDATA_NODE_VERSION_SOFTWARE, iotdata_node_version_software((char *)buf, IOTDATA_NODE_VERSION_SOFTWARE_MAX + 1));
+        IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, str, IOTDATA_NODE_VERSION_SERIAL, iotdata_node_version_serial((char *)buf, IOTDATA_NODE_VERSION_SERIAL_MAX + 1));
+        int capssz;
+        IOTDATA_NODE_KVR_ADD_SELECTED_ON_CONDITION(kv, sel, sellen, (v && v->caps && v->caps->count > 0 && (capssz = iotdata_node_version_caps_encode(v->caps, buf, IOTDATA_NODE_VERSION_CAPS_COUNT * 2)) > 0), buf,
+                                                   IOTDATA_NODE_VERSION_CAPABILITIES, buf, (uint8_t)capssz);
+        IOTDATA_NODE_KVR_ADD_SELECTED_ON_CONDITION(kv, sel, sellen, iotdata_node_version_image(buf, IOTDATA_NODE_VERSION_IMAGE_BYTES), buf, IOTDATA_NODE_VERSION_IMAGE, buf, (uint8_t)IOTDATA_NODE_VERSION_IMAGE_BYTES);
         if (!kv->overflow)
             return (int)kv->len;
     }

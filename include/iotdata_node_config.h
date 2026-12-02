@@ -1010,16 +1010,16 @@ static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t si
         bool more = false;
         uint32_t cur = p ? p->cursor : 0u;
         for (; cur < (uint32_t)IOTDATA_NODE_CFG_COUNT; cur++) {
-            if (!iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id))
-                continue;
-            const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
-            if (n > 0) {
-                at += n;
-                packed++;
-            } else {
-                if (at > 0) {
-                    more = true; /* no room left in THIS chunk: the next frame resumes here */
-                    break;
+            if (iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id)) {
+                const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
+                if (n > 0) {
+                    at += n;
+                    packed++;
+                } else {
+                    if (at > 0) {
+                        more = true; /* no room left in THIS chunk: the next frame resumes here */
+                        break;
+                    }
                 }
             }
         }
@@ -1109,126 +1109,11 @@ static inline bool iotdata_node_config_load(datastore_t *const ds) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#ifdef IOTDATA_NODE_CONSOLE_H
-
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE CONSOLE
-//
-// Appears by itself when iotdata_node_console.h was included before this expansion. A node with no
-// console compiles none of it.
-//
-// THE CONSOLE RESOLVES NAMES, and it is the only part of the system that should. It has the table
-// compiled in, it is sitting in front of a person, and it cannot go stale relative to the firmware
-// because it IS the firmware. The gateway deliberately resolves nothing and relays ids, which is
-// what keeps it free of a name table it would have to hold in step with every build in the fleet.
-// The two are the same rule, not two: resolution goes as close to the human as it will go.
-//
-// A console write is a LOCAL one, so FLAG_LOCAL rows are settable here and only here.
-//
-//     conf                    every row, with its value
-//     conf <name|id>          one row, with its bounds and flags
-//     conf <name|id> <value>  set it, then print what is now true
+// THE CONSOLE IS NOT HERE ANY MORE. `conf` moved to iotdata_node_console_config.h on 2026-12-02,
+// for the reason that file states: inside this expansion its existence depended on whether the
+// console header had been included before the pass, which nothing enforced and nothing reported.
+// An application that wants the verb includes that file AFTER its own include of this one.
 // -----------------------------------------------------------------------------------------------------------------------------------------
-
-static datastore_t *_iotdata_node_config_console_ds = NULL;
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-static inline void iotdata_node_config_console_attach(datastore_t *const ds) {
-    _iotdata_node_config_console_ds = ds;
-}
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-static inline void _iotdata_node_config_show(const iotdata_node_console_emit_fn emit, const int i, const bool detail) {
-    const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
-    char val[32];
-    _iotdata_node_config_fmt(row, &_iotdata_node_config_value[i], val, sizeof(val));
-    if (detail) {
-        char lo[32], hi[32];
-        emit("%s = %s\n", row->name, val);
-        if (row->help)
-            emit("  %s\n", row->help);
-        if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING)
-            emit("  id=0x%03X type=%s length=%u..%u (%u byte slot)\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), (unsigned)row->min.u, (unsigned)row->max.u, (unsigned)row->max.u + 1u);
-        else
-            emit("  id=0x%03X type=%s range=%s..%s\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), _iotdata_node_config_fmt(row, &row->min, lo, sizeof(lo)), _iotdata_node_config_fmt(row, &row->max, hi, sizeof(hi)));
-        emit("  %s%s%s%s%s\n", (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? "read-only " : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_LOCAL) ? "local-only " : "",
-             (row->flags & IOTDATA_NODE_CONFIG_FLAG_STARTUP) ? "command-line-only " : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? "reboot-required " : "", row->flags == 0 ? "effective-immediately" : "");
-        /* on its own line, and in words: a pin is about THIS INVOCATION, not about the row, and the
-           way out of it is an instruction rather than a property */
-        if (_iotdata_node_config_pinned[i])
-            emit("  PINNED on the command line -- restart without that argument to change it\n");
-    } else
-        emit("  %-32s = %-12s [0x%03X %s%s%s%s%s]\n", row->name, val, (unsigned)row->id, _iotdata_node_config_type_name(row->type), (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? " ro" : "",
-             (row->flags & IOTDATA_NODE_CONFIG_FLAG_LOCAL) ? " local" : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? " reboot" : "", _iotdata_node_config_pinned[i] ? " pinned" : "");
-}
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-/* UNUSED IS NOT AN ERROR HERE: including the adapter and registering the command are separate decisions. */
-__attribute__((unused)) static void iotdata_node_config_console(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, const int argc, char **const argv) {
-    if (argc < 2) {
-        emit("config: %u entries%s\n", (unsigned)IOTDATA_NODE_CFG_COUNT, iotdata_node_config_persists(_iotdata_node_config_console_ds) ? "" : " (NOT PERSISTED: nowhere to write them)");
-        for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
-            _iotdata_node_config_show(emit, i, false);
-    } else {
-        const int i = iotdata_node_config_index_by_name(argv[1]);
-        if (i < 0)
-            emit("%s: no such entry (try `%s` with no argument)\n", argv[1], argv[0]);
-        else {
-            if (argc < 3)
-                _iotdata_node_config_show(emit, i, true);
-            else {
-                iotdata_node_config_value_t v;
-                if (!_iotdata_node_config_parse(&iotdata_node_config_table[i], argv[2], &v))
-                    emit("%s: '%s' is not a %s\n", iotdata_node_config_table[i].name, argv[2], _iotdata_node_config_type_name(iotdata_node_config_table[i].type));
-                else {
-                    iotdata_node_config_update_t u;
-                    iotdata_node_config_update_begin(&u, false);
-                    bool reboot = false;
-                    if (!iotdata_node_config_update_stage(&u, iotdata_node_config_table[i].id, &v) || !iotdata_node_config_update_commit(&u, _iotdata_node_config_console_ds, &reboot)) {
-                        const char *const why = iotdata_node_config_refusal(iotdata_node_config_table[i].id, false);
-                        emit("%s: refused -- %s\n", iotdata_node_config_table[i].name, why ? why : "out of range, or a cross-entry rule");
-                        _iotdata_node_config_show(emit, i, true); /* the response is the truth: say what it still is, and why */
-                    } else {
-                        _iotdata_node_config_show(emit, i, false);
-                        if (reboot)
-                            emit("  (requires restart)\n");
-                        if (!iotdata_node_config_persists(_iotdata_node_config_console_ds))
-                            emit("  (not persisted: this node has nowhere to write it)\n");
-                    }
-                }
-            }
-        }
-    }
-}
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-static inline void iotdata_node_config_help(const iotdata_node_console_emit_fn emit, const char *const prog) {
-    char dflt[64];
-    emit("usage: %s [--<setting> <value>] ...\n\n", prog ? prog : "program");
-    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
-        const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
-        char opt[80];
-        size_t at = 0;
-        opt[at++] = '-';
-        opt[at++] = '-';
-        for (const char *p = row->name; *p != '\0' && at + 2u < sizeof(opt); p++)
-            opt[at++] = (*p == '_') ? '-' : (char)(*p | 0x20);
-        opt[at] = '\0';
-        emit("  %-34s %s\n", opt, row->help ? row->help : "");
-        emit("  %-34s   %s, default %s%s%s%s\n", "", _iotdata_node_config_type_name(row->type), _iotdata_node_config_fmt(row, &row->dflt, dflt, sizeof(dflt)), (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? ", read-only" : "",
-             (row->flags & IOTDATA_NODE_CONFIG_FLAG_STARTUP) ? ", command line only" : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? ", needs a restart" : "");
-    }
-}
-
-/* Drop this into the application's iotdata_node_console_t array. */
-#define IOTDATA_NODE_CONFIG_CONSOLE_COMMAND { "conf", iotdata_node_config_console, "show or set configuration: conf [<name|id> [<value>]]" }
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
-#endif /* IOTDATA_NODE_CONSOLE_H */
 
 #endif /* IOTDATA_NODE_CONFIG_ENTRIES && !IOTDATA_NODE_CONFIG_EXPANDED */

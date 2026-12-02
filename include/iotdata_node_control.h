@@ -1227,12 +1227,12 @@ static inline uint8_t _iotdata_node_control_json_configs(const cJSON *const j, u
         const cJSON *e = NULL;
         cJSON_ArrayForEach(e, j) {
             const uint32_t id = _iotdata_node_control_json_content(e);
-            if (id == 0u || id > (uint32_t)IOTDATA_NODE_CONFIG_ID_MAX)
-                continue;
-            if (n < max)
-                out[n++] = (uint16_t)id;
-            else
-                *overflow = true;
+            if (id > 0 && id <= (uint32_t)IOTDATA_NODE_CONFIG_ID_MAX) {
+                if (n < max)
+                    out[n++] = (uint16_t)id;
+                else
+                    *overflow = true;
+            }
         }
         return n;
     }
@@ -1249,12 +1249,12 @@ static inline uint8_t _iotdata_node_control_json_contents(const cJSON *const j, 
         const cJSON *e = NULL;
         cJSON_ArrayForEach(e, j) {
             const uint32_t id = _iotdata_node_control_json_content(e);
-            if (id == 0u)
-                continue;
-            if (n < max)
-                out[n++] = id;
-            else
-                *overflow = true; /* silently dropping an object the caller named is not an option */
+            if (id > 0) {
+                if (n < max)
+                    out[n++] = id;
+                else
+                    *overflow = true; /* silently dropping an object the caller named is not an option */
+            }
         }
         return n;
     }
@@ -1294,18 +1294,18 @@ static inline uint8_t _iotdata_node_control_json_keys(const cJSON *const j, cons
     if (cJSON_IsArray(j)) {
         const cJSON *e = NULL;
         cJSON_ArrayForEach(e, j) {
-            if (!cJSON_IsString(e) || e->valuestring == NULL)
-                continue;
-            const int key = iotdata_node_tlv_key_from_name(subject, e->valuestring);
-            if (key < 0) {
-                (void)snprintf(unknown, unknownsize, "%.*s", (int)(unknownsize - 1u), e->valuestring);
-                return 0;
+            if (cJSON_IsString(e) && e->valuestring) {
+                const int key = iotdata_node_tlv_key_from_name(subject, e->valuestring);
+                if (key < 0) {
+                    (void)snprintf(unknown, unknownsize, "%.*s", (int)(unknownsize - 1u), e->valuestring);
+                    return 0;
+                }
+                if (n >= max) {
+                    *overflow = true;
+                    return 0;
+                }
+                out[n++] = (uint8_t)key;
             }
-            if (n >= max) {
-                *overflow = true;
-                return 0;
-            }
-            out[n++] = (uint8_t)key;
         }
         return n;
     }

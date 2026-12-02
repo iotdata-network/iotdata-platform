@@ -23,6 +23,9 @@
    hw_time_ms() for its clock -- platform first, then common, as everywhere else */
 #include "device/d_platform_linux.h"
 #include "device/d_common.h"
+/* the STATUS groups this build has, before status.h seals the set (see the umbrella) */
+#include "iotdata_node_status_mesh.h"
+#include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
 #include "iotdata_node_control.h"
 
@@ -66,7 +69,7 @@ static int argv_of(const char *const line, char *buf, size_t size, char **out) {
 static bool console(const char *const line) {
     char buf[128], *v[8];
     const int argc = argv_of(line, buf, sizeof(buf), v);
-    return iotdata_node_diagnostics_console(argc, v);
+    return iotdata_node_diagnostics_console(1000u, argc, v);
 }
 
 int main(void) {
@@ -174,9 +177,20 @@ int main(void) {
     iotdata_node_diagnostics_enable(true);
     iotdata_node_diagnostics_clear();
     iotdata_node_diagnostics_tick(1000);
+    /* AND SHUT AGAIN BEFORE ANYTHING IS ASSERTED, which this block did not do until 2026-12-02 --
+       it had never been COMPILED, because the suite's -D named a macro that does not exist (see the
+       Makefile). `iotdata_node_diagnostics_enable(true)` above is NOT a no-op when the recorder is
+       off from boot: it is the one call that STARTS it, and on a host the file backend opens. So
+       from that line onward this block -- named for a store that never opened -- was running
+       against a LIVE one, and of its three claims two were simply false and the third passed
+       because `clear()` had just emptied the ring rather than because the store was shut.
+       The calls above keep their value, which is that none of them FAULTS while the store is shut.
+       The claims below are about the answers, so they need the precondition back. */
+    _iotdata_node_diagnostics_ready = false;
+    said_reset();
     cursor = 0;
-    CHECK(iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) == 0, "nothing is read, though there is something there");
-    CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAGNOSTICS_CLEAR, NULL, 0), "no command is claimed");
+    CHECK(iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) == 0, "nothing is read from a store that is shut");
+    CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, NULL, 0), "no command is claimed, so a node answers 'not implemented here' rather than silently succeeding");
     iotdata_node_diagnostics_stat();
     CHECK(said_contains("unavailable"), "and an operator is told why");
 #endif

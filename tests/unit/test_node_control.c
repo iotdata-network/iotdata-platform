@@ -18,6 +18,9 @@
 #include "iotdata_variant.h"
 #include "iotdata.c"
 #include "iotdata_node.h"
+/* the STATUS groups this build has, before status.h seals the set (see the umbrella) */
+#include "iotdata_node_status_mesh.h"
+#include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
 #include "iotdata_node_control.h"
 

@@ -55,6 +55,7 @@ static int fails = 0;
     X(PEERS, 0x004, STRING, 0, 63, "", 0, NULL, NULL, "peers to replicate to, comma separated")
 
 #include "iotdata_node_config.h"
+#include "iotdata_node_console_config.h"
 
 static void conf(const char *a, const char *b) {
     char *argv[3] = { (char *)(uintptr_t)"conf", (char *)(uintptr_t)a, (char *)(uintptr_t)b };

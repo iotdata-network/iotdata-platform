@@ -62,7 +62,8 @@ static int fails = 0;
     X(DEBUG_MS, 0x006, U16, 1, 60000, 500, IOTDATA_NODE_CONFIG_FLAG_LOCAL, NULL, NULL, "how often the debug line prints") \
     X(CPU_MHZ, 0x007, U8, 10, 160, 80, IOTDATA_NODE_CONFIG_FLAG_REBOOT, NULL, NULL, "the CPU clock")
 
-#include "iotdata_node_config.h" /* expand -- and with the guard set, the console handler too */
+#include "iotdata_node_config.h"         /* expand the table */
+#include "iotdata_node_console_config.h" /* and then the `conf` verb, which reads it */
 
 static void conf(const char *a, const char *b) {
     char *argv[3] = { (char *)(uintptr_t)"conf", (char *)(uintptr_t)a, (char *)(uintptr_t)b };

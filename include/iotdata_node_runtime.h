@@ -599,7 +599,7 @@ static inline bool iotdata_node_window_advance(iotdata_node_t *const n, const ui
  *
  * AND A FIFTH CASE THAT IS NOT A CORNER: NO PARAMETERS AT ALL. A node LAYER -- the gateway's, the
  * relay's -- keeps its state in its own struct and never calls iotdata_node_attach(), which the
- * dispatch above says in as many words, so its inner node has cfg == NULL and none of this window
+ * dispatch above says in as many words, so its inner node has !cfg and none of this window
  * machinery runs on it. Those nodes are always-on routers with no receive window to describe, so
  * "nothing to say" is not a guard against a crash, it is the right answer. (It is also a guard
  * against a crash: reading cfg->receive_always there is what a NULL deref looks like, and it is
@@ -1122,7 +1122,7 @@ static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint
     assert(n);
     if (n->cfg && n->cfg->tx) {
         iotdata_node_partial_begin(partial, n->sequence);
-        /* THE VALUE ROOM, not the packet budget (X2) -- and `partial != NULL` is the test for whether a
+        /* THE VALUE ROOM, not the packet budget (X2) -- and `partial` is the test for whether a
         PARTIAL may ride along, decided BEFORE the builder runs because the builder needs the number.
         A report handed a partial it then does not need spends 6 bytes it could have used, which is
         the right way round: the other way round is a report that cannot be encoded. */

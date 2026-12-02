@@ -274,9 +274,9 @@ static inline const char *iotdata_node_state_str(const iotdata_node_state_t *con
     assert(s);
     if (buf && size > 0) {
         buf[0] = '\0';
-        snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
-                 (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
-                 iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
+        (void)snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
+                       (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
+                       iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
         return buf;
     }
     return "";

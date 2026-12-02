@@ -35,6 +35,9 @@
    it is here for the checksum iotdata_node_content.h sums an upload with. */
 #include "d_platform_linux.h"
 #include "d_common.h"
+/* the STATUS groups this build has, before status.h seals the set (see the umbrella) */
+#include "iotdata_node_status_mesh.h"
+#include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
 #include "iotdata_node_control.h"
 #include "d_console_linux.h"      /* the console line, and the platform half of its five verbs */
@@ -169,7 +172,7 @@ static bool verb(const char *const cmdline) {
     snprintf(line, sizeof(line), "%s", cmdline);
     for (char *tok = strtok(line, " \t"); tok != NULL && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
         argv[argc++] = tok;
-    return iotdata_node_console_content(clock_ms, argc, argv);
+    return iotdata_node_content_console(clock_ms, argc, argv);
 }
 
 static size_t sink(const char *const s) {
@@ -512,7 +515,7 @@ static void con_content(__attribute__((unused)) const iotdata_node_console_emit_
     /* now_ms AND NOT clock_ms, which is the whole point of the parameter: the dispatch is handed
        the clock the pass began with, and a handler that reached for the test's own global would be
        reproducing the bug this signature exists to prevent. */
-    (void)iotdata_node_console_content(now_ms, argc, argv);
+    (void)iotdata_node_content_console(now_ms, argc, argv);
 }
 
 static void test_through_poll(void) {

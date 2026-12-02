@@ -132,7 +132,7 @@ static inline bool iotdata_node_config_lora_changed(__attribute__((unused)) cons
 #ifndef IOTDATA_NODE_CONFIG_NO_APPLY
 
 static inline void iotdata_node_config_lora_apply(lora_config_t *const c) {
-    if (c != NULL) {
+    if (c) {
         c->module = IOTDATA_NODE_CONFIG_LORA_MODULE;
         c->rssi_packet = LORA_RSSI_PACKET_DEFAULT;
         c->rssi_channel = LORA_RSSI_CHANNEL_DEFAULT;

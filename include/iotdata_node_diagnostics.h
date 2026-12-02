@@ -301,8 +301,8 @@ static inline int iotdata_node_blackbox_power_source(blackbox_handle_t *h, const
 
 static inline int iotdata_node_blackbox_power_detail(blackbox_handle_t *h, const uint8_t rail, const char *const key, const char *const value) {
     iotdata_node_bb_power_detail_t r = { .rail = rail, .key = { 0 }, .value = { 0 } };
-    (void)snprintf(r.key, sizeof(r.key), "%s", key != NULL ? key : "");
-    (void)snprintf(r.value, sizeof(r.value), "%s", value != NULL ? value : "");
+    (void)snprintf(r.key, sizeof(r.key), "%s", key ? key : "");
+    (void)snprintf(r.value, sizeof(r.value), "%s", value ? value : "");
     return blackbox_insert(h, &iotdata_node_blackbox_config_power_detail, &r);
 }
 
@@ -413,7 +413,7 @@ static inline iotdata_node_diagnostics_emit_fn iotdata_node_diagnostics_emit_set
 }
 
 static inline void _iotdata_node_diagnostics_say(const char *const line) {
-    if (_iotdata_node_diagnostics_emit != NULL)
+    if (_iotdata_node_diagnostics_emit)
         _iotdata_node_diagnostics_emit(line);
 }
 
@@ -478,22 +478,21 @@ typedef struct {
 } iotdata_node_diagnostics_conf_t;
 
 static inline bool iotdata_node_diagnostics_begin_conf(const iotdata_node_diagnostics_conf_t *const conf, const iotdata_node_bb_lc_event_t ev, const uint8_t reason) {
-    if (conf == NULL)
-        return false;
-    const char *const arg = (conf->persist_arg != NULL) ? conf->persist_arg : IOTDATA_NODE_DIAGNOSTICS_PARTITION;
-    if (strlen(arg) >= sizeof(_iotdata_node_diagnostics_persist)) {
-        _iotdata_node_diagnostics_ready = false;
-        return false; /* see A TRUNCATED PATH IS A REFUSAL */
+    if (conf) {
+        const char *const arg = conf->persist_arg ? conf->persist_arg : IOTDATA_NODE_DIAGNOSTICS_PARTITION;
+        if (strlen(arg) < sizeof(_iotdata_node_diagnostics_persist)) {
+            _iotdata_node_diagnostics_config.flush = conf->flush;
+            _iotdata_node_diagnostics_config.flush_ms = conf->flush_ms;
+            _iotdata_node_diagnostics_config.max_records = conf->max_records;
+            _iotdata_node_diagnostics_config.max_bytes = conf->max_bytes;
+            _iotdata_node_diagnostics_config.generations = conf->generations;
+            _iotdata_node_diagnostics_config.persist_arg = snprintf_inline(_iotdata_node_diagnostics_persist, sizeof(_iotdata_node_diagnostics_persist), "%s", arg);
+            _iotdata_node_diagnostics_config.enabled = conf->enabled;
+            return _iotdata_node_diagnostics_start(ev, reason);
+        } else
+            _iotdata_node_diagnostics_ready = false;
     }
-    (void)snprintf(_iotdata_node_diagnostics_persist, sizeof(_iotdata_node_diagnostics_persist), "%s", arg);
-    _iotdata_node_diagnostics_config.flush = conf->flush;
-    _iotdata_node_diagnostics_config.flush_ms = conf->flush_ms;
-    _iotdata_node_diagnostics_config.max_records = conf->max_records;
-    _iotdata_node_diagnostics_config.max_bytes = conf->max_bytes;
-    _iotdata_node_diagnostics_config.generations = conf->generations;
-    _iotdata_node_diagnostics_config.persist_arg = _iotdata_node_diagnostics_persist;
-    _iotdata_node_diagnostics_config.enabled = conf->enabled;
-    return _iotdata_node_diagnostics_start(ev, reason);
+    return false;
 }
 
 /* The store's name as it was actually opened, for the line an application logs at startup. */
@@ -515,6 +514,7 @@ static inline void iotdata_node_diagnostics_end(const iotdata_node_bb_lc_event_t
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+
 static inline void iotdata_node_diagnostics_event(const iotdata_node_bb_lc_event_t ev, const uint8_t reason) {
     if (_iotdata_node_diagnostics_ready)
         (void)iotdata_node_blackbox_lifecycle(&_iotdata_node_diagnostics_handle, ev, reason);
@@ -602,8 +602,7 @@ static inline bool iotdata_node_diagnostics_pump(void) {
     if (_iotdata_node_diagnostics_ready && _iotdata_node_diagnostics_dump.active) {
         for (int i = 0; i < IOTDATA_NODE_DIAGNOSTICS_DUMP_CHUNK; i++) {
             if (blackbox_pull(&_iotdata_node_diagnostics_handle, &_iotdata_node_diagnostics_dump.cursor, _iotdata_node_diagnostics_rec, sizeof(_iotdata_node_diagnostics_rec)) <= 0) {
-                (void)snprintf(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag: dump end (%d record(s))", _iotdata_node_diagnostics_dump.count);
-                _iotdata_node_diagnostics_say(_iotdata_node_diagnostics_line);
+                _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag: dump end (%d record(s))", _iotdata_node_diagnostics_dump.count));
                 _iotdata_node_diagnostics_dump.active = false;
                 return false;
             }
@@ -824,12 +823,12 @@ const blackbox_struct_config_t iotdata_node_blackbox_config_lifecycle = { "LC", 
    field yields the caller's "unknown". The value of a PWD is last so it may contain commas. */
 
 static const char *iotdata_node_bb__field(const char *in, const int idx) {
-    for (int i = 0; i < idx && in != NULL; i++)
-        in = (in = strchr(in, ',')) != NULL ? in + 1 : NULL;
+    for (int i = 0; i < idx && in; i++)
+        in = (in = strchr(in, ',')) ? in + 1 : NULL;
     return in;
 }
 static bool iotdata_node_bb__field_absent(const char *const f) {
-    return f == NULL || *f == '\0' || *f == ',' || *f == '\n';
+    return !f || *f == '\0' || *f == ',' || *f == '\n';
 }
 static long iotdata_node_bb__field_num(const char *const in, const int idx, const long absent) {
     const char *const f = iotdata_node_bb__field(in, idx);
@@ -840,7 +839,7 @@ static void iotdata_node_bb__field_str(const char *const in, const int idx, char
     out[0] = '\0';
     if (!iotdata_node_bb__field_absent(f)) {
         const char *end = to_end ? strchr(f, '\n') : strchr(f, ',');
-        const size_t len = (end != NULL) ? (size_t)(end - f) : strlen(f);
+        const size_t len = end ? (size_t)(end - f) : strlen(f);
         (void)snprintf(out, outlen, "%.*s", (int)(len < outlen - 1 ? len : outlen - 1), f);
     }
 }

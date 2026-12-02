@@ -37,17 +37,17 @@ static inline void iotdata_node_diagnostics_filter(const int argc, char **const 
         const char *const sub = (argc >= 3) ? argv[2] : "";
         if (argc < 3)
             ; /* no subcommand: just show where the filter stands */
-        else if (strcmp(sub, "off") == 0)
+        else if (!strcmp(sub, "off"))
             blackbox_filter_mode(h, BLACKBOX_FILTER_OFF);
-        else if (strcmp(sub, "include") == 0)
+        else if (!strcmp(sub, "include"))
             blackbox_filter_mode(h, BLACKBOX_FILTER_INCLUDE);
-        else if (strcmp(sub, "exclude") == 0)
+        else if (!strcmp(sub, "exclude"))
             blackbox_filter_mode(h, BLACKBOX_FILTER_EXCLUDE);
-        else if (strcmp(sub, "clear") == 0)
+        else if (!strcmp(sub, "clear"))
             blackbox_filter_clear(h);
-        else if (strcmp(sub, "add") == 0 && argc >= 4)
+        else if (!strcmp(sub, "add") && argc >= 4)
             (void)blackbox_filter_add(h, argv[3]);
-        else if (strcmp(sub, "remove") == 0 && argc >= 4)
+        else if (!strcmp(sub, "remove") && argc >= 4)
             blackbox_filter_remove(h, argv[3]);
         else {
             _iotdata_node_diagnostics_say("diag filter: off|include|exclude|add <tag>|remove <tag>|clear");
@@ -60,18 +60,19 @@ static inline void iotdata_node_diagnostics_filter(const int argc, char **const 
 
 /* Returns whether this was a recorder word. `argv[0]` is the verb the console dispatched on. */
 static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) const uint32_t now_ms, const int argc, char **const argv) {
-    if (argc < 2 || argv == NULL)
-        return false;
-    if (strcmp(argv[1], "stat") == 0)
-        iotdata_node_diagnostics_stat();
-    else if (strcmp(argv[1], "flush") == 0) {
-        iotdata_node_diagnostics_flush();
-        iotdata_node_diagnostics_stat();
-    } else if (strcmp(argv[1], "filter") == 0)
-        iotdata_node_diagnostics_filter(argc, argv);
-    else
-        return false;
-    return true;
+    if (argc >= 2 && argv) {
+        if (!strcmp(argv[1], "stat"))
+            iotdata_node_diagnostics_stat();
+        else if (!strcmp(argv[1], "flush")) {
+            iotdata_node_diagnostics_flush();
+            iotdata_node_diagnostics_stat();
+        } else if (!strcmp(argv[1], "filter"))
+            iotdata_node_diagnostics_filter(argc, argv);
+        else
+            return false;
+        return true;
+    }
+    return false;
 }
 
 #define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP "stat | flush | filter [off|include|exclude|add <tag>|remove <tag>|clear]"
@@ -80,7 +81,12 @@ static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) cons
 
 #define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP ""
 
-static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) const int argc, __attribute__((unused)) char **const argv) {
+/* AND IT TAKES THE SAME ARGUMENTS AS THE ENABLED ONE, which it did NOT until 2026-12-02: this
+   branch was missing `now_ms`, so the claim above -- that every call site type-checks with the
+   recorder off -- was false in the one direction nobody compiled. The relay passes three arguments
+   and only ever builds with the recorder ON; the unit suite passed two and, because its -D named a
+   macro that does not exist, only ever built it OFF. Two call sites, two signatures, both green. */
+static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) const uint32_t now_ms, __attribute__((unused)) const int argc, __attribute__((unused)) char **const argv) {
     return false;
 }
 

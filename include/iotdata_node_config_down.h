@@ -81,7 +81,7 @@ static inline bool iotdata_node_config_down_changed(__attribute__((unused)) cons
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline void iotdata_node_config_down_apply(iotdata_node_down_t *const ds) {
-    if (ds != NULL) {
+    if (ds) {
         iotdata_node_down_set_ttl_ms(ds, iotdata_node_config_u32(DOWN_TTL_MIN) * 60000UL);
         iotdata_node_down_set_ttl_bcast_ms(ds, iotdata_node_config_u32(DOWN_TTL_BCAST_MIN) * 60000UL);
         iotdata_node_down_set_repeat_ms(ds, iotdata_node_config_u32(DOWN_REPEAT_MIN) * 60000UL);

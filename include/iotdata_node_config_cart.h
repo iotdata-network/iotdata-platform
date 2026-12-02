@@ -132,7 +132,7 @@ static bool iotdata_node_config_cart_limit_ok(__attribute__((unused)) const iotd
 #ifndef IOTDATA_NODE_CONFIG_NO_APPLY
 
 static inline void iotdata_node_config_cart_apply(cart_config_t *const c, const gpio_num_t pin_power, const gpio_num_t pin_live) {
-    if (c != NULL) {
+    if (c) {
         c->pin_power = pin_power;
         c->pin_live = pin_live;
         c->interval_ms = (uint32_t)iotdata_node_config_u16(CART_INTERVAL_MIN) * 60u * 1000u;

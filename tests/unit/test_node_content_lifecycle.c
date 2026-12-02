@@ -45,8 +45,9 @@
 #include "iotdata_node_stations.h"
 #include "iotdata_node_content.h"
 #include "d_module_filestore_ram.h"
-#include "iotdata_node_partial.h" /* the inventory builder pages, so it names iotdata_node_partial_t */
-#include "iotdata_node_status.h"  /* before the offers table, which fills a STATUS group (§15 step 4),
+#include "iotdata_node_partial.h"        /* the inventory builder pages, so it names iotdata_node_partial_t */
+#include "iotdata_node_status_content.h" /* the group this suite fills, before status.h seals the set */
+#include "iotdata_node_status.h"         /* before the offers table, which fills a STATUS group (§15 step 4),
                                       and before control.h, which resolves status scopes */
 #include "iotdata_node_content_manifest.h"
 #include "iotdata_node_control.h" /* the resolver: what a control result IS */

@@ -28,6 +28,9 @@
 #include "iotdata_node.h"
 #include "device/d_format.h" /* snprintf_inline, used by the host branch of the version header */
 #include "iotdata_node_version.h"
+/* the STATUS groups this build has, before status.h seals the set (see the umbrella) */
+#include "iotdata_node_status_mesh.h"
+#include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
 #include "iotdata_node_control.h"
 #include "iotdata_node_partial.h"

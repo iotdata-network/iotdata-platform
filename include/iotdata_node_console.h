@@ -79,6 +79,34 @@ typedef struct {
 } iotdata_node_console_t;
 
 // ------------------------------------------------------------------------------------------------------------------------
+// THE TWO SHAPES A MODULE'S CONSOLE SURFACE TAKES, and there are exactly two on purpose
+//
+// Each module that answers at a console puts its words in its own `iotdata_node_console_<x>.h`,
+// never inside the module header -- the dependency is then a file you include or do not, rather
+// than an ORDER you have to know. (`settings` was split out for that reason; `config` was not, until
+// 2026-12-02, and its surface silently did not exist unless this header had been included before
+// config.h's expansion pass.) The SYMBOLS inside are `<x>_console`, subject first, whatever the file
+// is called: `iotdata_node_settings_console`, `..._config_console`, `..._report_console`,
+// `..._diagnostics_console`, `..._content_console`.
+//
+//   A. THE MODULE OWNS THE VERB.  void <x>_console(emit, now_ms, argc, argv), registered by
+//      dropping IOTDATA_NODE_<X>_CONSOLE_COMMAND into the application's table. It answers through
+//      the `emit` it is handed. settings, config and report are these.
+//
+//   B. THE APPLICATION OWNS THE VERB AND CHAINS TO THE MODULE.  bool <x>_console(now_ms, argc,
+//      argv) -- no emit, and the bool means "this was one of my words". No COMMAND macro, because
+//      there is no verb for the module to claim. diagnostics and content are these, and the reason
+//      is not style: `diag` and `content` are also CONTROL vocabulary, so half of each verb's words
+//      reach the application's own command handler by the same route an MQTT request takes. A module
+//      that claimed the whole verb would cut that half off. Such a module answers through its OWN
+//      sink, which the application redirects to the console around the dispatch and restores after
+//      (see the relay's cli_cmd_control, which redirects three of them).
+//
+// A NEW SURFACE PICKS B ONLY IF ITS WORDS SHARE A VERB WITH THE CONTROL VOCABULARY. Otherwise A,
+// which is the one that cannot be forgotten: the table entry is the registration.
+// ------------------------------------------------------------------------------------------------------------------------
+
+// ------------------------------------------------------------------------------------------------------------------------
 // A SINK TAKES THE BYTES AWAY FROM THE VERB TABLE
 //
 // A verb is a line, and a line here is at most IOTDATA_NODE_CONSOLE_LINE_MAX bytes -- plenty for a
