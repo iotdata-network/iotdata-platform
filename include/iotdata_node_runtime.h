@@ -281,6 +281,20 @@ typedef struct {
     uint32_t receive_every_s;  /* 0 = never open a window: this node cannot be reached */
     uint16_t receive_window_s; /* advertised, so a sender can skip one too short to use */
     uint16_t packet_max;
+    /* THE VARIANTS THIS NODE ORIGINATES TELEMETRY FOR, as IOTDATA_NODE_VARIANT_BIT() bits -- NOT
+     * the maps the build happens to compile, which is a different and larger set whenever a node
+     * holds the suite in order to DECODE its neighbours.
+     *
+     * 0 IS A GATEWAY, and it is a real answer: "I originate nothing." It is also the default, which
+     * is the right default for exactly one reason -- a node that forgets to declare this reports an
+     * EMPTY variant suite, which is loud and obviously wrong, rather than over-claiming nine
+     * variants it does not produce, which is a plausible wrong answer a decoder acts on. Failing
+     * toward silence here, not toward confident nonsense.
+     *
+     * Added 2026-12-03: the builder used to report every compiled map, so the sensors advertised
+     * nine and produced one, and the relay had been given a one-map BUILD to work around it --
+     * narrowing what it could decode to fix what it reported, which is the wrong lever. */
+    uint16_t variants_produced;
 } iotdata_node_params_t;
 
 /* Per station. On a deep-sleeping sensor this must live in RTC memory to survive the sleep. */
@@ -706,8 +720,13 @@ static inline int iotdata_node_build_version(const iotdata_node_t *const n, uint
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline int iotdata_node_build_variant(__attribute__((unused)) const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
-    return iotdata_node_variant_encode(buf, size, sel, sellen, p);
+/* THE NODE IS NO LONGER UNUSED HERE, which is the point: the produced set is a property of the NODE
+   and not of the build, so the shared builder is where it belongs: every app gets it by declaring
+   one field, and the sensors -- which do NOT override this and so reported every compiled map --
+   are fixed by that declaration alone. The gateway and the relay keep their own overrides, each
+   for its own reasons, and pass the mask explicitly. */
+static inline int iotdata_node_build_variant(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
+    return iotdata_node_variant_encode(buf, size, sel, sellen, p, (n->cfg != NULL) ? n->cfg->variants_produced : IOTDATA_NODE_VARIANT_PRODUCES_NONE);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -813,6 +832,34 @@ static inline int iotdata_node_build_status(const iotdata_node_t *const n, uint8
                 }
             }
         if (p) {
+            /* THE TOTAL IS THE ROWS THE SELECTION ADMITS, ACROSS EVERY TABLE IN SCOPE, and it was
+             * MISSING until 2026-12-03: this builder set chunk, more and cursor and left total at
+             * whatever the caller's struct held, which for every real caller was 0.
+             *
+             * WHAT THAT PUT ON THE WIRE: a marker saying "this report has 0 records" while carrying
+             * 38 of 200, with `more` set. A receiver deciding "have I got it all?" the obvious way,
+             * `index + chunk >= total`, is told YES by the first chunk and stops -- believing it
+             * holds a whole table when it holds a fifth of one. Worse than no marker, because the
+             * numbers look authoritative. Measured as count=200 carried=38 total=0.
+             *
+             * It was unreachable for the same reason as the other two PARTIAL defects found the same
+             * day: no application ever paged, because they all passed a throwaway partial. STATUS
+             * pages the moment a node keeps more station or filter rows than a frame holds.
+             *
+             * UNITS ARE ROWS, matching `packed`/`chunk`: the scalars that precede the rows are not
+             * counted on either side, so total, index and chunk are all in the same unit. SATURATES
+             * AT 255 rather than wrapping -- the wire field is one byte, and a wrapped total is a
+             * confident wrong answer where a pinned one is merely a floor. */
+            uint8_t total = 0;
+            if (n->cfg->table_count && n->cfg->table_row)
+                for (uint8_t tj = 0; tj < IOTDATA_NODE_STATUS_TABLE_COUNT; tj++) {
+                    const iotdata_node_status_table_t *const tt = &iotdata_node_status_tables[tj];
+                    if ((scope & tt->scope) && iotdata_node_select_has_key(keys, keylen, tt->entry)) {
+                        const unsigned sum = (unsigned)total + (unsigned)n->cfg->table_count(tt->entry);
+                        total = (uint8_t)(sum > 255u ? 255u : sum);
+                    }
+                }
+            p->total = total;
             p->chunk = packed;
             p->more = more;
             p->cursor = more ? (uint32_t)(((uint32_t)ti << 16) | ri) : 0u; /* ti is still the table that did not finish */

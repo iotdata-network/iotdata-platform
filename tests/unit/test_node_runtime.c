@@ -100,6 +100,57 @@ static int count_key(const uint8_t *const kv, const uint8_t len, const uint8_t k
             n++;
     return n;
 }
+/* WHAT THE FIXTURE CLAIMS TO PRODUCE, and why it is the whole suite when a real node declares ONE.
+ * `variants_produced` (2026-12-03) is what a node ORIGINATES, so a sensor declares one bit and a
+ * gateway declares none; the builder reports the intersection of that with the maps compiled. The
+ * assertions in this file are about the BUILDER -- its keying, its narrowing, its paging -- so the
+ * fixture declares everything this build compiled, which is what makes a multi-variant report
+ * reachable here at all. That is a FIXTURE choice and not an example to copy: a real node declaring
+ * this would be the over-report the field exists to end.
+ * PINNED AGAINST DRIFT by compiled_mask() below, so adding a variant to the suite cannot leave this
+ * constant quietly describing a smaller set than the build holds. */
+#define FIXTURE_PRODUCES ((uint16_t)0x01FFu) /* variants 0..8: the weather_station suite */
+static uint16_t compiled_mask(void) {
+    uint16_t m = 0;
+    for (uint8_t v = 0; v <= IOTDATA_VARIANT_MAX; v++)
+        if (iotdata_get_variant(v))
+            m = (uint16_t)(m | IOTDATA_NODE_VARIANT_BIT(v));
+    return m;
+}
+
+/* A STATUS CALLBACK FOR A NODE THAT KEEPS TABLES, filling the COUNT scalars exactly as the shipping
+   nodes do -- `.has_filters = table_count, .filters = table_count(FILTERS_ENTRY)`, four lines that
+   appear verbatim in both relay_node.h and iotdata_gateway_node.h.
+   WHY THE DOUBLE HAS TO DO THIS AT ALL, which is the finding: the COUNT and the ROWS come from two
+   different places. The rows come from the `table_row` callback through the shared builder; the
+   count comes from a SCALAR the APPLICATION puts in the status struct. The builder has
+   `table_count` in its params and could emit the count itself, but does not -- so nothing makes the
+   two agree, and a node author who omits those four lines ships a report whose tables have rows and
+   no count. Both shipping nodes are correct and both fill it from the same callback the builder
+   uses, so this is duplicated boilerplate with a latent drift rather than a live defect; the double
+   mirrors them so the assertions below test the real contract and not a convenience. */
+static void st_tabled_cb(const uint16_t station, iotdata_node_status_t *const o) {
+    st_cb(station, o);
+    o->has_stations = true;
+    o->stations = tbl_count_cb(IOTDATA_NODE_STATUS_NODE_PEERS_ENTRY);
+    o->has_filters = true;
+    o->filters = tbl_count_cb(IOTDATA_NODE_STATUS_FILTERS_ENTRY);
+}
+
+/* THE VALUE OF A SCALAR KEY, as an int, or -1 if the report does not carry it. Needed to check a
+   COUNT against the ROWS beside it: "the key is present" and "the key is RIGHT" are different
+   assertions, and a count that disagrees with the rows it describes is how a receiver concludes it
+   lost data it never lost -- or worse, concludes it has the whole table when it has half. */
+static int u8_of_key(const uint8_t *const kv, const uint8_t len, const uint8_t key) {
+    size_t cur = 0;
+    uint8_t k, vlen;
+    const uint8_t *val;
+    while (iotdata_kvr_next(kv, len, &cur, &k, &val, &vlen))
+        if (k == key)
+            return (vlen >= 1) ? (int)val[0] : -1;
+    return -1;
+}
+
 /* a node that senses AND relays fills the mesh group in the same struct: no second callback */
 static void both_cb(uint16_t s, iotdata_node_status_t *o) {
     st_cb(s, o);
@@ -173,7 +224,8 @@ int main(void) {
     int len;
 
     /* a node that senses AND relays: both groups, scopable */
-    const iotdata_node_params_t both = { .caps = &caps, .status = both_cb, .tx = tx_cb, .control = ctl_cb, .control_actions = keys, .control_actions_count = 1, .receive_always = true };
+    CHECK(compiled_mask() == FIXTURE_PRODUCES, "the fixture's declared produced set is exactly the suite this build compiled -- so adding a variant cannot leave it describing a smaller set");
+    const iotdata_node_params_t both = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = both_cb, .tx = tx_cb, .control = ctl_cb, .control_actions = keys, .control_actions_count = 1, .receive_always = true };
     iotdata_node_init(&n, 0x0537, NULL, 0u);
     iotdata_node_attach(&n, &both);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
@@ -186,11 +238,30 @@ int main(void) {
     /* THE TABLE SEAM. The scripted table is FILTERS -- see the callbacks above -- and what is under
        test is the shared builder's asking, paging and packing. */
     {
-        const iotdata_node_params_t tabled = { .caps = &caps, .status = st_cb, .tx = tx_cb, .table_count = tbl_count_cb, .table_row = tbl_row_cb, .receive_always = true };
+        const iotdata_node_params_t tabled = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_tabled_cb, .tx = tx_cb, .table_count = tbl_count_cb, .table_row = tbl_row_cb, .receive_always = true };
         iotdata_node_attach(&n, &tabled);
         tbl_rows = 3;
         len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_FILTERS), NULL);
         CHECK(len > 0 && count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_ENTRY) == 3, "the filters scope answers with its rows");
+        /* AND NOT THE COUNT, WHICH IS A NODE SCALAR AND NOT PART OF THE TABLE'S OWN SCOPE. Asserted
+           because it is the opposite of what one assumes -- this very assertion was first written
+           as "the count agrees with the rows" and failed, and the code was right.
+           FILTERS_COUNT (0x0B) is assigned in the node block (0x00..0x10) and emitted by
+           _iotdata_node_status_encode_node(), so `stat filters` answers with rows and no count.
+           THAT IS THE CORRECT DESIGN, and the reason is worth writing down: the count is NOT how a
+           receiver checks it got the whole table -- PARTIAL's `total` and `index` are, and they
+           describe RECORDS, which is what was actually at risk. The count's job is to let `stat
+           node` say how big a table is WITHOUT paying for its rows. Two different questions, two
+           different scopes. */
+        CHECK(u8_of_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_COUNT) == -1, "and NOT the count, which is a node scalar: a table's scope carries its ROWS, and completeness is PARTIAL's job");
+        /* THE NODE SCOPE IS THE CHEAP QUESTION: how big, without the rows. */
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE), NULL);
+        CHECK(u8_of_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_COUNT) == 3, "the NODE scope says the table holds three, which is how a manager asks the size without paying for the rows");
+        /* AND ASKED FOR BOTH, THE TWO AGREE -- which is the claim that was worth chasing, now made
+           where it is actually true. A count that disagreed with the rows beside it is how a
+           receiver concludes it lost data it never lost. Scopes are BITS, so both in one byte. */
+        len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_FILTERS), NULL);
+        CHECK(u8_of_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_COUNT) == count_key(buf, (uint8_t)len, IOTDATA_NODE_STATUS_FILTERS_ENTRY), "asked for both scopes, the count and the rows beside it AGREE");
         /* THE ROWS ARE NOT IN THE NODE GROUP, which is the caller's own choice: a scope asks for a
            table, and every scalar is emitted before any entry so a lost tail still says how big it was. */
         len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE), NULL);
@@ -208,6 +279,28 @@ int main(void) {
         } while (part.more && chunks < 40);
         CHECK(chunks > 1, "two hundred rows take more than one report");
         CHECK(rows == 200, "and every row is carried exactly once");
+        /* AND WITH THE NODE SCOPE ALONGSIDE, THE COUNT DESCRIBES THE WHOLE TABLE IN THE VERY FIRST
+           CHUNK -- not the chunk's own tally. The distinction is the whole value of sending it: a
+           count meaning "rows in this frame" would make the first chunk look complete; a count
+           meaning the whole table tells a receiver how much is still owed, in the frame it acts on
+           soonest. PARTIAL says the same thing in records; this says it in rows, and they must not
+           contradict each other. */
+        {
+            iotdata_node_partial_t p2 = { 0 };
+            const int l2 = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_FILTERS), &p2);
+            const int said = u8_of_key(buf, (uint8_t)l2, IOTDATA_NODE_STATUS_FILTERS_COUNT);
+            const int carried = count_key(buf, (uint8_t)l2, IOTDATA_NODE_STATUS_FILTERS_ENTRY);
+            CHECK(said == 200, "a paged report's count is the WHOLE table, in the very first chunk");
+            CHECK(carried > 0 && carried < said, "while that chunk carries only some of it -- which is the gap PARTIAL exists to describe");
+            CHECK(p2.more, "and the report says so");
+            /* AND PARTIAL'S OWN TOTAL AGREES WITH THE COUNT, which is the assertion that found the
+               third of the day's three PARTIAL defects: this builder never set `total`, so the
+               marker said "0 records" while carrying 38 of 200 with `more` set. A receiver
+               deciding completeness as `index + chunk >= total` is told YES by the first chunk and
+               stops, holding a fifth of a table it believes is whole. */
+            CHECK(p2.total == (uint8_t)said, "and PARTIAL's total is that same whole-table figure, in ROWS -- the unit `chunk` is in");
+            CHECK((int)p2.index + (int)p2.chunk < (int)p2.total, "so `index + chunk >= total` is FALSE on the first chunk, which is how a receiver knows to keep asking");
+        }
         tbl_rows = 0;
     }
 
@@ -215,7 +308,7 @@ int main(void) {
        for three it does not keep -- stations and filters belong to a node whose job is hearing
        other nodes. */
     {
-        const iotdata_node_params_t untabled = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = true };
+        const iotdata_node_params_t untabled = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = true };
         iotdata_node_attach(&n, &untabled);
         len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_FILTERS), NULL);
         CHECK(len == 0, "and a table scope it does not keep answers empty");
@@ -225,7 +318,7 @@ int main(void) {
        module's own callback, it rides in the DEFAULT report because the progress pair is only an
        instrument if it arrives unasked, and its scope bit still selects it alone. */
     {
-        const iotdata_node_params_t volumed = { .caps = &caps, .status = st_cb, .tx = tx_cb, .status_content = vol_cb, .receive_always = true };
+        const iotdata_node_params_t volumed = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .status_content = vol_cb, .receive_always = true };
         iotdata_node_attach(&n, &volumed);
         vol_present = true;
         len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
@@ -246,7 +339,7 @@ int main(void) {
     }
 
     /* a plain end device: in no mesh, so the mesh scope yields an EMPTY status, not the node group */
-    const iotdata_node_params_t plain = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = true };
+    const iotdata_node_params_t plain = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = true };
     iotdata_node_attach(&n, &plain);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_MESH), NULL);
     CHECK(len == 0, "a sensor asked for the mesh group answers empty, not the node group");
@@ -272,49 +365,78 @@ int main(void) {
             adv_plain = true;
     CHECK(!adv_plain, "a node with no hook advertises no app actions");
 
-    /* VARIANT: a node that produces telemetry says which fields sit in which presence slot. Two
-       repeated keys, ENTRY and NAMES, each carrying the variant number in its value -- and the
-       DEFAULT answer is entries alone, because the names cost several times as much. */
+    /* VARIANT: a node that produces telemetry says which fields sit in which presence slot. ONE KEY
+       PER FLAVOUR PER VARIANT, the key being [flavour:3][variant:4] -- so the variant is no longer
+       carried inside the value, and the DEFAULT answer is now EVERYTHING, like every other
+       subject. Both of those changed on 2026-12-03 and both are asserted here, because the old
+       behaviour (ids only, variant byte first) would still decode as something plausible. */
     iotdata_node_partial_t vp = { 0 };
     iotdata_node_attach(&n, &both);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), SCOPE_SEL(0), &vp);
     CHECK(len > 0, "a variant suite was reported");
     cur = 0;
-    bool v0 = false, named = false, sane = true;
+    bool v0_ids = false, v0_labels = false, v0_name = false, sane = true, no_wildcard = true;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl)) {
-        if (k == IOTDATA_NODE_VARIANT_NAMES)
-            named = true;
-        if (k != IOTDATA_NODE_VARIANT_ENTRY)
+        if (iotdata_node_variant_key_is_all(k))
+            no_wildcard = false;
+        if (iotdata_node_variant_key_index(k) != 0)
             continue;
-        if (iotdata_node_variant_of(v, vl) == 0)
-            v0 = true;
-        if (((vl - 1u) % 2u) != 0u)
-            sane = false;
+        switch (iotdata_node_variant_key_flavour(k)) {
+        case IOTDATA_NODE_VARIANT_IDS:
+            v0_ids = true;
+            if ((vl % 2u) != 0u)
+                sane = false;
+            break;
+        case IOTDATA_NODE_VARIANT_LABELS:
+            v0_labels = true;
+            break;
+        case IOTDATA_NODE_VARIANT_NAME:
+            v0_name = true;
+            break;
+        default:
+            break;
+        }
     }
-    CHECK(v0, "variant 0 is declared, and says so inside its value");
-    CHECK(!named, "names are NOT in the default answer");
-    CHECK(sane, "every entry is a variant byte then whole u16 slots");
+    CHECK(v0_ids, "variant 0's ids are declared, under key 0x00");
+    CHECK(v0_labels, "and its labels, under 0x10 -- an unqualified request is EVERYTHING now");
+    CHECK(v0_name, "and its own name, under 0x20, which used to be unaskable on its own");
+    CHECK(sane, "an ids value is whole u16 slots, with no variant byte in front");
+    CHECK(no_wildcard, "and index 15 never appears in a REPLY: the wildcard is a question only");
     CHECK(vp.total > 0 && vp.chunk > 0, "the partial counts the suite, not the chunk");
-    /* the first slot must be the field the compiled-in definition puts there */
+    /* the first slot must be the field the compiled-in definition puts there, AT BYTE 0 */
     const iotdata_variant_def_t *const d0 = iotdata_get_variant(0);
     cur = 0;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
-        if (k == IOTDATA_NODE_VARIANT_ENTRY && iotdata_node_variant_of(v, vl) == 0 && d0 != NULL && vl >= 3)
+        if (k == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, 0) && d0 != NULL && vl >= 2)
             CHECK(iotdata_node_variant_field_at(v, vl, 0) == iotdata_node_variant_field_id(d0->fields[0].type), "slot 0 is the field the build put there");
 
-    /* ask for the names and they come, still keyed per variant */
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_VARIANT_NAMES), &vp);
-    CHECK(len > 0, "names reported when asked for");
+    /* ONE FLAVOUR, EVERY VARIANT: the wildcard, which is what makes a rule able to say "ids only" */
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, IOTDATA_NODE_VARIANT_INDEX_ALL)), &vp);
+    CHECK(len > 0, "0x0F is answered");
     cur = 0;
-    bool got_name = false, got_entry = false;
+    bool only_ids = true, any_ids = false;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl)) {
-        if (k == IOTDATA_NODE_VARIANT_ENTRY)
-            got_entry = true;
-        if (k == IOTDATA_NODE_VARIANT_NAMES && iotdata_node_variant_of(v, vl) == 0 && iotdata_node_variant_name_at(v, vl, 0) != NULL)
-            got_name = true;
+        if (iotdata_node_variant_key_flavour(k) == IOTDATA_NODE_VARIANT_IDS)
+            any_ids = true;
+        else
+            only_ids = false;
     }
-    CHECK(got_name, "variant 0's own name is index 0 of its NAMES value");
-    CHECK(!got_entry, "and asking for names alone does not also send the entries");
+    CHECK(any_ids, "the wildcard answers with ids");
+    CHECK(only_ids, "and with NOTHING else: a wildcard does not cross flavours");
+
+    /* ONE VARIANT, EVERY FLAVOUR: the question that could not be asked at all before */
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_VARIANT, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_NAME, 0)), &vp);
+    CHECK(len > 0, "0x20 is answered");
+    cur = 0;
+    bool one_pair = false, strayed = false;
+    while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl)) {
+        if (k == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_NAME, 0))
+            one_pair = true;
+        else
+            strayed = true;
+    }
+    CHECK(one_pair, "variant 0's name alone comes back");
+    CHECK(!strayed, "and not one byte about any other variant or flavour");
 
     /* SETTINGS: the protocol's own values, read and written as one TLV. A node with no settings
        block answers empty; one with a block reports what it holds. */
@@ -323,7 +445,7 @@ int main(void) {
 
     static iotdata_node_settings_t settings;
     iotdata_node_settings_defaults(&settings, 0x0111);
-    const iotdata_node_params_t cfgset = { .caps = &caps, .status = st_cb, .tx = tx_cb, .settings = &settings, .receive_always = true };
+    const iotdata_node_params_t cfgset = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .settings = &settings, .receive_always = true };
     iotdata_node_attach(&n, &cfgset);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_SETTINGS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len > 0, "a settings block reports");
@@ -481,7 +603,7 @@ int main(void) {
     iotdata_node_attach(&n, &plain);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     CHECK(len == 0, "no recorder: an empty report, which is still a report");
-    const iotdata_node_params_t recorder = { .caps = &caps, .status = st_cb, .tx = tx_cb, .diag = diag_cb, .receive_always = true };
+    const iotdata_node_params_t recorder = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .diag = diag_cb, .receive_always = true };
     iotdata_node_attach(&n, &recorder);
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_DIAGNOSTICS, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     int records = 0;
@@ -549,7 +671,7 @@ int main(void) {
     CHECK(iotdata_node_window_active(&n, 123456u), "but is always active");
 
     /* a sleeping node still schedules and advertises normally */
-    const iotdata_node_params_t sleeper = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 60u, .receive_window_s = 30u };
+    const iotdata_node_params_t sleeper = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 60u, .receive_window_s = 30u };
     iotdata_node_init(&n, 0x0538, NULL, 0u);
     iotdata_node_attach(&n, &sleeper);
     CHECK(!iotdata_node_window_advance(&n, 1000u), "not due yet");
@@ -569,11 +691,11 @@ int main(void) {
         /* The settings cap does not reach the fallback: an application can put any uint32 of seconds
            there, and a uint32 of milliseconds runs out at 49.7 days. So the multiply saturates --
            a near-century cadence must not wrap round into a frantic one. */
-        const iotdata_node_params_t absurd = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0xFFFFFFFFu, .receive_window_s = 30u };
+        const iotdata_node_params_t absurd = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0xFFFFFFFFu, .receive_window_s = 30u };
         iotdata_node_attach(&n, &absurd);
         CHECK(iotdata_node_window_every_ms(&n) == 0xFFFFFFFFu, "an absurd cadence saturates");
         CHECK(!iotdata_node_window_advance(&n, 3600u * 1000u), "and is still not due an hour later");
-        const iotdata_node_params_t unreachable = { .caps = &caps, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0u, .receive_window_s = 30u };
+        const iotdata_node_params_t unreachable = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 0u, .receive_window_s = 30u };
         iotdata_node_attach(&n, &unreachable);
         CHECK(iotdata_node_window_every_ms(&n) == 0u, "while 0 stays 0, and still means never");
     }

@@ -270,6 +270,13 @@ static iapp_running_t _iapp_running = {
         .config_build_written = _iapp_node_config_build_written,
         .config_apply = _iapp_node_config_apply,
         .packet_max = LORA_PACKET_SIZE_MAX,
+        /* WHAT THIS NODE ORIGINATES: the one variant it encodes its telemetry with. PACKET_VARIANT
+           is the including app's -- the same constant its packet_build() hands to
+           iotdata_encode_begin() -- so the report and the packets cannot disagree. Deliberately NO
+           default here: an app that includes this template and names no variant fails to compile,
+           which is the project's rule for the variant maps themselves (iotdata.c refuses without
+           one of the three) and better than guessing which telemetry a board sends. */
+        .variants_produced = IOTDATA_NODE_VARIANT_BIT(PACKET_VARIANT),
     }, 
 };
 

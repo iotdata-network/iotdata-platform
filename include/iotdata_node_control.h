@@ -245,6 +245,13 @@ typedef struct {
        a category error, and "one of your keys is wrong" answers neither. Empty means every word
        resolved, which is also what an unqualified request looks like. */
     char keys_unknown[IOTDATA_NODE_CONTROL_KEY_NAME_MAX + 1];
+    /* THE SCOPE WORD THAT NO SUBJECT CLAIMS, or empty -- the same mechanism as keys_unknown above
+     * and for the same reason, added 2026-12-03 when the keys axis turned out to have it and the
+     * scope axis did not. A scope that resolves to nothing is INDISTINGUISHABLE FROM NONE, and
+     * none means the subject's DEFAULT: so a dropped scope word does not narrow an answer, it
+     * WIDENS it, and `stat node,sideways` came back as the default three groups. Named rather than
+     * flagged because the operator's next question is which word. */
+    char scope_unknown[IOTDATA_NODE_CONTROL_KEY_NAME_MAX + 1];
     /* A MANIFEST's fields, and they are exactly the ones the bytes cannot say: a node authoring an
        entry reads the size and the gross hash out of its own store, so there is nothing here that
        could be mistyped into a wrong offer. INDEFINITE is the default expiry rather than zero
@@ -812,8 +819,13 @@ static inline bool _iotdata_node_control_argv_args(const iotdata_node_control_co
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS:
         if (n == 0)
             return true;
-        if (n != 1 || !_iotdata_node_control_is_scope_status(argv[first]))
+        /* NAMED ON THE WAY OUT, so a console can say WHICH word rather than "bad arguments". The
+           refusal itself is the `false`; this is what makes it answerable. */
+        if (n != 1 || !_iotdata_node_control_is_scope_status(argv[first])) {
+            if (n >= 1 && argv[first] != NULL)
+                (void)snprintf(args->scope_unknown, sizeof(args->scope_unknown), "%.*s", (int)(sizeof(args->scope_unknown) - 1u), argv[first]);
             return false;
+        }
         args->scope_status = iotdata_node_control_scope_status(argv[first]);
         return true;
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER:
@@ -1363,6 +1375,19 @@ static inline const iotdata_node_control_command_t *iotdata_node_control_encode_
     args->scope_filter = iotdata_node_control_scope_filter(scope);
     args->scope_content = iotdata_node_content_scope_from_name(scope);
     args->scope_config = iotdata_node_config_scope_from_name(scope);
+    /* A SCOPE WORD NO SUBJECT CLAIMS IS NAMED, NOT IGNORED. This path cannot gate on a validator
+     * the way the console does -- the subject is not known until the command is resolved below, and
+     * one word is offered to all four resolvers so whichever recognises it wins. Every one of those
+     * four is LENIENT by design (`config_scope_from_name` answers ALL for anything, and
+     * `content_scope_from_name` answers ITEMS), which is sound only while something checks that the
+     * word was a word at all. Nothing did. So `{"cmd":"stat","scope":"sideways"}` set
+     * scope_status = 0 = no scope = the DEFAULT three groups, and `{"cmd":"cont","scope":"wobble"}`
+     * quietly asked for the items scope -- which is precisely what content_scope_is_valid's own
+     * comment in iotdata_node.h warns about, for the console it was written for.
+     * CLAIMED BY ANY OF THE FOUR IS ENOUGH HERE: a word belonging to the WRONG subject (`stat
+     * written`) is a narrower, separate question and is deliberately not addressed by this check. */
+    if (scope != NULL && scope[0] != '\0' && !_iotdata_node_control_is_scope_status(scope) && !_iotdata_node_control_is_scope_filter(scope) && !iotdata_node_content_scope_is_valid(scope) && !iotdata_node_config_scope_is_name(scope))
+        (void)snprintf(args->scope_unknown, sizeof(args->scope_unknown), "%.*s", (int)(sizeof(args->scope_unknown) - 1u), scope);
     args->configs_count = _iotdata_node_control_json_configs(cJSON_GetObjectItem(root, "rows"), args->configs, IOTDATA_NODE_CONTROL_CONFIGS_MAX, &args->configs_overflow);
     args->action = iotdata_node_control_action(_iotdata_node_control_json_str(root, "action"));
     /* A content id, or a LIST of them for the one command that takes a set (§15) -- `content` is

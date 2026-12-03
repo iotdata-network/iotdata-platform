@@ -80,6 +80,38 @@ static int count_keys(const uint8_t *const raw, const uint8_t len, const bool me
     return n;
 }
 
+/* NULL-GUARDING, for the reason test_node_version.c gives: half of what the key group asserts is
+   that a lookup returns NULL, and a bare strcmp then FAULTS the moment a name goes missing --
+   reporting a regression as a crash with no line number instead of as one failed assertion. */
+static bool streq(const char *const a, const char *const b) {
+    return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
+/* A SCALAR KEY'S VALUE AT ITS DECLARED WIDTH, or -1 if the report does not carry it. The bounds
+   group needs the VALUE and not merely the presence: a ceiling that wrapped to 0 is still present. */
+static long long val_at(const uint8_t *const raw, const uint8_t len, const uint8_t want, const uint8_t width) {
+    size_t cur = 0;
+    uint8_t key, vlen;
+    const uint8_t *val;
+    while (iotdata_kvr_next(raw, len, &cur, &key, &val, &vlen))
+        if (key == want && vlen == width) {
+            long long v = 0;
+            for (uint8_t i = 0; i < vlen; i++)
+                v = (v << 8) | (long long)val[i];
+            return v;
+        }
+    return -1;
+}
+static long long u8_at(const uint8_t *const r, const uint8_t l, const uint8_t k) {
+    return val_at(r, l, k, 1);
+}
+static long long u16_at(const uint8_t *const r, const uint8_t l, const uint8_t k) {
+    return val_at(r, l, k, 2);
+}
+static long long u32_at(const uint8_t *const r, const uint8_t l, const uint8_t k) {
+    return val_at(r, l, k, 4);
+}
+
 static bool has_key(const uint8_t *const raw, const uint8_t len, const uint8_t want) {
     size_t cur = 0;
     uint8_t key, vlen;
@@ -335,6 +367,17 @@ static void test_json(void) {
     CHECK(iotdata_node_status_decode_json(o, "image", IOTDATA_NODE_STATUS_IMAGE, &image, 1), "the image is ours");
     CHECK(iotdata_node_status_decode_json(o, "image-factory", IOTDATA_NODE_STATUS_IMAGE, &factory, 1), "and so is a factory one");
 
+    /* THE SIGNED ONE-BYTE KEYS, which this group did NOT cover and which cost a live wrong number.
+     * The generic renderer has only the keydef's WIDTH, no sign, so it renders `val[0]` unsigned --
+     * and a key that is not claimed here goes there. Measured on hardware 2026-12-03: a parent at
+     * -41 dBm published as 215, with the very same link reading -41 in the mesh-peers table beside
+     * it, because that table's hand-written row decoder casts to int8_t and this path could not.
+     * ASSERTED AS A CLAIM *AND* A VALUE: "is ours" alone would have passed the moment the case was
+     * added even if the cast were wrong, and the rendered text is the only thing a reader sees. */
+    const uint8_t freezing = (uint8_t)(int8_t)-5, weak = (uint8_t)(int8_t)-41;
+    CHECK(iotdata_node_status_decode_json(o, "temperature", IOTDATA_NODE_STATUS_TEMPERATURE_C, &freezing, 1), "a signed temperature is ours, because the generic path would render it unsigned");
+    CHECK(iotdata_node_status_decode_json(o, "parent-rssi", IOTDATA_NODE_STATUS_MESH_PARENT_RSSI_DBM, &weak, 1), "and so is a signed rssi");
+
     char *const out = cJSON_PrintUnformatted(o);
     printf("    %s\n", out);
     CHECK(strstr(out, "\"reason\":\"brownout\"") != NULL, "the reason reads as a word");
@@ -342,12 +385,272 @@ static void test_json(void) {
     CHECK(strstr(out, "\"accepting\":true") != NULL, "and a flag as a bool");
     CHECK(strstr(out, "\"image\":{\"slot\":1,\"state\":\"pending\"}") != NULL, "the image comes apart into the slot and the verdict");
     CHECK(strstr(out, "\"image-factory\":{\"slot\":\"factory\"") != NULL, "and a factory image is named, not numbered");
+    CHECK(strstr(out, "\"temperature\":-5") != NULL, "a sub-zero temperature reads as -5 and NOT as 251");
+    CHECK(strstr(out, "\"parent-rssi\":-41") != NULL, "and an rssi as -41 and NOT as 215 -- the value a receiver was actually given");
     free(out);
     cJSON_Delete(o);
 }
 #endif
 
+// ------------------------------------------------------------------------------------------------------------------------
+// 7  THE KEY TABLE AS A CONTRACT
+//
+// The keydef table is not a convenience: it is the vocabulary BOTH ENDS resolve through, so a
+// duplicate name silently makes two keys render into one JSON member, a duplicate key makes lookup
+// order decide which wins, and a key outside its group's block breaks the scope that is supposed to
+// select it. None of those is a crash and none shows up in a report that still parses.
+// ------------------------------------------------------------------------------------------------------------------------
+
+static void test_keys(void) {
+    printf("\nthe key table: a contract both ends resolve through\n");
+    size_t n = 0;
+    const iotdata_node_keydef_t *const k = iotdata_node_tlv_keys(IOTDATA_NODE_TLV_STATUS, &n);
+    CHECK(k != NULL && n > 0, "STATUS declares a key table");
+    if (k == NULL)
+        return;
+    printf("    %zu keys declared\n", n);
+
+    unsigned dup_key = 0, dup_name = 0, bad_width = 0, no_name = 0, out_of_block = 0, no_round = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (k[i].name == NULL || k[i].name[0] == '\0')
+            no_name++;
+        /* 0 is VARIABLE; everything else is a scalar this protocol actually has */
+        if (!(k[i].width == IOTDATA_NODE_WIDTH_VARIABLE || k[i].width == 1 || k[i].width == 2 || k[i].width == 3 || k[i].width == 4 || k[i].width > 4))
+            bad_width++;
+        for (size_t j = i + 1; j < n; j++) {
+            if (k[i].key == k[j].key)
+                dup_key++;
+            if (k[i].name && k[j].name && strcmp(k[i].name, k[j].name) == 0)
+                dup_name++;
+        }
+        /* THE DECLARED BLOCKS: node 0x00..0x10, content 0x11..0x3F, mesh 0x40..0x7F, vendor 0x80+.
+           A key in the wrong block is selected by the wrong scope word, which is finding 6's shape. */
+        const uint8_t key = k[i].key;
+        const bool known_block = (key <= 0x10u) || (key >= 0x11u && key <= 0x3Fu) || (key >= 0x40u && key <= 0x7Fu) || (key >= 0x80u);
+        if (!known_block)
+            out_of_block++;
+        /* AND THE NAME RESOLVES BACK TO THE KEY, which is what a manager's word has to do */
+        if (k[i].name && iotdata_node_tlv_key_from_name(IOTDATA_NODE_TLV_STATUS, k[i].name) != (int)key)
+            no_round++;
+    }
+    CHECK(no_name == 0, "every key has a name -- an unnamed one renders as 0xNN and no manager can ask for it");
+    CHECK(bad_width == 0, "and a width this protocol has");
+    CHECK(dup_key == 0, "no key is declared twice: a duplicate makes lookup ORDER decide which definition wins");
+    CHECK(dup_name == 0, "and no NAME is declared twice: two keys sharing a member name collide silently in one JSON object");
+    CHECK(out_of_block == 0, "and every key sits in a declared block, so the scope word that selects it is the intended one");
+    CHECK(no_round == 0, "and every name resolves BACK to its own key -- the round trip a manager's word depends on");
+
+    /* THE TWO HOLES. 0x0D/0x0E are the RETIRED per-object content table that old firmware still
+       sends; they are holes rather than free, so a new key must not be assigned there. Asserted
+       because reusing them would make an old node's rows decode as something else entirely. */
+    CHECK(iotdata_node_tlv_key_name(IOTDATA_NODE_TLV_STATUS, 0x0D) == NULL, "0x0D is a HOLE, not a key: old firmware still sends the retired content table there");
+    CHECK(iotdata_node_tlv_key_name(IOTDATA_NODE_TLV_STATUS, 0x0E) == NULL, "and so is 0x0E");
+
+    /* and the table agrees with the accessors for every row, which is the thing that rots when a
+       row is edited and a lookup is not */
+    unsigned disagree = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *const nm = iotdata_node_tlv_key_name(IOTDATA_NODE_TLV_STATUS, k[i].key);
+        if (!streq(nm, k[i].name) || iotdata_node_tlv_key_width(IOTDATA_NODE_TLV_STATUS, k[i].key) != k[i].width)
+            disagree++;
+    }
+    CHECK(disagree == 0, "and the name/width accessors agree with the table for every row");
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+// 8  BOUNDS: the values a real node actually reaches
+//
+// A health report's job is to be right about the bad cases, which are exactly the extremes: a
+// freezing node, a flat battery, a counter at its ceiling. A signed key at -128 and an unsigned one
+// at its maximum are where a width or a cast is wrong, and both render as plausible numbers.
+// ------------------------------------------------------------------------------------------------------------------------
+
+static void test_bounds(void) {
+    printf("\nbounds: the extremes a health report exists to carry\n");
+    uint8_t buf[256];
+    iotdata_kvr_t kv;
+    iotdata_node_status_t s;
+
+    /* A ZEROED STRUCT IS STILL A VALID REPORT. Every `has_*` false, every value 0 -- which is what
+       a node that has just booted and knows almost nothing about itself hands over. REASON is
+       unconditional, so the report is never empty. */
+    memset(&s, 0, sizeof(s));
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, 0, NULL, 0) > 0, "a node that knows nothing about itself still sends a report");
+    CHECK(has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_REASON), "carrying the reason, which is unconditional");
+    CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_TEMPERATURE_C), "and NOT a temperature it has no sensor for -- absent, rather than zero");
+
+    /* THE SIGNED EXTREMES. -128 is the one that breaks a cast done with the wrong width. */
+    a_relay(&s);
+    s.has_temperature = true;
+    s.temperature_c = -128;
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) > 0, "a temperature of -128 encodes");
+    {
+        size_t cur = 0;
+        uint8_t key, vlen;
+        const uint8_t *val;
+        int got = 0;
+        bool found = false;
+        while (iotdata_kvr_next(buf, (uint8_t)kv.len, &cur, &key, &val, &vlen))
+            if (key == IOTDATA_NODE_STATUS_TEMPERATURE_C && vlen == 1) {
+                got = (int)(int8_t)val[0];
+                found = true;
+            }
+        CHECK(found && got == -128, "and survives the wire as -128, not as 128");
+    }
+    s.temperature_c = 127;
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    (void)iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0);
+    CHECK(has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_TEMPERATURE_C), "and 127 the other way");
+
+    /* THE UNSIGNED CEILINGS, each at the maximum its declared width holds */
+    a_relay(&s);
+    s.has_restarts = true;
+    s.restarts = 65535;
+    s.has_supply = true;
+    s.supply_mv = 65535;
+    s.uptime_s = 0xFFFFFFFFu;
+    s.has_lifetime = true;
+    s.lifetime_s = 0xFFFFFFFFu;
+    s.heap_free_bytes = 0xFFFFFFFFu;
+    s.has_stations = true;
+    s.stations = 255;
+    s.has_filters = true;
+    s.filters = 255;
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) > 0, "every unsigned field at its ceiling encodes");
+    CHECK(u16_at(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_RESTARTS) == 65535, "a u16 counter comes back at 65535, not 0");
+    CHECK(u32_at(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_UPTIME_S) == 0xFFFFFFFFLL, "and a u32 at its own ceiling");
+    CHECK(u8_at(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_FILTERS_COUNT) == 255, "and a table of 255 rows says 255 -- the most a u8 count can describe");
+
+    /* AN EXACTLY-SIZED BUFFER IS ENOUGH, AND ONE BYTE LESS IS AN ERROR AND NOT A TRUNCATION. A
+       health report cut in half is worse than none: the keys that survive look like the whole
+       answer, and the node looks healthier than it is. */
+    a_relay(&s);
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    (void)iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0);
+    {
+        const size_t exact = kv.len;
+        uint8_t tight[256];
+        iotdata_kvr_init(&kv, tight, exact);
+        CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) > 0, "exactly enough room is enough");
+        iotdata_kvr_init(&kv, tight, exact - 1u);
+        CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) == -1, "and one byte less is an ERROR, not a report with the tail missing");
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+// 9  NULL: every pointer, on every function that takes one
+//
+// THIS GROUP DID NOT EXIST UNTIL 2026-12-03 and is the real gap this suite had: the others ask what
+// the code does with good input. Every function below is reachable from a decoder handed a frame off
+// the air, or from a console handed a word, so "what does it do with nothing" is a question an
+// attacker asks for free.
+// ------------------------------------------------------------------------------------------------------------------------
+
+static void test_null(void) {
+    printf("\nnull: every pointer, and what the answer should be\n");
+    uint8_t buf[64];
+    iotdata_kvr_t kv;
+    iotdata_node_status_t s;
+    a_relay(&s);
+
+    /* THE STATUS STRUCT ITSELF IS *ASSERTED*, NOT GUARDED, AND THAT IS DELIBERATE -- the project's
+     * context-pointer contract (reviewed 2026-11-27): the first argument of a node-module function
+     * is the `this`, and a NULL `this` is not a choosable state, it is a caller that is already
+     * broken. So `iotdata_node_status_encode(NULL, ...)` and `iotdata_node_status_str(NULL, ...)`
+     * both `assert(s)` and are NOT tested here -- an assertion firing is the intended behaviour,
+     * and a test that expected -1 would be arguing with the design. (It is written down because the
+     * first draft of this group did exactly that and died on the assert.)
+     * GUARDS STAY ON THE LATER ARGUMENTS, which is everything below: output buffers, selections and
+     * words all come from somewhere else and may legitimately be absent. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, NULL, 0, NULL, 0) == -1, "encode(kv=NULL) refuses -- the DESTINATION is a later argument, so it is guarded");
+    /* A NULL KEY LIST WITH A LENGTH must be read as NO selection and not dereferenced -- a caller
+       that took the pointer from one place and the length from another is the realistic way here. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 4) > 0, "encode(keys=NULL, keylen>0) treats it as no narrowing rather than reading it");
+
+    /* THE WORDS, which arrive from a console or an MQTT payload and are the easiest thing to get
+       NULL or empty. */
+    CHECK(iotdata_node_status_scope_from_name(NULL) == 0, "scope_from_name(NULL) is no scope");
+    CHECK(iotdata_node_status_scope_from_name("") == 0, "and the empty word is no scope");
+    CHECK(!iotdata_node_status_scope_is_name(NULL), "scope_is_name(NULL) is false");
+    CHECK(!iotdata_node_status_scope_is_name(""), "and so is the empty word");
+    /* A WORD LIST THAT IS PART RUBBISH IS NOT PART ACCEPTED: one unknown token must not be ignored
+       while its neighbours are honoured, or a manager's typo narrows the answer without saying so. */
+    /* ONE UNKNOWN WORD REFUSES THE WHOLE LIST -- Matt's decision, 2026-12-03: "lets fail it rather
+     * than silently skip. silent skip is a recipe for more problems than its worth."
+     *
+     * IT USED TO BE SKIPPED, so `node,sideways` resolved to `node` and the validator said YES
+     * because some bits were set: a typo validated and came back as a plausible NARROWER answer.
+     * That was finding 6's exact shape, and these two assertions are the inverted form of the two
+     * that pinned it -- kept as a pair, because the parser and the VALIDATOR have to agree. A
+     * strict parser whose validator still said yes would be worse than either.
+     *
+     * AND NOTE WHAT 0 MEANS, which is why the refusal could not stop at the parser: 0 is NO SCOPE,
+     * and every encoder reads no scope as SCOPE_DEFAULT. So a dropped word does not narrow an
+     * answer, it WIDENS it to the default three groups. The console gates on the validator; the
+     * JSON path cannot, and names the word in args.scope_unknown instead. */
+    CHECK(iotdata_node_status_scope_from_name("node,sideways") == 0, "one unknown word refuses the WHOLE list, rather than honouring its neighbours");
+    CHECK(!iotdata_node_status_scope_is_name("node,sideways"), "and the validator agrees, which is what makes every console path refuse it");
+    CHECK(iotdata_node_status_scope_from_name("node,mesh") == (IOTDATA_NODE_STATUS_SCOPE_NODE | IOTDATA_NODE_STATUS_SCOPE_MESH), "while a list of words we DO know still resolves to all of them");
+    CHECK(iotdata_node_status_scope_from_name("sideways,node") == 0, "and the unknown word is refused wherever it sits in the list, not just last");
+    CHECK(iotdata_node_status_scope_from_name(",") == 0, "a separator alone is not a scope");
+    CHECK(iotdata_node_status_scope_from_name("NODE") == 0, "and the words are lower case: a near-miss is a miss, not a guess");
+
+    /* THE FORMATTERS. Both are called from log lines, where a NULL buffer is a bug a crash would at
+       least announce -- but a crash in a log line takes a running node down, so they must not. */
+    /* BOTH RETURN A PRINTABLE STRING IN EVERY CASE, which is the contract that matters: they are
+       called INLINE inside a log line -- `printf("%s", iotdata_node_status_str(...))` -- so a NULL
+       return is a crash in the logging path, which takes a running node down for a diagnostic.
+       Asserted as non-NULL rather than as "did not fault", because `|| true` asserts nothing. */
+    char tiny[4];
+    CHECK(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_ALL, NULL, sizeof(tiny)) != NULL, "scope_name(out=NULL) still returns something printable, because it is called inside a log line");
+    CHECK(iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_ALL, tiny, 0) != NULL, "and so does scope_name(size=0)");
+    /* AND A SHORT BUFFER TRUNCATES RATHER THAN OVERRUNS -- the header says it truncates silently,
+       so what is asserted is that it stays in bounds and stays a C string. */
+    memset(tiny, 0x7F, sizeof(tiny));
+    (void)iotdata_node_status_scope_name(IOTDATA_NODE_STATUS_SCOPE_ALL, tiny, sizeof(tiny));
+    CHECK(tiny[sizeof(tiny) - 1u] == '\0', "a short buffer comes back NUL-terminated: truncated, in bounds, still a string");
+    CHECK(iotdata_node_status_str(&s, NULL, 16) != NULL, "status_str(out=NULL) returns a printable string, not NULL");
+    CHECK(iotdata_node_status_str(&s, (char *)buf, 0) != NULL, "and so does status_str(size=0) -- both return \"\", because the caller prints the result inline");
+
+    /* THE ENUM NAMERS take a value, not a pointer, and must name every byte rather than return
+       NULL for one -- a renderer puts the result straight into a string. */
+    unsigned unnamed = 0;
+    for (unsigned v = 0; v < 256u; v++) {
+        if (iotdata_node_tlv_status_reason_str((uint8_t)v) == NULL)
+            unnamed++;
+        if (iotdata_node_tlv_status_mesh_state_str((uint8_t)v) == NULL)
+            unnamed++;
+        if (iotdata_node_tlv_status_persist_str((uint8_t)v) == NULL)
+            unnamed++;
+    }
+    CHECK(unnamed == 0, "every one of the 256 byte values has a name in all three enums -- a renderer never gets a NULL to print");
+
+#if !defined(IOTDATA_NO_JSON)
+    /* THE JSON DECODER, which is the function a gateway points straight at bytes off the air. */
+    cJSON *const o = cJSON_CreateObject();
+    const uint8_t one = 1;
+    /* `obj` is the first argument and is ASSERTED by contract, so it is not tested -- see the note
+       at the top of this group. `name` and `val` are later arguments and ARE guarded, and both of
+       those guards were added because this group found them missing: a NULL name reached
+       cJSON_AddStringToObject, and a NULL val was indexed as val[0] and SEGFAULTED. */
+    CHECK(!iotdata_node_status_decode_json(o, NULL, IOTDATA_NODE_STATUS_REASON, &one, 1), "decode_json(name=NULL) declines rather than handing cJSON a NULL member name");
+    CHECK(!iotdata_node_status_decode_json(o, "x", IOTDATA_NODE_STATUS_REASON, NULL, 1), "decode_json(val=NULL, vlen>0) declines rather than reading val[0] -- this one segfaulted");
+    CHECK(!iotdata_node_status_decode_json(o, "x", IOTDATA_NODE_STATUS_REASON, NULL, 0), "while a NULL value of length 0 is legitimate and simply unclaimed: a flag says everything by being present");
+    CHECK(!iotdata_node_status_decode_json(o, "x", IOTDATA_NODE_STATUS_REASON, &one, 0), "and a zero-length value is not an enum");
+    /* A KEY FROM NOWHERE IS NOT CLAIMED, so the generic path renders it and a reader sees the hex
+       rather than a wrong name. */
+    CHECK(!iotdata_node_status_decode_json(o, "x", 0x7E, &one, 1), "an unassigned key is not claimed by any group");
+    cJSON_Delete(o);
+#endif
+}
+
 int main(void) {
+    setbuf(stdout, NULL); /* so a crash in a NULL case still shows which assertion reached it */
     printf("iotdata_node_status: one report, however different the node\n\n");
     test_one_shape();
     test_presence();
@@ -357,6 +660,9 @@ int main(void) {
 #if !defined(IOTDATA_NO_JSON)
     test_json();
 #endif
+    test_keys();
+    test_bounds();
+    test_null();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

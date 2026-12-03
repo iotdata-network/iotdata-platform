@@ -112,12 +112,29 @@ static inline uint8_t iotdata_node_status_scope_from_name(const char *const s) {
             if (len) {
                 if (len == 3u && strncmp(start, "all", 3) == 0)
                     return IOTDATA_NODE_STATUS_SCOPE_ALL;
-                else
-                    for (size_t i = 0; i < sizeof(iotdata_node_status_scope_names) / sizeof(iotdata_node_status_scope_names[0]); i++)
-                        if (strlen(iotdata_node_status_scope_names[i].name) == len && strncmp(start, iotdata_node_status_scope_names[i].name, len) == 0) {
-                            bits |= iotdata_node_status_scope_names[i].bit;
-                            break;
-                        }
+                bool matched = false;
+                for (size_t i = 0; i < sizeof(iotdata_node_status_scope_names) / sizeof(iotdata_node_status_scope_names[0]); i++)
+                    if (strlen(iotdata_node_status_scope_names[i].name) == len && strncmp(start, iotdata_node_status_scope_names[i].name, len) == 0) {
+                        bits |= iotdata_node_status_scope_names[i].bit;
+                        matched = true;
+                        break;
+                    }
+                /* ONE UNKNOWN WORD REFUSES THE WHOLE LIST (Matt, 2026-12-03: "lets fail it rather
+                   than silently skip. silent skip is a recipe for more problems than its worth").
+                   It used to be dropped, so `node,sideways` resolved to `node` and
+                   iotdata_node_status_scope_is_name said YES because some bits were set: a typo
+                   validated and came back as a plausible NARROWER answer than was asked for. That
+                   is finding 6's exact shape, and it is the same reason the KEY axis names the word
+                   it could not resolve instead of dropping it -- see keys_unknown in
+                   iotdata_node_control.h, whose own note says a selection missing a word "comes
+                   back answered in full confidence".
+                   RETURNING 0 IS NOT BY ITSELF THE REFUSAL, and that is the trap to remember here:
+                   0 means NO SCOPE, which every encoder reads as SCOPE_DEFAULT, so on its own this
+                   would answer a typo with the default three groups -- WIDER than asked. It works
+                   because scope_is_name() is 0-is-false and every console path gates on it; the
+                   JSON path cannot gate and so names the word in scope_unknown instead. */
+                if (!matched)
+                    return 0;
             }
         }
     }
@@ -245,8 +262,12 @@ static inline const char *iotdata_node_status_str(const iotdata_node_status_t *c
 #include <cjson/cJSON.h>
 
 static inline bool iotdata_node_status_node_decode_json(cJSON *const obj, const char *const name, const uint8_t key, const uint8_t *const val, const uint8_t vlen) {
-    if (vlen == 1) /* both are u8; anything else is malformed, and the generic path can say so */
+    if (vlen == 1) {
         switch (key) {
+        case IOTDATA_NODE_STATUS_TEMPERATURE_C:
+            /* i8: a node below freezing is the whole point of reporting it */
+            cJSON_AddNumberToObject(obj, name, (double)(int8_t)val[0]);
+            return true;
         case IOTDATA_NODE_STATUS_REASON:
             cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_reason_str(val[0]));
             return true;
@@ -268,20 +289,39 @@ static inline bool iotdata_node_status_node_decode_json(cJSON *const obj, const 
         default:
             break;
         }
+    }
     return false;
 }
 
+/* THE ONE PLACE THE GROUPS' DECODERS ARE ENTERED, so the guards live here rather than three times.
+ *
+ * `obj` IS ASSERTED, NOT GUARDED: it is the first argument and the thing being written to, and the
+ * project's context-pointer contract (2026-11-27) is that a NULL `this` is not a choosable state.
+ *
+ * `name` AND `val` ARE GUARDED, because they are later arguments and because of where they come
+ * from: this function is what a gateway points at bytes that arrived OFF THE AIR. `name` is a
+ * keydef lookup that returns NULL for any key this build does not know, and `val` is a decoder's
+ * pointer into a frame. A NULL name reached cJSON_AddStringToObject and a NULL val was indexed as
+ * `val[0]` -- a SEGFAULT, found by this header's first NULL test on 2026-12-03. The gateway happens
+ * to substitute "0xNN" before calling, so nothing in the tree passed NULL today; that is a property
+ * of one caller, not a guarantee, and the frame side is not under our control at all.
+ *
+ * A zero-length value with a NULL pointer is legitimate -- a flag says everything by being present
+ * -- so the guard is on vlen > 0, not on val alone. */
 static inline bool iotdata_node_status_decode_json(cJSON *const obj, const char *const name, const uint8_t key, const uint8_t *const val, const uint8_t vlen) {
-    if (iotdata_node_status_node_decode_json(obj, name, key, val, vlen))
-        return true;
+    assert(obj);
+    if (name && val && vlen > 0) {
+        if (iotdata_node_status_node_decode_json(obj, name, key, val, vlen))
+            return true;
 #ifdef IOTDATA_NODE_STATUS_MESH_H
-    if (iotdata_node_status_mesh_decode_json(obj, name, key, val, vlen))
-        return true;
+        if (iotdata_node_status_mesh_decode_json(obj, name, key, val, vlen))
+            return true;
 #endif
 #ifdef IOTDATA_NODE_STATUS_CONTENT_H
-    if (iotdata_node_status_content_decode_json(obj, name, key, val, vlen))
-        return true;
+        if (iotdata_node_status_content_decode_json(obj, name, key, val, vlen))
+            return true;
 #endif
+    }
     return false;
 }
 

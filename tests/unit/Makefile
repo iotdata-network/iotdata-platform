@@ -42,6 +42,25 @@ test:
 	@mkdir -p $(TEST_DIR)
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_runtime.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_runtime -lm
 	@$(TEST_DIR)/test_node_runtime
+# VARIANT: its own suite since the key re-key (2026-12-03), because [flavour:3][variant:4] made 45
+# keys out of 2 and every old behaviour changed in a way that still DECODES -- the variant byte left
+# the value, labels reindexed by one, and an empty selection went from "ids" to "everything". It is
+# also where PARTIAL is driven to completion for the first time anywhere.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_variant.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_variant -lm
+	@$(TEST_DIR)/test_node_variant
+# AND AGAINST THE LIBRARY'S SINGLE BUILT-IN MAP, which is the configuration a one-variant node ships
+# with -- three pairs, which FIT one frame. So this is the build where the paging path must NOT fire,
+# and the only one that can prove the suite is asserting the contract rather than the number 9. The
+# suite prints which configuration it is and asserts the paging expectation from the count, because
+# a two-build suite that cannot tell its builds apart is two runs of one test (see the host-suite
+# notes: `-DIOTDATA_DIAGNOSTICS` named a macro that did not exist and both builds reported OUT).
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_VARIANT_MAPS_WEATHER_STATION test_node_variant.c $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_variant_single -lm
+	@$(TEST_DIR)/test_node_variant_single
+# PARTIAL: the marker that says "the TLV after this one carries only some of its records". Excluded
+# from the antecedent sweep on purpose -- Matt's condition was a real TLV that really pages rather
+# than a fixture that never resumes -- and VARIANT is now that TLV, so this is the moment.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_partial.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_partial -lm
+	@$(TEST_DIR)/test_node_partial
 # the scheduler: the OFFERED half, against a test double, so every branch is reachable before any
 # real module is plumbed in. Needs the library, because it decodes the frames it caused.
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_schedule.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_schedule -lm

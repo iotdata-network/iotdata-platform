@@ -230,7 +230,18 @@ static inline void iotdata_node_settings_defaults(iotdata_node_settings_t *const
             r->subject = t;
             uint8_t n = 0;
             if (((IOTDATA_NODE_SETTINGS_DEFAULT_STARTUP >> t) & 1u) && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
-                r->rule[n++] = (iotdata_node_settings_rule_t){ .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP };
+                r->rule[n++] = (iotdata_node_settings_rule_t){
+                    .trigger = IOTDATA_NODE_TRIGGER_AT_STARTUP,
+                    /* VARIANT AT STARTUP IS THE IDS AND NOT THE WHOLE SUITE, and this is the one
+                    place that decision now lives. VARIANT's unqualified answer became EVERYTHING on
+                    2026-12-03 -- every flavour of every variant, which for a nine-variant suite is
+                    27 pairs and THREE FRAMES at 2.4kbps, on every boot. The old ids-only default was
+                    hidden in the meaning of silence, where a rule could not override it; it is now
+                    a SCOPE, where a manager can widen it and can see that it was narrowed. Keeping
+                    the boot burst at one frame was the whole point of that old default, so the
+                    behaviour is unchanged -- only the place it is stated. */
+                    .scope = (t == IOTDATA_NODE_TLV_VARIANT) ? IOTDATA_NODE_SCOPE_WINDOW(IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, IOTDATA_NODE_VARIANT_INDEX_ALL), 0x01u) : 0u,
+                };
             if (t == IOTDATA_NODE_TLV_STATUS && n < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX)
                 r->rule[n++] = (iotdata_node_settings_rule_t){
                     .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD,

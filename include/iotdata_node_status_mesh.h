@@ -96,8 +96,13 @@ static inline size_t iotdata_node_status_mesh_str(const iotdata_node_status_mesh
 #include <cjson/cJSON.h>
 
 static inline bool iotdata_node_status_mesh_decode_json(cJSON *const obj, const char *const name, const uint8_t key, const uint8_t *const val, const uint8_t vlen) {
+    /* A SIGNED KEY MUST BE DECODED HERE OR IT RENDERS UNSIGNED -- see the note in
+       iotdata_node_status.h's node clause. Measured: a parent at -41 dBm published as 215. */
     if (vlen == 1)
         switch (key) {
+        case IOTDATA_NODE_STATUS_MESH_PARENT_RSSI_DBM:
+            cJSON_AddNumberToObject(obj, name, (double)(int8_t)val[0]);
+            return true;
         case IOTDATA_NODE_STATUS_MESH_STATE:
             cJSON_AddStringToObject(obj, name, iotdata_node_tlv_status_mesh_state_str(val[0]));
             return true;

@@ -32,6 +32,25 @@ typedef struct {
                         as wide as the widest thing a builder resumes by -- a variant id, a table
                         row, a byte offset into a recorder. */
     bool more;       /* the builder found records it could not fit */
+    /* THE WIRE BYTES, AND THEY LIVE HERE FOR A REASON THAT COST A REAL BUG (2026-12-03).
+     *
+     * iotdata_encode_tlv() RETAINS THE CALLER'S POINTER -- `enc->tlv[idx].data = data` -- and reads
+     * it at iotdata_encode_end(). The library is zero-copy by design and says so. So emit() used to
+     * build the four bytes into a `uint8_t buf[4]` LOCAL TO ITSELF and hand over the pointer: by
+     * the time the frame was assembled that local was dead, and the marker on the wire was whatever
+     * was in that stack slot. Measured: id=0xFF7F, total=0, index=0 where 0x0777/9/3 was emitted.
+     *
+     * IT WAS UNREACHABLE ONLY BECAUSE NOTHING EVER PAGED. partial_needed() is false for a report
+     * that fits one frame, and until the same day no report path on any node ever produced a second
+     * chunk (see the slot in relay_node.h), so the one function every paged report uses to emit its
+     * marker had never run for real. The first thing that paged would have put a corrupt marker on
+     * the air and a receiver would have believed it -- a plausible wrong total is worse than none.
+     *
+     * The scratch belongs HERE because this struct already has exactly the right lifetime: it is
+     * the report's own state, so it outlives the frame the report is encoded into. Same family as
+     * the compound-literal trap in the esp32 notes: a callee that retains a pointer makes the
+     * caller's storage part of the contract. Private; nothing but emit() touches it. */
+    uint8_t _wire[4];
 } iotdata_node_partial_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -48,6 +67,9 @@ static inline bool iotdata_node_partial_needed(const iotdata_node_partial_t *con
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #define IOTDATA_NODE_PARTIAL_SIZE 4 /* id(16) | total(8) | index(8) */
+/* The struct's `_wire` scratch must be exactly the wire form, and nothing may change one without
+   the other -- a staging buffer one byte short would truncate the index and still encode. */
+_Static_assert(IOTDATA_NODE_PARTIAL_SIZE == 4, "the PARTIAL wire form and the struct's staging buffer must agree");
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -77,9 +99,12 @@ static inline bool iotdata_node_partial_decode(const uint8_t *const val, const s
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline bool iotdata_node_partial_emit(iotdata_encoder_t *const enc, const iotdata_node_partial_t *const p) {
-    uint8_t buf[IOTDATA_NODE_PARTIAL_SIZE];
-    return iotdata_node_partial_encode(buf, sizeof(buf), p) > 0 && iotdata_encode_tlv(enc, IOTDATA_TLV_TYPE_PARTIAL, buf, (uint8_t)sizeof(buf)) == IOTDATA_OK;
+/* NOT const, AND THAT IS THE FIX. The bytes are staged in the partial's own `_wire` because the
+   encoder keeps the pointer until encode_end(); see the field's note. A caller must therefore not
+   disturb the partial between emit() and encode_end(), which every path already satisfies because
+   partial_sent() is called after the frame is assembled -- and after it has actually gone. */
+static inline bool iotdata_node_partial_emit(iotdata_encoder_t *const enc, iotdata_node_partial_t *const p) {
+    return p && iotdata_node_partial_encode(p->_wire, sizeof(p->_wire), p) > 0 && iotdata_encode_tlv(enc, IOTDATA_TLV_TYPE_PARTIAL, p->_wire, (uint8_t)sizeof(p->_wire)) == IOTDATA_OK;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

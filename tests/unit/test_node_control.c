@@ -654,21 +654,53 @@ static void test_version_request_bytes(void) {
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_REQUEST && vlen == 1 && val[0] == IOTDATA_NODE_TLV_CONTROL,
           "while `requ control` is a question with a real answer: CONTROL is one of the subjects you may ask about");
 
-    /* VARIANT, NORMALISED: its builder reads a key LIST now, so the word travels as the KEY and not
-       as the WANT mask it used to be read as. `[VARIANT][0x01]` was WANT_ENTRY and answered with
-       the wrong one of the two; it is NAMES, and this is the assertion that says so. */
-    BUILD(2, "vari", "names");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_NAMES, "`vari names` asks for the NAMES key, which is byte 0x01 and not the mask 0x02");
-    /* AND THE ENTRY KEY IS SPELT `variant', not `entry' -- its keydef says so, and the keydef is the
-       only vocabulary. Worth a second look: the CONSTANT is ..._VARIANT_ENTRY and every doc table in
-       iotdata_node.h calls it ENTRY, so `vari variant` is the one word in here that does not read
-       like what it means. Renaming the keydef is a one-word change to a user-facing string, so it is
-       not made in passing. */
-    BUILD(2, "vari", "variant");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_ENTRY,
-          "and `vari variant` the ENTRY key, which is byte 0x00 -- unsayable while 0 meant a mask of nothing");
+    /* VARIANT, KEYED BY FLAVOUR AND VARIANT (2026-12-03): a key is [flavour:3][variant:4], so a
+       FLAVOUR WORD resolves to that flavour's WILDCARD -- index 15, "every variant" -- and not to
+       variant 0. That distinction is the whole reason the keydef rows are keyed at flavour|ALL: had
+       they been keyed at the flavour base, `vari labels` would have resolved to 0x10 and quietly
+       asked about one variant out of nine, which is a wrong answer rather than an error.
+       The words changed with the keys: `names` became `labels` (one per slot, the variant's own
+       name having moved to a key of its own) and `variant` became `fields` -- which also settles
+       the complaint this block used to carry, that `vari variant` was the one phrase in the
+       vocabulary that did not read like what it meant. */
+    BUILD(2, "vari", "labels");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_LABELS, IOTDATA_NODE_VARIANT_INDEX_ALL),
+          "`vari labels` asks for 0x1F: the LABELS flavour of EVERY variant, not of variant 0");
+    BUILD(2, "vari", "fields");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, IOTDATA_NODE_VARIANT_INDEX_ALL),
+          "and `vari fields` for 0x0F, the ids of every variant -- the cheap half, now sayable");
+    BUILD(2, "vari", "name");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_NAME, IOTDATA_NODE_VARIANT_INDEX_ALL),
+          "and `vari name` for 0x2F -- the cheapest useful question, which LABELS used to make expensive");
     BUILD(1, "vari");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 0, "while an unqualified `vari` names no key at all -- which VARIANT alone reads as ENTRY, not as everything");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 0, "while an unqualified `vari` names no key at all -- which now means EVERYTHING, like every other subject");
+    /* THE RETIRED WORDS MUST NOT RESOLVE. A vocabulary change that leaves the old word working is
+       the worst outcome: `vari names` would have kept parsing and asked for a key that means
+       something else now. It is refused, by the same path any other subject's word is. */
+    BUILD(2, "vari", "names");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "the retired `names` is refused rather than resolving to something else");
+    BUILD(2, "vari", "variant");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "and so is the retired `variant`");
+    /* AND A WORD MAY NAME ONE VARIANT, which is the half of this split that an operator can
+       actually type: `labels:3`. Without it "ask about one variant" was sayable only by composing
+       raw key bytes, which is not something a console or a manager tool does. */
+    BUILD(2, "vari", "labels:3");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_LABELS, 3),
+          "`vari labels:3` is 0x13 -- one flavour of one variant");
+    BUILD(2, "vari", "fields:0");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, 0),
+          "and variant 0 is sayable as 0, not confused with the bare word");
+    BUILD(2, "vari", "fields:14");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_VARIANT && vlen == 1 && val[0] == IOTDATA_NODE_VARIANT_KEY(IOTDATA_NODE_VARIANT_IDS, 14), "up to 14, the last real variant");
+    /* THE REFUSALS, each for its own reason and each naming the word rather than guessing */
+    BUILD(2, "vari", "fields:15");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "15 is refused: it IS the wildcard, which the bare word already says -- one spelling per thing");
+    BUILD(2, "vari", "fields:23");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "and 23 is refused rather than masked down to variant 7");
+    BUILD(2, "vari", "fields:");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "a colon with nothing after it is not a question");
+    BUILD(2, "vari", "fields:x");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "nor is one with a non-digit after it");
     BUILD(2, "vari", "serial");
     CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL, "and another subject's word is still refused: `serial` is VERSION's, not VARIANT's");
 #undef BUILD

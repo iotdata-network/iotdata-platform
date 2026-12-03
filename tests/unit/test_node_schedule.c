@@ -94,10 +94,22 @@ static bool sink_tx(const uint8_t *const p, const size_t len) {
     g_tries++;
     if (g_refuse)
         return false;
-    /* decode far enough to know WHAT was sent: the subject is the point of every assertion here */
+    /* decode far enough to know WHAT was sent: the subject is the point of every assertion here.
+     *
+     * PARTIAL IS NOT A SUBJECT AND IS SKIPPED, which it did not need to be until 2026-12-03. This
+     * loop records every TLV in the frame, and `g_sent_n` is then read by assertions that mean
+     * FRAMES ("the second tick sends the next") -- a proxy that held only while no report was ever
+     * chunked. VARIANT's default answer became its whole suite that day, which is three frames,
+     * and each one carries [PARTIAL][VARIANT]: so one emission started counting as two and two
+     * assertions failed naming a cadence that had not changed. The marker describes the TLV that
+     * FOLLOWS it rather than reporting anything itself, so it does not belong in a list of what
+     * was reported -- and leaving it out also keeps it out of g_last_keys, where kvr_next over an
+     * id/total/index triple would have invented keys. Frames are counted by g_tries, above. */
     iotdata_decoder_t d;
     if (iotdata_decode(p, len, &d) == IOTDATA_OK)
         for (uint8_t i = 0; i < d.tlv_count && g_sent_n < sizeof(g_sent); i++) {
+            if (d.tlv[i].type == IOTDATA_TLV_TYPE_PARTIAL)
+                continue;
             g_sent[g_sent_n++] = d.tlv[i].type;
             g_last_type = d.tlv[i].type;
             g_last_keys = 0;
