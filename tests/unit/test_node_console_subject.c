@@ -37,13 +37,13 @@
 #include "iotdata_node_console_subject.h"
 
 static int fails = 0;
-#define CHECK(c, m)                                   \
-    do {                                              \
-        if (!(c)) {                                   \
+#define CHECK(c, m) \
+    do { \
+        if (!(c)) { \
             printf("  FAIL: %s (line %d)\n", m, __LINE__); \
-            fails++;                                  \
-        } else                                        \
-            printf("  ok: %s\n", m);                  \
+            fails++; \
+        } else \
+            printf("  ok: %s\n", m); \
     } while (0)
 
 // --- the capture: what the renderer emitted, and IN HOW MANY CALLS -------------------------------
@@ -72,7 +72,9 @@ __attribute__((format(printf, 1, 2))) static void cap_emit(const char *const fmt
     cap_calls++;
 }
 
-static bool cap_has(const char *const needle) { return strstr(cap_buf, needle) != NULL; }
+static bool cap_has(const char *const needle) {
+    return strstr(cap_buf, needle) != NULL;
+}
 
 /* ONE ARGV, built the way the console builds one: argv[0] IS THE VERB, which is how the handler
    knows which subject it was asked for. A test that passed the subject some other way would be
@@ -151,7 +153,8 @@ static void test_every_subject_has_a_door(void) {
             covered++;
         else
             printf("  FAIL: subject '%s' (0x%02X) has NO console verb -- add one to "
-                   "iotdata_node_console_subject.h, or name its own handler in this test\n", nm, t);
+                   "iotdata_node_console_subject.h, or name its own handler in this test\n",
+                   nm, t);
         if (!has)
             fails++;
     }

@@ -381,6 +381,12 @@ typedef struct {
     iotdata_decoder_t _decoder;
     uint8_t _packet[IOTDATA_MAX_PACKET_SIZE];
     uint8_t _kvbuf[IOTDATA_TLV_VALUE_MAX];
+    /* THE ADVERT'S OWN STAGING BUFFER, and it is a separate one ON PURPOSE. iotdata_encode_tlv()
+       STORES THE POINTER (`enc->tlv[idx].data = data`) and serialises at encode_end(), so every
+       TLV value must outlive the whole frame -- `_kvbuf` above exists for exactly that reason on
+       the report path. The advert cannot share it: a frame carrying a report AND an advert would
+       have the second clobber the first, which is the same bug wearing a different hat. 18 bytes. */
+    uint8_t _rxbuf[IOTDATA_NODE_RECEIVE_BUILD_MAX];
 } iotdata_node_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -669,10 +675,24 @@ static inline void iotdata_node_add_str(iotdata_kvr_t *const kv, const uint8_t k
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline bool iotdata_node_receive_append(const iotdata_node_t *const n, iotdata_encoder_t *const enc) {
+/* NON-CONST SINCE 2026-12-03, AND THAT IS THE FIX RATHER THAN A TIDY-UP.
+ *
+ * THE BUG: this staged the advert in a LOCAL array and handed the pointer to iotdata_encode_tlv(),
+ * which RETAINS it (`enc->tlv[idx].data = data`) and serialises at encode_end() -- and every caller
+ * runs encode_end AFTER this function returns. So the bytes that reached the air were dead stack.
+ * Measured on the host: receive_build produced `00 02 00 1e` (duration = 30 seconds) and the
+ * assembled frame carried `00 08 00 00`. Decoded by the shipped reader, that is has_duration=false,
+ * which a holder reads as "unstated, assume the default" -- so a node with a NON-DEFAULT window
+ * advertised nothing and was reached on somebody else's schedule, while a node on the default
+ * looked perfectly healthy. Live on both bench sensors and the TSA node, which append this to every
+ * telemetry frame they send.
+ *
+ * It is the same class of bug test_node_partial.c already documents as shipped once -- a staging
+ * buffer that dies before the encoder reads it -- and the same cure: the buffer belongs to the NODE,
+ * so it cannot go out of scope while a frame is open. That is why `n` is no longer const. */
+static inline bool iotdata_node_receive_append(iotdata_node_t *const n, iotdata_encoder_t *const enc) {
     assert(n);
     if (n->cfg && enc) {
-        uint8_t kv[16]; /* duration 4 + types 6 + delay 6: all three fit, so the advert cannot truncate */
         /* 0 = unstated = "listening, for anything", which is the whole truth for an always-on node.
          *
          * NO DELAY EITHER, and that is a decision rather than an omission: this node advertises when its
@@ -688,8 +708,8 @@ static inline bool iotdata_node_receive_append(const iotdata_node_t *const n, io
         it is not worth having without the holder half -- a stated delay is held until the next snoop
         rather than woken for, so it would cost a delivery instead of earning one. A node that wants
         to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
-        const size_t kvlen = iotdata_node_receive_build(kv, sizeof(kv), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
-        return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, kv, (uint8_t)kvlen) == IOTDATA_OK;
+        const size_t kvlen = iotdata_node_receive_build(n->_rxbuf, sizeof(n->_rxbuf), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
+        return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, n->_rxbuf, (uint8_t)kvlen) == IOTDATA_OK;
     }
     return false;
 }

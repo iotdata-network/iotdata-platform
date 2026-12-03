@@ -43,10 +43,6 @@
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 
-/* HOW A NODE SUPPLIES THE BUILDER. A function pointer rather than an iotdata_node_t, because the
-   relay and the gateway are LAYERS with their own node_state_t and never call
-   iotdata_node_attach() -- so a signature naming iotdata_node_t would have fitted the template's
-   sensors and nothing else. Same shape, and same reason, as the emit seam in console_report.h. */
 typedef int (*iotdata_node_subject_console_build_fn)(uint8_t subject, uint8_t *buf, size_t size);
 
 static iotdata_node_subject_console_build_fn _iotdata_node_subject_console_build = NULL;
@@ -73,19 +69,13 @@ static const struct {
     const char *verb;
     uint8_t subject;
 } iotdata_node_subject_console_verbs[] = {
-    { "recv", IOTDATA_NODE_TLV_RECEIVE },
-    { "vari", IOTDATA_NODE_TLV_VARIANT },
-    { "ctrl", IOTDATA_NODE_TLV_CONTROL },
-    { "diag", IOTDATA_NODE_TLV_DIAGNOSTICS },
-    { "cont", IOTDATA_NODE_TLV_CONTENT },
-    { "requ", IOTDATA_NODE_TLV_REQUEST },
+    { "recv", IOTDATA_NODE_TLV_RECEIVE }, { "vari", IOTDATA_NODE_TLV_VARIANT }, { "ctrl", IOTDATA_NODE_TLV_CONTROL }, { "diag", IOTDATA_NODE_TLV_DIAGNOSTICS }, { "cont", IOTDATA_NODE_TLV_CONTENT }, { "requ", IOTDATA_NODE_TLV_REQUEST },
 };
 
 static inline int _iotdata_node_subject_console_of(const char *const verb) {
-    if (verb)
-        for (size_t i = 0; i < sizeof iotdata_node_subject_console_verbs / sizeof iotdata_node_subject_console_verbs[0]; i++)
-            if (!strcmp(verb, iotdata_node_subject_console_verbs[i].verb))
-                return (int)iotdata_node_subject_console_verbs[i].subject;
+    for (size_t i = 0; verb && i < sizeof iotdata_node_subject_console_verbs / sizeof iotdata_node_subject_console_verbs[0]; i++)
+        if (!strcmp(verb, iotdata_node_subject_console_verbs[i].verb))
+            return (int)iotdata_node_subject_console_verbs[i].subject;
     return -1;
 }
 
@@ -122,16 +112,13 @@ static inline void _iotdata_node_subject_console_value(const iotdata_node_consol
     char line[IOTDATA_NODE_CONSOLE_SUBJECT_LINE];
     size_t n = 0;
 
-/* APPEND, BOUNDED, TRACKING THE LENGTH. snprintf_inline() in device/d_format.h returns a `char *`
-   for chaining, not a length, so it cannot drive a cursor -- the first draft of this file added a
-   POINTER to a size_t and the compiler was right to be the one that found it. */
-#define _SUBJECT_CAT(...)                                                 \
-    do {                                                                  \
+#define _SUBJECT_CAT(...) \
+    do { \
         const int r_ = snprintf(line + n, sizeof(line) - n, __VA_ARGS__); \
-        if (r_ > 0)                                                       \
-            n += (size_t)r_;                                              \
-        if (n >= sizeof(line))                                            \
-            n = sizeof(line) - 1u;                                        \
+        if (r_ > 0) \
+            n += (size_t)r_; \
+        if (n >= sizeof(line)) \
+            n = sizeof(line) - 1u; \
     } while (0)
 
     /* A KEY THIS BUILD CANNOT NAME IS SAID OUT LOUD rather than printed blank: the keydef table is
@@ -229,12 +216,7 @@ __attribute__((unused)) static void iotdata_node_subject_console(const iotdata_n
 /* ALL SIX AT ONCE, which is what a node that simply wants the full vocabulary writes. Comma-
    terminated so it drops into a table beside the app's own rows. */
 #define IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS \
-    IOTDATA_NODE_RECEIVE_CONSOLE_COMMAND,     \
-    IOTDATA_NODE_VARIANT_CONSOLE_COMMAND,     \
-    IOTDATA_NODE_CONTROL_CONSOLE_COMMAND,     \
-    IOTDATA_NODE_DIAGNOSTICS_CONSOLE_COMMAND, \
-    IOTDATA_NODE_CONTENT_CONSOLE_COMMAND,     \
-    IOTDATA_NODE_REQUEST_CONSOLE_COMMAND
+    IOTDATA_NODE_RECEIVE_CONSOLE_COMMAND, IOTDATA_NODE_VARIANT_CONSOLE_COMMAND, IOTDATA_NODE_CONTROL_CONSOLE_COMMAND, IOTDATA_NODE_DIAGNOSTICS_CONSOLE_COMMAND, IOTDATA_NODE_CONTENT_CONSOLE_COMMAND, IOTDATA_NODE_REQUEST_CONSOLE_COMMAND
 
 // ------------------------------------------------------------------------------------------------------------------------
 

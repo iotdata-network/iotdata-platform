@@ -41,6 +41,16 @@ TEST_VERSION_DEFS ?= -DIOTDATA_NODE_VERSION_APP='"testapp"' -DIOTDATA_NODE_VERSI
 test:
 	@mkdir -p $(TEST_DIR)
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_runtime.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_runtime -lm
+## THE WINDOW ITSELF, which an audit BY FUNCTION showed was the least-covered thing in the node:
+## window_end and receive_append had zero references anywhere. Chiefly it pins that RECEIVE has TWO
+## producers that deliberately disagree -- the advert means "now", the report means "when".
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_receive.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_receive -lm
+	@$(TEST_DIR)/test_node_receive
+## THE DELIVERY HALF OF RECEIVE. Only the four functions no suite anywhere reached -- the relay's
+## own test_node.c already exercises the flood, offers, topics and TTLs properly, which a first
+## audit missed by reading only this directory. Group 4 is finding 22's cost stated as arithmetic.
+	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_down.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_down -lm
+	@$(TEST_DIR)/test_node_down
 	@$(TEST_DIR)/test_node_runtime
 # VARIANT: its own suite since the key re-key (2026-12-03), because [flavour:3][variant:4] made 45
 # keys out of 2 and every old behaviour changed in a way that still DECODES -- the variant byte left

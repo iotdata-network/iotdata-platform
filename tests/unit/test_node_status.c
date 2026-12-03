@@ -649,6 +649,85 @@ static void test_null(void) {
 #endif
 }
 
+/* ---- 10. THE SIGN SWEEP: a signed key must be CLAIMED, or a reader sees 215 for -41 ------------
+ *
+ * THIS TRAP HAS SHIPPED TWICE. The keydef carries a key's WIDTH and never its SIGN, so a one-byte
+ * value that nobody claims falls through iotdata_node_status_decode_json() to the gateway's generic
+ * path, which renders it as the unsigned integer it travelled as: a -41 dBm link reaches an
+ * operator as 215. Two keys were fixed by hand on 2026-12-03 and the suite pinned those two BY
+ * NAME, which leaves the next one unguarded -- a hand-written list cannot know about a key that
+ * does not exist yet.
+ *
+ * SO THE GUARD IS NAME-BASED, and that is not a trick: this project's units discipline puts the
+ * unit in the key's own suffix precisely so a change breaks loudly, and the suffixes that can carry
+ * a negative are few. `_dbm` is a radio level, always negative in practice; `_c` is a temperature,
+ * negative every winter. Any key spelled that way MUST be claimed by its group.
+ *
+ * MEASURED FIRST, then asserted: a sweep of all 42 STATUS keys on 2026-12-03 found exactly two
+ * matching keys and both already claimed, so this holds today with no exemptions -- and the seven
+ * UNCLAIMED one-byte keys are all `*_count`/`*_objects` unsigned tallies, which the generic path
+ * renders correctly. That is why the guard is not simply "every one-byte key is claimed": that
+ * version would fail on seven correct keys and teach everyone to ignore it.
+ *
+ * WHAT IT CATCHES: `ambient_temperature_c` or `rssi_last_dbm` added to the encoder without a line
+ * in its group's decode_json. The failure is loud, names the key, and says what to do. A genuinely
+ * new signed SUFFIX still slips past -- so the list is named in the output, where a reader adding
+ * one can see it. */
+static void test_sign_sweep(void) {
+#if !defined(IOTDATA_NO_JSON)
+    printf("\n10. a signed key is claimed, so it cannot read as unsigned\n");
+    static const char *const signed_suffix[] = { "_dbm", "_c" };
+    unsigned swept = 0, signedish = 0;
+    for (unsigned k = 0; k < 256u; k++) {
+        const char *const nm = iotdata_node_tlv_key_name(IOTDATA_NODE_TLV_STATUS, (uint8_t)k);
+        if (!nm)
+            continue;
+        swept++;
+        bool is_signed = false;
+        for (size_t s = 0; s < sizeof(signed_suffix) / sizeof(signed_suffix[0]); s++) {
+            const size_t ln = strlen(nm), ls = strlen(signed_suffix[s]);
+            if (ln >= ls && strcmp(nm + (ln - ls), signed_suffix[s]) == 0)
+                is_signed = true;
+        }
+        if (!is_signed)
+            continue;
+        signedish++;
+        /* 0xD7 is -41: a plausible rssi, and the exact value that shipped as 215. */
+        uint8_t v = 0xD7;
+        cJSON *const o = cJSON_CreateObject();
+        const bool claimed = iotdata_node_status_decode_json(o, nm, (uint8_t)k, &v, 1);
+        CHECK(claimed, "a signed key is claimed by its group, so the generic unsigned path never sees it");
+        if (!claimed)
+            printf("     ^^ key 0x%02x '%s' is NOT claimed: add it to its group's decode_json, or a reader sees 215 for -41\n", k, nm);
+        else {
+            /* AND THE CLAIM IS NOT ENOUGH -- it has to render negative. A group could claim a key
+               and still add it unsigned, which is the same bug with an extra step. */
+            const cJSON *const member = cJSON_GetObjectItem(o, nm);
+            CHECK(member && cJSON_IsNumber(member) && member->valuedouble < 0, "and renders NEGATIVE, because claiming a key and then adding it unsigned is the same bug");
+            if (member && cJSON_IsNumber(member) && member->valuedouble >= 0)
+                printf("     ^^ key '%s' rendered %g for the byte 0xD7, which should read -41\n", nm, member->valuedouble);
+        }
+        cJSON_Delete(o);
+    }
+    CHECK(swept > 20u, "the sweep saw the whole STATUS key space, so it is actually looking at something");
+    CHECK(signedish > 0u, "and found at least one signed key -- a sweep that matches nothing passes for the wrong reason");
+    /* THE LIST IS PRINTED FROM THE ARRAY, not written out again beside it. The first version said
+       "(_dbm, _c)" in a literal while the array held the truth, and a negative test that added a
+       third suffix printed the old two -- the same two-tables-of-one-thing drift this file exists
+       to catch, in the file that catches it. */
+    char suffixes[64];
+    size_t sat = 0;
+    for (size_t s = 0; s < sizeof(signed_suffix) / sizeof(signed_suffix[0]); s++) {
+        const int r = snprintf(suffixes + sat, sizeof(suffixes) - sat, "%s%s", s ? ", " : "", signed_suffix[s]);
+        if (r > 0)
+            sat += (size_t)r;
+        if (sat >= sizeof(suffixes))
+            break;
+    }
+    printf("     %u key(s) swept, %u signed by suffix (%s) -- extend that list when a new signed unit appears\n", swept, signedish, suffixes);
+#endif
+}
+
 int main(void) {
     setbuf(stdout, NULL); /* so a crash in a NULL case still shows which assertion reached it */
     printf("iotdata_node_status: one report, however different the node\n\n");
@@ -663,6 +742,7 @@ int main(void) {
     test_keys();
     test_bounds();
     test_null();
+    test_sign_sweep();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

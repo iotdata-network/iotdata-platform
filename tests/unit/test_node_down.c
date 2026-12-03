@@ -1,0 +1,216 @@
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+//
+// iotdata_node_down.h -- the four functions nothing anywhere tested.
+//
+// WHY ONLY FOUR, AND HOW THAT WAS DECIDED. An audit by function over `iotdata-platform/tests/unit`
+// said this module had 31 functions and 2 references, which looked like the least-tested thing in
+// the node. **That audit had the wrong scope**: the relay's own suite (`relay/test/test_node.c`,
+// 771 checks) exercises most of it properly -- the flood, offer/window round trips, topics, TTLs,
+// told caps, station eviction, with a pool-leak check at the end. Re-running the audit across EVERY
+// suite is what produced the real list, and it is short:
+//
+//     iotdata_node_down_acted                0 everywhere
+//     iotdata_node_down_hash                 0 directly (exercised only through offer)
+//     iotdata_node_down_topic_of             0 everywhere
+//     iotdata_node_down_window_remaining_ms  0 everywhere
+//
+// The lesson is the audit's own: **a coverage audit is only as good as the set of suites it reads**,
+// and a confident "31 functions untested" would have had somebody rewrite tests that already exist.
+//
+// WHAT THESE FOUR HAVE IN COMMON: they are the arithmetic the table's decisions rest on, and each
+// has a failure mode that is silent. A zero hash would make every empty slot match. A topic
+// mis-derived is a bound quietly lost. A window mis-measured sends into a node that is not
+// listening, or holds back a frame that would have fitted -- which is exactly what finding 22 cost
+// for months, and group 4 is the unit-level statement of it.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <inttypes.h>
+
+#include "d_platform_linux.h"
+#include "d_common.h"
+#include "d_format.h"
+#include "d_module_filestore.h" /* iotdata_node_content.h names d_filestore_t */
+#include "iotdata_variant.h"
+#include "iotdata_node.h"
+#include "iotdata_node_stations.h"
+#include "iotdata_node_content.h"
+#include "d_module_buffers.h" /* the frame pool a held slot references */
+#include "iotdata_node_down.h"
+
+static int fails = 0;
+#define CHECK(c, m) \
+    do { \
+        if (!(c)) { \
+            printf("  FAIL: %s (line %d)\n", m, __LINE__); \
+            fails++; \
+        } \
+    } while (0)
+
+#define POOL_COUNT 8u
+#define POOL_STRIDE 264u
+BUFFER_POOL_DECLARE(t_pool, POOL_COUNT, POOL_STRIDE);
+
+/* ---- 1. THE HASH IS THE IDENTITY, and it must never be 0 ------------------------------------
+ *
+ * A down frame has no identity of its own -- its sequence is invariant -- so the hash of the whole
+ * frame IS the key, in the dup table, in the acted table, everywhere. Two properties carry all of
+ * that, and only one of them is obvious.
+ *
+ * THE NON-OBVIOUS ONE: `return h == 0u ? 1u : h`, with the comment "never 0, so an empty slot never
+ * matches". An empty acted/dup slot is zero-initialised, so a frame hashing to 0 would match every
+ * unused slot and be treated as already seen -- a command silently refused, once in 4 billion
+ * frames, un-debuggable. The guard is one `?:` and nothing tested it. */
+static void test_hash(void) {
+    printf("\n1. the frame's hash is its identity\n");
+    const uint8_t a[] = { 0x05, 0x7D, 0x00, 0x00, 0x40, 0x0A, 0x02, 0x01, 0x00 };
+    uint8_t b[sizeof(a)];
+    memcpy(b, a, sizeof(a));
+
+    CHECK(iotdata_node_down_hash(a, sizeof(a)) == iotdata_node_down_hash(b, sizeof(b)), "the same bytes hash the same, which is what makes a re-sent command a duplicate");
+    b[sizeof(b) - 1] ^= 0x01u;
+    CHECK(iotdata_node_down_hash(a, sizeof(a)) != iotdata_node_down_hash(b, sizeof(b)), "and ONE changed byte is a different down -- the whole content-addressed model rests on this");
+    CHECK(iotdata_node_down_hash(a, 4u) != iotdata_node_down_hash(a, 5u), "length is part of the identity too: a prefix is not the same frame");
+
+    /* THE ZERO GUARD, SEARCHED FOR rather than asserted on a hand-picked input, because no input
+       hashing to 0 is known -- the point is that IF one exists the guard catches it. FNV-1a over a
+       four-byte space is 4 billion inputs; a few hundred thousand is enough to show the guard is
+       reachable code and that nothing in the sweep slips through as 0. */
+    unsigned zeroes = 0;
+    uint8_t probe[4];
+    for (uint32_t i = 0; i < 400000u; i++) {
+        probe[0] = (uint8_t)i;
+        probe[1] = (uint8_t)(i >> 8);
+        probe[2] = (uint8_t)(i >> 16);
+        probe[3] = (uint8_t)(i >> 24);
+        if (iotdata_node_down_hash(probe, sizeof(probe)) == 0u)
+            zeroes++;
+    }
+    CHECK(zeroes == 0u, "no frame hashes to 0 across 400k inputs: a zero hash would match every EMPTY slot and refuse a real command as a duplicate");
+    CHECK(iotdata_node_down_hash((const uint8_t *)"", 0u) != 0u, "and a zero-length frame still hashes non-zero, rather than aliasing an empty slot");
+}
+
+/* ---- 2. `acted`: have I already DONE this? -------------------------------------------------
+ *
+ * A DIFFERENT QUESTION FROM THE DUP TABLE, and the gateway calls it on every down it sends. The dup
+ * table asks "have I SEEN this frame" to bound a flood; this asks "have I ACTED on it" so that a
+ * frame arriving twice by two paths is not acted on twice. Nothing tested it anywhere. */
+static void test_acted(void) {
+    printf("\n2. acted: a frame arriving twice is acted on once\n");
+    iotdata_node_down_acted_t acted;
+    memset(&acted, 0, sizeof(acted));
+    const uint8_t f1[] = { 0x0A, 0x02, 0x01, 0x00 };
+    const uint8_t f2[] = { 0x0A, 0x02, 0x02, 0x00 };
+
+    CHECK(!iotdata_node_down_acted(&acted, f1, sizeof(f1), 1000u), "the first sight of a frame is NOT a repeat -- so the caller acts");
+    CHECK(iotdata_node_down_acted(&acted, f1, sizeof(f1), 1100u), "the second sight IS, so the caller does not act twice");
+    CHECK(acted.stat_repeats == 1u, "and the repeat is counted, because a silent suppression nobody can see is indistinguishable from a lost frame");
+    CHECK(!iotdata_node_down_acted(&acted, f2, sizeof(f2), 1200u), "a DIFFERENT frame is not a repeat of the first, however close together they arrive");
+
+    /* THE WINDOW IS FINITE, and that is deliberate: this is a short memory against duplicate
+       ARRIVALS, not the day-long dup table. Past it, the same bytes are a new instruction. */
+    CHECK(!iotdata_node_down_acted(&acted, f1, sizeof(f1), 1000u + (uint32_t)IOTDATA_NODE_DOWN_ACTED_WINDOW_MS + 1u),
+          "past the acted window the same bytes are a NEW instruction: this is a guard against double delivery, not a day-long veto");
+
+    CHECK(!iotdata_node_down_acted(NULL, f1, sizeof(f1), 1u), "a NULL table answers 'not acted' rather than faulting -- the caller then acts, which is the safe direction");
+    CHECK(!iotdata_node_down_acted(&acted, NULL, 4u, 1u), "and so does a NULL frame");
+    CHECK(!iotdata_node_down_acted(&acted, f1, 0u, 1u), "and a zero-length one, which has no identity to remember");
+}
+
+/* ---- 3. `topic_of`: what a frame is a RE-STATEMENT of ---------------------------------------
+ *
+ * ONLY A CONTENT MANIFEST HAS A TOPIC. Everything else -- a command, a report -- is not a
+ * re-statement of anything, so it has none and the dedup keys on the frame hash alone. The gateway
+ * derives this in ONE place on purpose; its own comment says a caller that forgot would "silently
+ * lose the bound", and that is the shape of every failure here: a lost topic does not error, it
+ * just stops counting re-statements against a station's allowance. */
+static void test_topic_of(void) {
+    printf("\n3. topic_of: only a manifest is a re-statement of something\n");
+    const uint8_t anything[] = { 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+
+    CHECK(iotdata_node_down_topic_of((uint8_t)IOTDATA_NODE_TLV_CONTROL, anything, sizeof(anything)) == 0u, "a CONTROL frame has no topic: a command is not a re-statement of anything");
+    CHECK(iotdata_node_down_topic_of((uint8_t)IOTDATA_NODE_TLV_STATUS, anything, sizeof(anything)) == 0u, "nor a STATUS one");
+    CHECK(iotdata_node_down_topic_of((uint8_t)IOTDATA_NODE_TLV_CONTENT, NULL, 8u) == 0u, "a NULL value is refused rather than decoded");
+    CHECK(iotdata_node_down_topic_of((uint8_t)IOTDATA_NODE_TLV_CONTENT, anything, 0u) == 0u, "and so is an empty one");
+    /* NOT A MANIFEST, though it IS content: the kind byte decides, and a chunk or a request must
+       not be counted against a manifest allowance. */
+    CHECK(iotdata_node_down_topic_of((uint8_t)IOTDATA_NODE_TLV_CONTENT, anything, sizeof(anything)) == 0u, "and CONTENT that is not a MANIFEST has no topic either -- the kind byte decides, not the TLV type");
+}
+
+/* ---- 4. `window_remaining_ms`: THE ARITHMETIC FINDING 22 CORRUPTED ---------------------------
+ *
+ * HOW MUCH OF THE WINDOW IS LEFT -- the number that decides whether a held frame goes now, and the
+ * one the dead-stack advert destroyed for months. The sensor listened for 30 seconds; the gateway,
+ * reading an advert with no duration, applied IOTDATA_NODE_RECEIVE_WINDOW_S_DEFAULT -- **5** -- and
+ * held back every frame needing more airtime than that.
+ *
+ * SO THIS GROUP ASSERTS THE RELATIONSHIP THAT WAS BROKEN: what a station's advert SAYS is what the
+ * table BELIEVES. Read through the public accessor, with the window installed the way a real snoop
+ * installs it.
+ *
+ * AND THE FUTURE-WINDOW CASE, which is subtler than it looks: `window_at_ms` is when the window
+ * OPENS, so a stated delay puts it ahead of now, `now_ms - window_at_ms` UNDERFLOWS to an enormous
+ * unsigned, the `<` test fails and the answer is 0 -- "nothing available yet", so the frame is
+ * HELD. The whole delayed-window behaviour rides on an unsigned underflow being the right answer. */
+static void test_window_remaining(void) {
+    printf("\n4. window_remaining_ms: what the advert says is what the table believes\n");
+    iotdata_node_down_t ds;
+    BUFFER_POOL_INIT(t_pool, POOL_COUNT, POOL_STRIDE, 0);
+    iotdata_node_down_init(&ds, &t_pool);
+    iotdata_node_down_set_scan_ms(&ds, 0);
+
+    const uint16_t station = 0x57Du;
+    size_t out = 0;
+
+    /* A STATION NOBODY HAS HEARD FROM has no window, and 0 means "do not send". */
+    CHECK(iotdata_node_down_station_window_ms(&ds, station) == 0u, "a station never heard from has no window, so nothing is sent to it speculatively");
+
+    /* AN ADVERT STATING 30 SECONDS -- what a bench sensor actually says, now that it can. */
+    iotdata_node_receive_t rx;
+    memset(&rx, 0, sizeof(rx));
+    rx.has_duration = true;
+    rx.duration_s = 30u;
+    (void)iotdata_node_down_window(&ds, station, &rx, 0u, 10000u, &out);
+    CHECK(iotdata_node_down_station_window_ms(&ds, station) == 30000u, "a stated 30s window is believed as 30000ms -- the advert is the ONLY source for this number");
+
+    /* AND AN ADVERT STATING NOTHING falls back to the compiled default, which is the finding-22
+       path: identical on the air to a healthy node, and six times too short on this bench. */
+    const uint16_t other = 0x153u;
+    iotdata_node_receive_t silent;
+    memset(&silent, 0, sizeof(silent));
+    (void)iotdata_node_down_window(&ds, other, &silent, 0u, 10000u, &out);
+    const uint32_t assumed_ms = iotdata_node_down_station_window_ms(&ds, other);
+    CHECK(assumed_ms == (uint32_t)IOTDATA_NODE_RECEIVE_WINDOW_S_DEFAULT * 1000u, "an advert stating NO duration is believed as the compiled default, not as the station's real window");
+    CHECK(assumed_ms != 30000u, "which is NOT what a bench sensor's window is -- this is finding 22's cost, stated as arithmetic: a corrupted advert is indistinguishable from a node that chose to say nothing");
+    printf("     a silent advert buys %ums of believed window where the node offers 30000ms\n", assumed_ms);
+
+    /* A WINDOW IN THE FUTURE holds rather than sends, by unsigned underflow. */
+    const uint16_t later = 0x0F1u;
+    iotdata_node_receive_t delayed;
+    memset(&delayed, 0, sizeof(delayed));
+    delayed.has_duration = true;
+    delayed.duration_s = 30u;
+    delayed.has_delay = true;
+    delayed.delay_s = 60u;
+    (void)iotdata_node_down_window(&ds, later, &delayed, 0u, 10000u, &out);
+    CHECK(iotdata_node_down_station_window_ms(&ds, later) == 30000u, "a delayed window is still a 30s window once it opens");
+    CHECK(iotdata_node_down_window(&ds, later, &delayed, 0u, 10000u, &out) == BUFFER_NONE, "but nothing is handed out while it is still in the FUTURE: the frame is held for a node that is not listening yet");
+
+    (void)iotdata_node_down_clear(&ds);
+}
+
+int main(void) {
+    setbuf(stdout, NULL);
+    printf("iotdata_node_down: the arithmetic the table's decisions rest on\n");
+    test_hash();
+    test_acted();
+    test_topic_of();
+    test_window_remaining();
+    printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
+    return fails ? 1 : 0;
+}
