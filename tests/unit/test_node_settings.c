@@ -359,6 +359,141 @@ static void test_wire_form(void) {
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------------------------- */
+
+/* PINNING, added 2026-12-03, and NOTHING HAD EVER TESTED IT -- eleven functions of this module had
+ * no unit coverage at all and this family was all of them: pin, is_pinned, key_pin,
+ * key_is_pinned, pin_report, report_is_pinned, plus freeze, touch and the saver seam.
+ *
+ * WHAT A PIN IS FOR: a value given on the COMMAND LINE outranks a stored one, and must also outrank
+ * one that arrives OFF THE AIR. The pins are consulted in exactly two places inside apply() -- the
+ * station scalar and the per-subject report rules -- and those two branches are the whole mechanism.
+ * Which makes the untested case a nasty one: an unpinned build is indistinguishable from a working
+ * pin until somebody else's settings frame lands and silently moves this node's station. There is
+ * no error, no log and no failure; the node simply answers to a different address from then on.
+ *
+ * THE PINS ARE FILE-STATIC AND THERE IS NO UNPIN, which is deliberate (a pin is an argv fact, fixed
+ * for the life of the process) and is also a hazard for a test suite: once a group pins something,
+ * every later group in the same binary inherits it. So this group runs LAST of the behavioural ones
+ * and the final checks assert the leak surface explicitly, rather than leaving the next author to
+ * discover it through a failure somewhere unrelated. */
+static void test_pinning(void) {
+    printf("\na pinned value outranks a stored one AND one off the air, which is the only reason pins exist\n");
+    fresh();
+
+    uint8_t buf[128];
+    iotdata_kvr_t kv;
+
+    /* --- nothing is pinned to begin with, which is the precondition every assertion below needs - */
+    CHECK(!iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION), "a fresh process pins no station");
+    CHECK(!iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_WINDOW), "nor the window");
+    CHECK(!iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_STATUS), "nor any subject's schedule");
+
+    /* --- A STATION OFF THE AIR IS ADOPTED WHILE UNPINNED, which is the half that proves the next
+           assertion is about the PIN and not about the frame being malformed ------------------- */
+    {
+        iotdata_node_settings_t other;
+        iotdata_node_settings_defaults(&other, (uint16_t)(STATION + 1u));
+        iotdata_kvr_init(&kv, buf, sizeof(buf));
+        const int wlen = iotdata_node_settings_encode(&other, &kv, NULL, 0u);
+        CHECK(wlen > 0, "a neighbour's settings encode");
+        CHECK(iotdata_node_settings_apply(&s, buf, (size_t)wlen), "and apply");
+        CHECK(iotdata_node_settings_station(&s) == (uint16_t)(STATION + 1u), "an UNPINNED station is taken from the air -- so the air really can move it");
+    }
+
+    /* --- AND A PINNED ONE IS NOT. Same frame, same encoder, one bit different in this process. - */
+    {
+        iotdata_node_settings_defaults(&s, STATION);
+        (void)iotdata_node_settings_dirty_take();
+        iotdata_node_settings_pin(IOTDATA_NODE_SETTINGS_PIN_STATION);
+        CHECK(iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION), "the station is pinned now");
+
+        iotdata_node_settings_t other;
+        iotdata_node_settings_defaults(&other, (uint16_t)(STATION + 7u));
+        iotdata_kvr_init(&kv, buf, sizeof(buf));
+        const int wlen = iotdata_node_settings_encode(&other, &kv, NULL, 0u);
+        /* APPLY() RETURNS "DID ANYTHING CHANGE", NOT "WAS THE FRAME GOOD" -- worth pinning, because
+           the first draft of this group assumed the latter and read the refusal as a parse failure.
+           A frame whose every value is pinned therefore returns FALSE, and that is correct: nothing
+           moved. A caller that treats false as "malformed" would log a fault for a working pin. */
+        CHECK(wlen > 0, "a frame carrying a DIFFERENT station encodes");
+        CHECK(!iotdata_node_settings_apply(&s, buf, (size_t)wlen), "and apply() answers FALSE -- which means NOTHING CHANGED, not that the frame was bad");
+        CHECK(iotdata_node_settings_station(&s) == STATION, "because the station does NOT move: the pin outranks the air, which is the whole mechanism");
+        /* AND IT IS NOT REPORTED AS A CHANGE EITHER -- a refused write that marks the subject dirty
+           would send a report announcing a value that did not change. Subject 31 is the station's. */
+        CHECK((iotdata_node_settings_dirty_take() & ((uint32_t)1u << 31)) == 0, "and nothing is marked dirty, so no report goes out claiming a move that did not happen");
+    }
+
+    /* --- THE SAME TWO HALVES FOR A SUBJECT'S SCHEDULE, which is the other consulted branch ----- */
+    {
+        iotdata_node_settings_defaults(&s, STATION);
+        (void)iotdata_node_settings_dirty_take();
+
+        iotdata_node_settings_t other;
+        iotdata_node_settings_defaults(&other, STATION);
+        /* SEVEN MINUTES: the rule carries period_m and the accessor answers in seconds, which is
+           the units discipline this project runs on -- the suffix is the unit. */
+        const iotdata_node_settings_rule_t r = { .trigger = IOTDATA_NODE_TRIGGER_ON_PERIOD, .period_m = 7u };
+        CHECK(iotdata_node_settings_rules_set(&other, IOTDATA_NODE_TLV_STATUS, &r, 1u), "a neighbour carries a seven-minute STATUS rule");
+        iotdata_kvr_init(&kv, buf, sizeof(buf));
+        const int wlen = iotdata_node_settings_encode(&other, &kv, NULL, 0u);
+        CHECK(wlen > 0, "which encodes");
+
+        /* unpinned: adopted */
+        CHECK(iotdata_node_settings_apply(&s, buf, (size_t)wlen), "and applies");
+        CHECK(iotdata_node_settings_period_s(&s, IOTDATA_NODE_TLV_STATUS) == 420u, "an UNPINNED schedule is taken from the air");
+
+        /* pinned: refused, and the ORIGINAL rule is still there rather than cleared */
+        iotdata_node_settings_defaults(&s, STATION);
+        (void)iotdata_node_settings_dirty_take();
+        const uint32_t before = iotdata_node_settings_period_s(&s, IOTDATA_NODE_TLV_STATUS);
+        iotdata_node_settings_pin_report(IOTDATA_NODE_TLV_STATUS);
+        CHECK(iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_STATUS), "STATUS's schedule is pinned now");
+        CHECK(!iotdata_node_settings_apply(&s, buf, (size_t)wlen), "the same frame now reports nothing changed");
+        CHECK(iotdata_node_settings_period_s(&s, IOTDATA_NODE_TLV_STATUS) == before, "because STATUS's schedule does NOT move");
+        /* THE PIN IS PER SUBJECT, so a neighbour of the pinned one must still be reachable --
+           otherwise one pin would freeze the whole schedule and nobody would notice until a rule
+           they meant to change refused to. */
+        CHECK(!iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_VERSION), "while VERSION's is untouched: the pin is PER SUBJECT, not a global freeze");
+    }
+
+    /* --- THE KEY-LEVEL VIEW of the same two masks, which is what the console and argv bridge use.
+           It indexes scalars below SCALAR_COUNT and subjects above, so the boundary is the bug
+           worth pinning: an off-by-one here reads a schedule pin as a station pin. ------------- */
+    {
+        CHECK(iotdata_node_settings_key_is_pinned(0), "key 0 is the station scalar, and it reads as pinned because this group pinned it");
+        bool any_subject_pinned = false;
+        for (int i = IOTDATA_NODE_SETTINGS_SCALAR_COUNT; i < IOTDATA_NODE_SETTINGS_KEY_COUNT; i++)
+            if (iotdata_node_settings_key_is_pinned(i))
+                any_subject_pinned = true;
+        CHECK(any_subject_pinned, "and a key ABOVE the scalar count reads the per-subject mask, so the two halves of the index are wired to the two different masks");
+        CHECK(!iotdata_node_settings_key_is_pinned(IOTDATA_NODE_SETTINGS_KEY_COUNT + 5), "while a key past the end is not pinned rather than reading off the end of either");
+        CHECK(!iotdata_node_settings_key_is_pinned(-1), "and nor is a negative index");
+    }
+
+    /* --- FREEZE: the restore-to image, which is the only way anything can say what a default WAS.
+           Asserted through the one observable it has -- a defaulted block coming back to the frozen
+           value rather than to the compile-time one. ------------------------------------------- */
+    {
+        iotdata_node_settings_t snap;
+        iotdata_node_settings_defaults(&snap, (uint16_t)(STATION + 11u));
+        iotdata_node_settings_freeze(&snap);
+        /* READ DIRECTLY, because the snapshot has no accessor: it is the file-static the state layer
+           is handed as a block's `defaults`, so this is the same memory a reset restores from. */
+        CHECK(_iotdata_node_settings_default.station == (uint16_t)(STATION + 11u), "freeze() publishes the snapshot as THE default, which is what a reset restores to");
+        iotdata_node_settings_defaults(&snap, STATION);
+        iotdata_node_settings_freeze(&snap);
+        CHECK(_iotdata_node_settings_default.station == STATION, "and freezing again replaces it, so the image tracks the build rather than the first caller");
+    }
+
+    /* --- THE LEAK SURFACE, SAID OUT LOUD. There is no unpin, so these two facts are true for the
+           rest of this binary. Asserted rather than commented, because the next author to add a
+           group that applies a station off the air will otherwise watch it refuse for no visible
+           reason -- the pin was set in a group they never read. ---------------------------------- */
+    CHECK(iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION), "THE STATION PIN IS STILL SET and cannot be cleared: any later group in this binary inherits it");
+    CHECK(iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_STATUS), "and so is STATUS's schedule pin -- which is why this group runs last");
+}
+
 static void test_keys(void) {
     printf("\nthe key vocabulary: one namespace, one key per subject, every name round-tripping\n");
     fresh();
@@ -604,6 +739,10 @@ int main(void) {
     test_keys();
     test_persistence();
     test_boundaries();
+    /* LAST OF THE BEHAVIOURAL GROUPS, and deliberately: pinning is file-static with no unpin, so a
+       group that pins leaves it pinned for every group after it in this binary. The group's own
+       final checks assert that leak rather than hiding it. */
+    test_pinning();
     test_null();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

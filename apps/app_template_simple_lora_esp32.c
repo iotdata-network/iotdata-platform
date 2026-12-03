@@ -344,6 +344,54 @@ extern const app_descr_t *app_spec;
 #define CONSOLE_DRAIN_MS 100 /* let the console flush before deep sleep    */
 #endif
 #endif
+/* THE TWO COMMANDS THE CONTRACT ABOVE PROMISES, SUPPLIED BY THIS TEMPLATE (2026-12-03).
+ *
+ * The app-descriptor comment says a node with nothing of its own to offer "still gets `help`,
+ * `vers`, `stat`, `conf` and `sett`". IT DID NOT. `conf` and `sett` are not platform built-ins --
+ * iotdata_node_console.h registers four (`vers`, `stat`, `logl`, `boot`) plus `help` -- they are
+ * per-app macros, and a template-built sensor passes NO app table at all. So a freshly flashed
+ * sensor came up with a working console that could report its version and nothing else, which is
+ * the same unserviceable node the console work was meant to end, one layer further in.
+ *
+ * MEASURED, NOT REASONED: `esp32-tool command -r vers` answered in full while `sett` replied
+ * `unknown command 'sett'`.
+ *
+ * SUPPLIED HERE RATHER THAN ASKED OF EACH APP, because asking is what failed: this template is
+ * already the thing that calls both attach functions, so attaching a console whose verb nobody
+ * registered was attaching to nothing. An app's own commands come after, so an app may not quietly
+ * shadow `sett` -- iotdata_node_console_init() reports a duplicate, and the FIRST wins. */
+#ifndef IAPP_CONSOLE_MAX
+#define IAPP_CONSOLE_MAX 16
+#endif
+static iotdata_node_console_t _iapp_console[IAPP_CONSOLE_MAX];
+static size_t _iapp_console_count = 0;
+
+/* THE BUILDER THE SUBJECT VERBS READ THROUGH -- the same iotdata_node_build() a request off the air
+   reaches, so `vari` at the console and `vari` over the radio cannot answer differently. No
+   selection is passed because no verb takes one; see iotdata_node_console_subject.h. */
+static int _iapp_console_subject_build(const uint8_t subject, uint8_t *const buf, const size_t size) {
+    return iotdata_node_build(&_iapp_operating.node, subject, buf, size, NULL, 0, NULL);
+}
+
+static void _iapp_console_build(const iotdata_node_console_t *const app, const size_t app_count) {
+    static const iotdata_node_console_t platform[] = {
+        IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND,
+        IOTDATA_NODE_CONFIG_CONSOLE_COMMAND,
+        IOTDATA_NODE_REPORT_CONSOLE_COMMAND,
+        IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS,
+    };
+    _iapp_console_count = 0;
+    for (size_t i = 0; i < sizeof platform / sizeof platform[0] && _iapp_console_count < IAPP_CONSOLE_MAX; i++)
+        _iapp_console[_iapp_console_count++] = platform[i];
+    for (size_t i = 0; app != NULL && i < app_count; i++) {
+        if (_iapp_console_count >= IAPP_CONSOLE_MAX) {
+            ESP_LOGE(__tag_iapp, "console: %u app command(s) DROPPED -- raise IAPP_CONSOLE_MAX", (unsigned)(app_count - i));
+            break;
+        }
+        _iapp_console[_iapp_console_count++] = app[i];
+    }
+}
+
 /* WHETHER THE CONSOLE COMES UP AT ALL, and the only concession a battery gets (2026-11-26).
  *
  * THE CONSOLE IS MANDATORY ON THE NODE PLATFORM NOW. It used to be each application's business, and
@@ -670,8 +718,10 @@ static bool iapp_init(iapp_state_t *const as) {
     if (as->running->console_up) {
         iotdata_node_settings_console_attach(&as->running->node_settings, &as->running->node);
         iotdata_node_config_console_attach(&as->running->datastore);
-        iotdata_node_console_init(ad->console, ad->console_count);
-        ESP_LOGI(__tag_iapp, "console: ready (try `help`), %u config entries", (unsigned)IOTDATA_NODE_CFG_COUNT);
+        iotdata_node_subject_console_attach(_iapp_console_subject_build);
+        _iapp_console_build(ad->console, ad->console_count);
+        iotdata_node_console_init(_iapp_console, _iapp_console_count);
+        ESP_LOGI(__tag_iapp, "console: ready (try `help`), %u command(s), %u config entries", (unsigned)_iapp_console_count, (unsigned)IOTDATA_NODE_CFG_COUNT);
         /* AND POLL IT NOW, for IOTDATA_CONSOLE_STARTUP_MS -- see the note on that define. Nothing
            is special-cased here: this is the same iotdata_node_console_tick() the awake loop calls,
            run early because early is when anybody is listening. A line that arrives is dispatched

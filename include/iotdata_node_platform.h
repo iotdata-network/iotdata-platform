@@ -35,6 +35,7 @@
 // console
 #include "iotdata_node_console.h"
 #include "iotdata_node_console_report.h"
+#include "iotdata_node_console_subject.h"
 #include "iotdata_node_console_settings.h"
 #include "iotdata_node_console_diagnostics.h"
 #include "iotdata_node_console_content.h"

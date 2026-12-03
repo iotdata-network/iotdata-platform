@@ -166,6 +166,11 @@ test:
 	@$(TEST_DIR)/test_node_stations
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_console.c -o $(TEST_DIR)/test_node_console -lm
 	@$(TEST_DIR)/test_node_console
+## ONE CONSOLE VERB PER NODE TLV, and group 1 is a DRIFT GUARD: add a subject to the protocol and
+## this suite fails until the subject has a console door. That is the guarantee Matt asked for
+## (2026-12-03) expressed as a test rather than a comment.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_console_subject.c -o $(TEST_DIR)/test_node_console_subject -lm
+	@$(TEST_DIR)/test_node_console_subject
 	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON test_node_control.c -o $(TEST_DIR)/test_node_control -lm -lcjson
 	@$(TEST_DIR)/test_node_control
 	@$(TEST_CC) $(TEST_CFLAGS) test_format.c -o $(TEST_DIR)/test_format

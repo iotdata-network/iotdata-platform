@@ -523,6 +523,75 @@ static void test_report(void) {
     CHECK(iotdata_node_request_encode(&kv, (const uint8_t[]){ 0x7F }, 1) == 0, "as is a subject number nothing has claimed");
 }
 
+/* REQUEST'S OWN EDGES, added 2026-12-03. The group above proves the inventory's SHAPE and the
+   selection's narrowing; these are the three questions it does not ask, plus the one that checks
+   the inventory is telling the truth.
+ *
+ * WHY THE LAST ONE MATTERS MOST: an inventory is a PROMISE. `requ` says "these are the subjects you
+ * may ask me for", and nothing anywhere asserted that asking one actually yields anything -- the
+ * promise and the keeping of it are produced by different code. A subject advertised but
+ * unbuildable is the worst shape in the protocol, because a manager has no way to tell it from a
+ * lost frame: it asks, nothing comes back, and the node insisted it would answer. */
+static void test_request_edges(void) {
+    printf("\nREQUEST's edges: a NULL encoder, a repeated subject, order, and whether the inventory tells the truth\n");
+    uint8_t buf[256];
+    iotdata_kvr_t kv;
+    size_t cur;
+    uint8_t key, vlen;
+    const uint8_t *val;
+
+    /* A NULL ENCODER IS A REFUSAL, not a crash. The group above passes a NULL SELECTION, which is a
+       legitimate caller meaning "everything"; the encoder itself is a different argument. */
+    CHECK(iotdata_node_request_encode(NULL, NULL, 0) == -1, "a NULL encoder refuses");
+    CHECK(iotdata_node_request_encode(NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == -1, "and refuses with a selection too, rather than reading it first");
+
+    /* A SUBJECT NAMED TWICE IS STILL ONE ENTRY. A selection is a SET, so `requ version version` and
+       `requ version` are the same question -- and the inventory group already asserts no key
+       repeats, which a duplicated selection must not be able to break. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    const int twice = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_VERSION }, 2);
+    CHECK(twice == 2, "a subject named twice is ONE entry: a selection is a set, not a multiset");
+    unsigned n = 0;
+    cur = 0;
+    while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen))
+        n++;
+    CHECK(n == 1, "so a reader never sees the same subject twice, whatever was asked");
+
+    /* AND ORDER DOES NOT CHANGE THE ANSWER, which VERSION's key axis asserts and this one did not */
+    uint8_t fwd[64], rev[64];
+    iotdata_kvr_init(&kv, fwd, sizeof(fwd));
+    const int lf = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_STATUS }, 2);
+    const size_t lenf = kv.len;
+    iotdata_kvr_init(&kv, rev, sizeof(rev));
+    const int lr = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TLV_VERSION }, 2);
+    CHECK(lf == lr && lf == 4, "two subjects are four bytes whichever order they were named in");
+    CHECK(lenf == kv.len && memcmp(fwd, rev, lenf) == 0, "and the BYTES are identical: the report is in the node's order, not the asker's");
+
+    /* THE INVENTORY TELLS THE TRUTH: every subject it advertises resolves to a name, and asking for
+       that one subject alone comes back as exactly that one entry. The second half is the promise
+       being kept -- advertised AND individually askable, which is what a manager walks. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_request_encode(&kv, NULL, 0) > 0, "the whole inventory encodes");
+    uint8_t subjects[16];
+    uint8_t count = 0;
+    cur = 0;
+    while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && count < (uint8_t)sizeof(subjects))
+        subjects[count++] = key;
+    CHECK(count == 10, "ten advertised subjects, as the shape group counts them");
+    unsigned named = 0, askable = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        if (iotdata_node_tlv_name(subjects[i]) != NULL)
+            named++;
+        uint8_t one[8];
+        iotdata_kvr_t k1;
+        iotdata_kvr_init(&k1, one, sizeof(one));
+        if (iotdata_node_request_encode(&k1, &subjects[i], 1) == 2 && k1.len >= 1 && one[0] == subjects[i])
+            askable++;
+    }
+    CHECK(named == count, "every advertised subject has a NAME a manager can type -- an unnameable subject is unaskable in practice");
+    CHECK(askable == count, "and every one of them, asked for ALONE, comes back as exactly itself: the inventory's promise, kept");
+}
+
 /* WHAT A QUALIFIED REQUEST PUTS ON THE AIR. `[ VERSION ][ SERIAL ]` is the shape iotdata_node.h
    has documented since the CONTROL keys were written, and until 2026-11-26 no medium could build
    it and no node could read it. The bytes are asserted literally because that sentence in the
@@ -716,6 +785,7 @@ int main(void) {
     test_content_request_bytes();
     test_version_request_bytes();
     test_report();
+    test_request_edges();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }
