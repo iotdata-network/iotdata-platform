@@ -86,6 +86,13 @@ static inline time_t hw_clock(void) {
    with nothing to see in the build. */
 #if defined(CONFIG_ESP_BROWNOUT_DET) && defined(CONFIG_ESP_BROWNOUT_DET_LVL)
 #define D_PLATFORM_SUPPLY_FLOOR_LVL CONFIG_ESP_BROWNOUT_DET_LVL
+
+/* THIS PLATFORM CAN BE TOLD TO RUN SOMETHING ON THE WAY OUT. esp_restart() invokes the handlers
+   registered with esp_register_shutdown_handler(), so anything holding data that has not reached
+   storage can persist it on EVERY commanded restart path at once -- the console's `boot`, a node
+   CONTROL reboot, an OTA's restart -- rather than each of those paths having to remember.
+   It is NOT a panic or watchdog hook: nothing runs on those, by design. */
+#define D_PLATFORM_HAS_SHUTDOWN_HOOK 1
 #endif
 
 // ------------------------------------------------------------------------------------------------------------------------

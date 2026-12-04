@@ -52,7 +52,7 @@ static int fails = 0;
         } \
     } while (0)
 
-#define POOL_COUNT 8u
+#define POOL_COUNT  8u
 #define POOL_STRIDE 264u
 BUFFER_POOL_DECLARE(t_pool, POOL_COUNT, POOL_STRIDE);
 
@@ -204,6 +204,39 @@ static void test_window_remaining(void) {
     (void)iotdata_node_down_clear(&ds);
 }
 
+/* ---- 5. THE VERDICT AND ITS NAME, which are two tables that must agree -----------------------
+ *
+ * `iotdata_node_down_ev_name()` had zero assertions anywhere (doc/node.md finding 29), and it is
+ * half of a pair: `down_transmit()` decides what happens to the frame and `ev_name()` decides what
+ * the log line says happened. STATUS's signed-key trap in its purest form -- two tables over one
+ * enum with nothing making them agree -- and this is the sweep that makes them.
+ *
+ * THE INVARIANT IS ONE SENTENCE: DUP is the only verdict that does not transmit, and it is the only
+ * one named "duplicate". Both halves default to the DUP case, so a value added to the enum without
+ * a case here comes out as a duplicate that is silently not sent -- which is the direction that
+ * loses an operator's command, and the one worth failing a suite over.
+ *
+ * The misreading this pins is finding 11's, and it cost an hour: `down -> F1B (10 bytes, duplicate,
+ * control)` in the gateway's log was read as "not sent", when the gateway transmits regardless
+ * (finding 25). A log label describes what one layer DID with a frame, not what became of it. */
+static void test_ev_names(void) {
+    printf("\n5. the verdict and the word for it\n");
+    const iotdata_node_down_ev_t all[] = { IOTDATA_NODE_DOWN_DUP, IOTDATA_NODE_DOWN_STORED, IOTDATA_NODE_DOWN_TRACKED };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        const char *const nm = iotdata_node_down_ev_name(all[i]);
+        CHECK(nm != NULL && *nm != '\0', "every verdict has a word for it");
+        /* the pair agrees: exactly the non-DUP verdicts transmit, and exactly DUP is "duplicate" */
+        CHECK(iotdata_node_down_transmit(all[i]) == (all[i] != IOTDATA_NODE_DOWN_DUP), "and only DUP does not go on the air -- that silence is what bounds the flood");
+        CHECK((strcmp(nm, "duplicate") == 0) == (all[i] == IOTDATA_NODE_DOWN_DUP), "and only DUP is called a duplicate: the name and the verdict cannot disagree");
+    }
+    CHECK(strcmp(iotdata_node_down_ev_name(IOTDATA_NODE_DOWN_STORED), "stored") == 0, "STORED says stored -- held for a window we expect to see");
+    CHECK(strcmp(iotdata_node_down_ev_name(IOTDATA_NODE_DOWN_TRACKED), "tracked") == 0, "TRACKED says tracked -- remembered, not held");
+    /* AND A VALUE FROM OUTSIDE THE ENUM falls to DUP, which is the safe-looking direction and so
+       the one a reader must be able to tell apart: it is named, not blank, so a log line never
+       goes silent on a verdict nobody taught this table about. */
+    CHECK(strcmp(iotdata_node_down_ev_name((iotdata_node_down_ev_t)99), "duplicate") == 0, "an unknown verdict reads as a duplicate -- loud and wrong beats silent");
+}
+
 int main(void) {
     setbuf(stdout, NULL);
     printf("iotdata_node_down: the arithmetic the table's decisions rest on\n");
@@ -211,6 +244,7 @@ int main(void) {
     test_acted();
     test_topic_of();
     test_window_remaining();
+    test_ev_names();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

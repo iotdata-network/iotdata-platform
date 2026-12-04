@@ -125,6 +125,29 @@ static inline bool iotdata_node_partial_of(const iotdata_decoder_t *const dec, c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* ZERO IS THE ONLY VALID STARTING STATE, AND SAYING SO IS THE POINT OF THESE TWO.
+ *
+ * begin() below READS `cursor` and `index` to tell a fresh report from a resumed one, so a partial
+ * that has never been written to is undefined behaviour rather than a fresh report -- the name
+ * `begin` implies an initialiser and it is not one. Every node in the tree keeps its partial in
+ * static storage (`st->paged` on the relay, the operating struct on a sensor), which the language
+ * zeroes, so this has never fired in production; it cost the first run of the DIAGNOSTICS paging
+ * test, which declared one as a local, and the next caller to do that would pay the same price.
+ * doc/node.md finding 39.
+ *
+ * TWO SPELLINGS BECAUSE THERE ARE TWO PLACES A PARTIAL IS BORN: a declaration takes the macro, and
+ * a struct member somebody already has a pointer to takes the function. */
+#define IOTDATA_NODE_PARTIAL_INIT \
+    { 0 }
+
+static inline void iotdata_node_partial_init(iotdata_node_partial_t *const p) {
+    if (p)
+        *p = (iotdata_node_partial_t)IOTDATA_NODE_PARTIAL_INIT;
+}
+
+/* REQUIRES AN INITIALISED PARTIAL -- see above. `cursor` and `index` both zero is what "this is a
+   fresh report rather than the next chunk of one" means, so a caller that has not written them has
+   not said anything: use IOTDATA_NODE_PARTIAL_INIT on a declaration, or static storage. */
 static inline void iotdata_node_partial_begin(iotdata_node_partial_t *const p, const uint16_t fallback_id) {
     if (p) {
         if (p->cursor == 0 && p->index == 0)

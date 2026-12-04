@@ -304,10 +304,24 @@ __attribute__((unused)) static iotdata_node_settings_t _iotdata_node_settings_de
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_SETTINGS_PIN_STATION  0x01u
-#define IOTDATA_NODE_SETTINGS_PIN_WINDOW   0x02u
-#define IOTDATA_NODE_SETTINGS_PIN_INTERVAL 0x04u
-#define IOTDATA_NODE_SETTINGS_PIN_OFFSET   0x08u
+/* THE DIAGNOSTICS SEAM -- no-opped here, defined by iotdata_node_diagnostics_node.h when an app
+   includes that BEFORE this header. See it for why this is a macro and not a function pointer. */
+#ifndef IOTDATA_NODE_DIAG_SETTINGS
+#define IOTDATA_NODE_DIAG_SETTINGS(...) ((void)0)
+#define _IOTDATA_NODE_DIAG_DEFAULTED    1
+#endif
+
+/* ONE SCALAR, ONE PIN BIT, and the assert below is what keeps that true.
+ *
+ * PIN_WINDOW (0x02), PIN_INTERVAL (0x04) and PIN_OFFSET (0x08) were deleted 2026-12-04: version 4
+ * of the block (see its own note above) turned the report table into a list of RULES and `window`,
+ * `interval` and `offset` left for RECEIVE's own rule -- the scalars went and their pin bits
+ * stayed. Nothing set them and nothing consulted them: settings_apply() handles STATION and REPORT
+ * and asks is_pinned() about PIN_STATION alone, so a caller who wrote settings_pin(PIN_WINDOW) and
+ * believed the window was now immutable had protected nothing. The window is
+ * rule_of(RECEIVE, ON_PERIOD)->scope, and what protects it is pin_report(TLV_RECEIVE).
+ * doc/node.md finding 30; the general form is finding 11's -- a guard behind a flag nobody sets. */
+#define IOTDATA_NODE_SETTINGS_PIN_STATION 0x01u
 
 __attribute__((unused)) static uint8_t _iotdata_node_settings_pin;
 __attribute__((unused)) static uint32_t _iotdata_node_settings_pin_report; /* bit N = subject N's schedule */
@@ -641,8 +655,23 @@ static inline bool iotdata_node_settings_apply(iotdata_node_settings_t *const s,
             case IOTDATA_NODE_SETTINGS_STATION:
                 if (vlen == 2) {
                     const uint16_t want = iotdata_node_settings_get_u16(val, 0);
-                    if (want != s->station && want && want < IOTDATA_STATION_MAX && !iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION))
-                        s->station = want, changed = true, _iotdata_node_settings_touch(31u);
+                    if (want != s->station && want && want < IOTDATA_STATION_MAX && !iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION)) {
+                        s->station = want;
+                        changed = true;
+                        _iotdata_node_settings_touch(31u);
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_APPLY, 0, 0, want, IOTDATA_NODE_BB_ND_OK);
+                    }
+                    /* AND THE THREE WAYS IT CAN NOT HAPPEN, which outside this record are
+                       indistinguishable from each other and from a frame that never arrived: it was
+                       already our station, it was out of range, or a pin refused it. The last of
+                       those is the one that silently moves a node's identity when it is MISSING
+                       (see §1.9's pinning group), so it is worth being able to see working. */
+                    else if (want == s->station)
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, 0, 0, want, IOTDATA_NODE_BB_ND_OK);
+                    else if (!want || want >= IOTDATA_STATION_MAX)
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, 0, 0, want, IOTDATA_NODE_BB_ND_INVALID);
+                    else
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, 0, 0, want, IOTDATA_NODE_BB_ND_PINNED);
                 }
                 break;
             case IOTDATA_NODE_SETTINGS_REPORT: {
@@ -674,14 +703,21 @@ static inline bool iotdata_node_settings_apply(iotdata_node_settings_t *const s,
                             at += (size_t)IOTDATA_NODE_SETTINGS_RULE_SIZE;
                         }
                     }
+                    if (malformed)
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, -1, subject, n, IOTDATA_NODE_BB_ND_INVALID);
+                    else if (iotdata_node_settings_report_is_pinned(subject))
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, -1, subject, n, IOTDATA_NODE_BB_ND_PINNED);
                     if (!malformed && !iotdata_node_settings_report_is_pinned(subject)) {
                         /* ONE COMPARISON, in _report_same, so an idempotent write does not flush the store --
                         and the answer is needed HERE too, because `changed` is what decides the commit. */
                         iotdata_node_settings_report_t want = { .subject = subject };
                         for (uint8_t i = 0; i < n; i++)
                             want.rule[i] = rules[i];
-                        if (!_iotdata_node_settings_report_same(s, &want) && iotdata_node_settings_rules_set(s, subject, rules, n))
+                        if (!_iotdata_node_settings_report_same(s, &want) && iotdata_node_settings_rules_set(s, subject, rules, n)) {
                             changed = true;
+                            IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_APPLY, -1, subject, n, IOTDATA_NODE_BB_ND_OK);
+                        } else
+                            IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, -1, subject, n, IOTDATA_NODE_BB_ND_OK);
                     }
                 }
                 break;
@@ -700,9 +736,11 @@ static inline bool iotdata_node_settings_persists(const iotdata_node_state_t *co
 
 static inline bool iotdata_node_settings_commit(iotdata_node_settings_t *const s, iotdata_node_state_t *const state) {
     assert(s);
-    if (_iotdata_node_settings_saver)
-        return _iotdata_node_settings_saver(s);
-    return state && iotdata_node_state_flush(state);
+    /* WHETHER IT REACHED THE STORE, which is the half of persistence that §1.9's system item had to
+       restart a node to see. An APPLY with no COMMIT after it is a value this node will forget. */
+    const bool ok = _iotdata_node_settings_saver ? _iotdata_node_settings_saver(s) : (state && iotdata_node_state_flush(state));
+    IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_COMMIT, -1, 0, 0, ok ? IOTDATA_NODE_BB_ND_OK : IOTDATA_NODE_BB_ND_NOTREADY);
+    return ok;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -1093,6 +1131,11 @@ static inline bool iotdata_node_settings_key_write(iotdata_node_settings_t *cons
 }
 
 _Static_assert(IOTDATA_NODE_SETTINGS_PIN_STATION == (1u << 0), "the scalar pin bits must match the scalar key indices");
+/* AND THERE IS A BIT PER SCALAR AND NO MORE. key_pin() below pins `1u << i` for a scalar key, so
+   the bits ARE the scalar indices and a bit above the count is a protection with nothing behind it
+   -- which is exactly what three of these had become. Adding a scalar means adding its bit here;
+   this fails on the spot either way round. */
+_Static_assert((~((1u << IOTDATA_NODE_SETTINGS_SCALAR_COUNT) - 1u) & (unsigned)IOTDATA_NODE_SETTINGS_PIN_STATION) == 0u, "every scalar pin bit must name a scalar key that exists");
 
 static inline void iotdata_node_settings_key_pin(const int i) {
     if (i >= 0 && i < IOTDATA_NODE_SETTINGS_KEY_COUNT) {
@@ -1100,7 +1143,11 @@ static inline void iotdata_node_settings_key_pin(const int i) {
             iotdata_node_settings_pin((uint8_t)(1u << i)); /* STATION is the only scalar left */
         else
             iotdata_node_settings_pin_report(_iotdata_node_settings_key_subject(i));
-    }
+        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_PIN, i, (i < IOTDATA_NODE_SETTINGS_SCALAR_COUNT) ? 0u : _iotdata_node_settings_key_subject(i), 0, IOTDATA_NODE_BB_ND_OK);
+    } else
+        /* A PIN OF A KEY THIS BUILD DOES NOT HAVE, which is a no-op today and reads from outside
+           exactly like a pin that worked -- finding 30's shape, one layer up. */
+        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_PIN, i, 0, 0, IOTDATA_NODE_BB_ND_UNKNOWN);
 }
 
 static inline bool iotdata_node_settings_key_is_pinned(const int i) {

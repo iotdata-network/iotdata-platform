@@ -78,6 +78,32 @@ static void test_vocabulary(void) {
     CHECK(iotdata_node_control_tlv(NULL) == (uint8_t)IOTDATA_NODE_TLV_NONE, "and a word nobody resolved travels as nothing encodeable, rather than quietly as a command");
 }
 
+/* THE THREE OUTCOMES, AND THE WORD FOR EACH -- `result_of()` had no assertion anywhere and ten
+ * production references across every app (doc/node.md finding 29), which is the worst ratio in the
+ * audit. It is one line, and it decides the word every node sends back for a control command.
+ *
+ * WHAT IT IS FOR: a module whose own handler answers the narrower question "was it mine?" with a
+ * bool. The axis matters because the values are chosen to survive that conversion -- UNKNOWN is 0
+ * and DONE is 1, so an older handler's false/true still mean what they meant -- and REFUSED is the
+ * one a bool CANNOT express, which is exactly why a module with no refusal to express may use this
+ * and a module with one may not. Asserting the numbering states that compatibility as a
+ * requirement rather than leaving it in a comment beside the enum.
+ *
+ * AND THE WORDS ARE OPERATOR-FACING: "refused" is deliberately not "failed" (nothing failed), and
+ * an unknown command does not come back as an error either. A rename here changes what an operator
+ * reads on three channels at once, so it is pinned by text. */
+static void test_results(void) {
+    printf("\nthe three outcomes a command has, and the word an operator reads\n");
+    CHECK(iotdata_node_control_result_of(true) == IOTDATA_NODE_CONTROL_RESULT_DONE, "a handler that claimed the command is DONE");
+    CHECK(iotdata_node_control_result_of(false) == IOTDATA_NODE_CONTROL_RESULT_UNKNOWN, "and one that did not is UNKNOWN -- never REFUSED, which a bool cannot mean");
+    CHECK(iotdata_node_control_result_of(false) != IOTDATA_NODE_CONTROL_RESULT_REFUSED, "so a module with nothing to refuse can never accidentally refuse");
+    CHECK((int)IOTDATA_NODE_CONTROL_RESULT_UNKNOWN == 0 && (int)IOTDATA_NODE_CONTROL_RESULT_DONE == 1, "unknown is 0 and done is 1, so a handler still returning a bool keeps its meaning");
+    CHECK(strcmp(iotdata_node_control_result_name(IOTDATA_NODE_CONTROL_RESULT_DONE), "ok") == 0, "done reads as ok");
+    CHECK(strcmp(iotdata_node_control_result_name(IOTDATA_NODE_CONTROL_RESULT_REFUSED), "refused") == 0, "refused reads as refused, not as failed -- nothing failed");
+    CHECK(strcmp(iotdata_node_control_result_name(IOTDATA_NODE_CONTROL_RESULT_UNKNOWN), "not implemented here") == 0, "and unknown says where it is not implemented, which is the honest answer a build without the module can give");
+    CHECK(strcmp(iotdata_node_control_result_name((iotdata_node_control_result_t)77), "not implemented here") == 0, "a result nobody taught this table about reads as unknown rather than as done");
+}
+
 static void test_app_commands(void) {
     printf("a device adds its own, and cannot take a word that is taken\n");
     static const iotdata_node_control_command_t app[] = {
@@ -778,6 +804,7 @@ static void test_version_request_bytes(void) {
 int main(void) {
     printf("iotdata_node_control: one node, driven two ways\n\n");
     test_vocabulary();
+    test_results();
     test_app_commands();
     test_console();
     test_every_command_builds();

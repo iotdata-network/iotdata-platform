@@ -153,7 +153,19 @@ static void test_wire(void) {
 static void test_lifecycle(void) {
     printf("\n3  lifecycle: begin, sent, and the index that only moves on success\n");
 
-    iotdata_node_partial_t p = { 0 };
+    /* THE INITIALISER IS PART OF THE API, which is finding 39: begin() READS `cursor` and `index`
+       to tell a fresh report from a resumed one, so a partial declared and not initialised is
+       undefined behaviour rather than a fresh report -- and the name `begin` invites exactly that
+       mistake. The macro is what a declaration should use, and the function is for a member
+       somebody already holds a pointer to; asserted here so the spelling cannot quietly change. */
+    iotdata_node_partial_t p = IOTDATA_NODE_PARTIAL_INIT;
+    CHECK(p.cursor == 0 && p.index == 0 && p.total == 0 && p.chunk == 0 && !p.more, "IOTDATA_NODE_PARTIAL_INIT is the state begin() reads as a fresh report");
+    {
+        iotdata_node_partial_t used = { .cursor = 1234u, .index = 7u, .more = true, .id = 0xBEEF };
+        iotdata_node_partial_init(&used);
+        CHECK(used.cursor == 0 && used.index == 0 && !used.more, "and init() puts a partial that has been round the loop back to it");
+        iotdata_node_partial_init(NULL); /* a no-op, like every other NULL on this API */
+    }
 
     /* BEGIN STAMPS THE ID ONLY AT THE START OF A REPORT, which is what lets a receiver combine two
        ATTEMPTS at one report: the id is "same value => same content". If begin re-stamped on every

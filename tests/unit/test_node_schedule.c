@@ -847,6 +847,71 @@ int main(void) {
         CHECK(!iotdata_node_schedule_wants(&c, IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP), "and wants nothing");
     }
 
+    /* ------------------------------------------------------------------------------------- */
+    /* THE ONE NOTIFIER NOTHING TESTED: iotdata_node_status_persist_tick().
+     *
+     * Zero suite references and three production callers -- the template, the relay and the gateway
+     * (doc/node.md finding 29). It is the periodic state-health sample, and what makes it worth an
+     * assertion is the failure mode: if it stops noticing, nothing announces that, and the loss
+     * surfaces a reboot later as "my settings did not persist". The three properties below are the
+     * ones its own comment claims, and none of them was being held to anything.
+     */
+    printf("\nthe persistence threshold: sampled once a pass, announced only when it MOVES\n");
+    {
+        node_fresh();
+        CHECK(rule(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TRIGGER_ON_CHANGE, 1u, 0u, 0u), "STATUS watches for changes");
+        BEGIN(now);
+
+        /* A STORE THAT IS THERE AND FITS. The datastore pointer is all the state layer needs to be
+           asked the question -- nothing is written here, because the sample is a COMPARISON between
+           what the state holds and what the store would take, which is why it is a sample and not a
+           callback: there is no moment anybody could call us at. */
+        datastore_t ds;
+        memset(&ds, 0, sizeof(ds));
+        iotdata_node_state_t state;
+        iotdata_node_state_init(&state, &ds, "persist-tick");
+
+        /* THE FIRST SAMPLE IS NOT A CHANGE: a node that comes up unable to persist has not just
+           become unable to, and a boot is not an event. Asserted by the SILENCE after a tick that
+           certainly ran the comparison -- the state's own `status_persist_known` is what proves the
+           sample happened rather than the function having returned early. */
+        now += 60000u;
+        iotdata_node_status_persist_tick(&g_node, &state, now);
+        CHECK(g_node.status_persist_known, "the first pass takes the sample");
+        CHECK(g_node.status_persist_last == (uint8_t)IOTDATA_NODE_STATUS_PERSIST_OK, "and a store that is there and fits reads as OK");
+        sink_reset();
+        CHECK(run(&now, 180000u, 1000u) == 0u, "and says nothing: the first sample is not a change");
+
+        /* A FAILED WRITE MOVES IT, and that is one notification, scoped to the group the fact lives
+           in rather than to every table the node keeps. */
+        state.stat_failed = 1u;
+        now += 1000u;
+        iotdata_node_status_persist_tick(&g_node, &state, now);
+        CHECK(g_node.status_persist_last == (uint8_t)IOTDATA_NODE_STATUS_PERSIST_FAILING, "a failed write moves the level to FAILING");
+        sink_reset();
+        CHECK(run(&now, 180000u, 1000u) == 1u, "which is announced: one STATUS report, unasked");
+        CHECK(sink_count(IOTDATA_NODE_TLV_STATUS) == 1u, "and it is a STATUS report and nothing else");
+
+        /* AND IT DOES NOT REPEAT. The level is still FAILING on every pass afterwards, and a level
+           that has not moved is not news -- which is the whole reason this holds `last` at all. */
+        for (int i = 0; i < 5; i++) {
+            now += 1000u;
+            iotdata_node_status_persist_tick(&g_node, &state, now);
+        }
+        sink_reset();
+        CHECK(run(&now, 300000u, 1000u) == 0u, "a level that stays put is announced once and not again");
+
+        /* AND NO STORE AT ALL IS A LEVEL LIKE ANY OTHER, not an error: a simulator with nowhere to
+           persist reports NONE, and moving to it is as much news as moving away from it. */
+        iotdata_node_state_t nowhere;
+        iotdata_node_state_init(&nowhere, NULL, "persist-tick");
+        now += 1000u;
+        iotdata_node_status_persist_tick(&g_node, &nowhere, now);
+        CHECK(g_node.status_persist_last == (uint8_t)IOTDATA_NODE_STATUS_PERSIST_NONE, "a node with no store reads as NONE");
+        sink_reset();
+        CHECK(run(&now, 180000u, 1000u) == 1u, "and losing the store is announced too");
+    }
+
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

@@ -321,6 +321,13 @@ static void iotdata_node_con_cmd_help(const iotdata_node_console_emit_fn emit) {
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* THE DIAGNOSTICS SEAM -- no-opped here, defined by iotdata_node_diagnostics_node.h when an app
+   includes that BEFORE this header. See it for why this is a macro and not a function pointer. */
+#ifndef IOTDATA_NODE_DIAG_CONSOLE
+#define IOTDATA_NODE_DIAG_CONSOLE(...) ((void)0)
+#define _IOTDATA_NODE_DIAG_DEFAULTED   1
+#endif
+
 /* A NULL LINE IS NOT A BLANK LINE, and the difference is not academic: strtok(NULL, ...) as a FIRST
    call resumes whatever was tokenised last, so this would re-run a stale command rather than
    nothing at all -- and on a fresh process it faults. */
@@ -333,11 +340,16 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *const lin
         if (argc == 0)
             return;
         if (!strcmp(argv[0], "help")) {
+            IOTDATA_NODE_DIAG_CONSOLE("help", argc - 1, 0, IOTDATA_NODE_BB_NDC_RAN);
             iotdata_node_con_cmd_help(iotdata_node_console_reply);
             return;
         }
         for (size_t i = 0; iotdata_node_con_builtin[i].name; i++) /* built-ins win a name clash */
             if (!strcmp(argv[0], iotdata_node_con_builtin[i].name)) {
+                /* RECORDED BEFORE IT RUNS, and that is deliberate: a verb that reboots the node, or
+                   that faults, is one the log has to have seen. The handler's own records follow
+                   this one, so a command with nothing after it is a command that did not return. */
+                IOTDATA_NODE_DIAG_CONSOLE(argv[0], argc - 1, 0, IOTDATA_NODE_BB_NDC_RAN);
                 iotdata_node_con_builtin[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
                 return;
             }
@@ -352,9 +364,14 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *const lin
          * comparison. A console that crashes the node on a typo is a bad console. */
         for (size_t i = 0; iotdata_node_con_app && i < iotdata_node_con_app_n; i++)
             if (iotdata_node_con_app[i].name && iotdata_node_con_app[i].fn && !strcmp(argv[0], iotdata_node_con_app[i].name)) {
+                IOTDATA_NODE_DIAG_CONSOLE(argv[0], argc - 1, 0, IOTDATA_NODE_BB_NDC_RAN);
                 iotdata_node_con_app[i].fn(iotdata_node_console_reply, now_ms, argc, argv);
                 return;
             }
+        /* AND THE TYPOS, which are worth as much as the commands: a console nobody could drive is
+           indistinguishable from a node that ignored its operator, and this is the record that
+           tells them apart. */
+        IOTDATA_NODE_DIAG_CONSOLE(argv[0], argc - 1, 0, IOTDATA_NODE_BB_NDC_UNKNOWN);
         iotdata_node_console_reply("unknown command '%s' (try 'help')\n", argv[0]);
     }
 }

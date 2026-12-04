@@ -31,6 +31,7 @@
 
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
+#include "iotdata_node_diagnostics_power.h" /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
 #include "iotdata_node_console_diagnostics.h" /* the `diag` console words moved here */
 
 static int fails = 0;
@@ -158,6 +159,93 @@ int main(void) {
     CHECK(!iotdata_node_diagnostics_pump(), "and does not restart itself");
 #else
     CHECK(g_lines == 0 && passes == 0, "nothing to dump, and nothing said about it");
+#endif
+
+#if IOTDATA_NODE_DIAGNOSTICS
+    /* EVERY FILTER WORD, BECAUSE THE AUTOMATED SYSTEM TESTS TYPE THEM IN THEIR SETUP. Until today
+     * only `add` was driven, and the filter is what makes a diagnostics system test deterministic:
+     * a store filtered to ONE tag contains exactly the records the test put there, so "dump it and
+     * expect K records" is an assertion rather than a hope. Every word below is a step a setup can
+     * take, and a setup step that fails SILENTLY makes every assertion after it meaningless --
+     * which is exactly what `clear` does. See doc/node.md finding 33. */
+    printf("the filter words, which are the system tests' own setup\n");
+    said_reset();
+    CHECK(console("diag filter") && said_contains("filter="), "a bare `diag filter` SHOWS where the filter stands without changing it -- a setup has to be able to ask");
+    said_reset();
+    CHECK(console("diag filter sideways"), "an unknown subcommand is still OUR word -- we answer with the usage rather than letting the app see `diag` as unknown ..");
+    CHECK(said_contains("off|include|exclude"), ".. and the answer names every word there is, which is what an operator at a bench needs");
+
+    /* AND NOW WHAT THEY DO, which the console cannot show: the only proof is a record that was or
+       was not stored. `filter=` in the status line says the mode; it does not say that insert
+       honours it. */
+    iotdata_node_bb_power_event_t tagged = IOTDATA_NODE_BB_POWER_EVENT_INIT(0);
+    tagged.mv = 3700;
+    blackbox_status_t st;
+    uint32_t was_filtered = 0;
+    /* ASSERT ON `count`, NOT ON `inserted`. blackbox.h calls inserted "records accepted since
+       init/clear (monotonic)" and blackbox_clear() does NOT reset it -- it zeroes pool_len, count
+       and stored_bytes and leaves inserted, dropped and filtered alone. `count` is the live record
+       count and is the only one of them a clear makes meaningful. The comment is wrong rather than
+       the code; worth a one-line correction next time that file is open. */
+#define _FILTER_CASE(stored_, filtered_, msg_) \
+    do { \
+        (void)blackbox_status(iotdata_node_diagnostics_handle(), &st); \
+        if (st.count != (stored_) || (st.filtered - was_filtered) != (filtered_)) \
+            printf("     [got count=%u filtered=+%u, wanted count=%u filtered=+%u]\n", (unsigned)st.count, (unsigned)(st.filtered - was_filtered), (unsigned)(stored_), (unsigned)(filtered_)); \
+        CHECK(st.count == (stored_) && (st.filtered - was_filtered) == (filtered_), msg_); \
+        was_filtered = st.filtered; \
+    } while (0)
+
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter clear") && console("diag filter off"), "`off` is a word");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(2u, 0u, "and with the filter OFF both records are stored");
+
+    /* AND EACH CASE STARTS FROM A KNOWN FILTER, which is not pedantry: the console-words group
+       three screens up types `diag filter add LC`, this block inherited it, and INCLUDE then
+       stored BOTH records -- looking like a broken filter when it was obeying a list with two tags
+       in it. The group below says a test that leaves global state breaks the next one; this is that
+       sentence happening inside one file. */
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter clear") && console("diag filter include") && console("diag filter add PWE"), "`include` plus `add <tag>` are words");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(1u, 1u, "INCLUDE PWE stores the PWE and refuses the lifecycle record -- the mode that makes a dump test deterministic, and nothing had ever checked that insert honours it");
+
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter exclude"), "`exclude` is a word -- and the LIST survives a mode change, which is what makes this the same list with the opposite verdict");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(1u, 1u, "EXCLUDE PWE stores the other one instead -- the same list, the opposite verdict");
+
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter remove PWE"), "`remove <tag>` is a word");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(2u, 0u, "and with the tag removed an EXCLUDE list of nothing excludes nothing");
+
+    /* THE TRAP, pinned here in the words a setup would actually type rather than at handle level.
+       `clear` is not "clear the list", it is "clear the filter": the MODE goes off with it. So the
+       obvious way to swap one filter for another -- set the mode, clear the old tags, add the new
+       one -- records EVERYTHING, and a system test whose setup did that would pass its dump
+       assertion for entirely the wrong reason, or hang on finding 40's margin. */
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter include") && console("diag filter add PWE") && console("diag filter clear"), "a setup swapping one filter for another: include, then clear the old tags ..");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(2u, 0u, ".. AND THE FILTER IS NOW OFF, NOT EMPTY: `clear` takes the mode with it, so that sequence records everything. Finding 33 -- set the mode AFTER the clear, every time");
+
+    /* so the order that actually works, which is what the system tests will use */
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter clear") && console("diag filter include") && console("diag filter add PWE"), "clear FIRST, then the mode, then the tag");
+    iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
+    iotdata_node_diagnostics_power(&tagged);
+    _FILTER_CASE(1u, 1u, "and THAT order filters -- the sequence every diagnostics system test's setup must use");
+
+    iotdata_node_diagnostics_clear();
+    CHECK(console("diag filter off"), "left OFF for whatever runs next: a filter is global state, and a group that leaves one on breaks the NEXT group rather than itself -- which this one did on its first run, to the dump group three screens below");
+#undef _FILTER_CASE
 #endif
 
     printf("clearing it\n");

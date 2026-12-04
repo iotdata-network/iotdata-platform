@@ -147,10 +147,86 @@ static bool _iapp_on_batt_changed(const iotdata_node_config_row_t *row, __attrib
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#ifndef POWER_DIAGNOSTICS
-#define POWER_DIAGNOSTICS 1
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THIS BOARD'S POWER DIALECT -- the whole of what used to be iotdata_node_diagnostics_battery.h
+//
+// There are THREE diagnostics additions now and no fourth: power, frame, node. All three are
+// mandatory, all three are named for their subject, and none of them knows what board it is on.
+// What is left for an application is this: the chemistry map, the pins, and the two thresholds --
+// the facts that are true of THIS hardware and of nothing else. Six lines of filling in a struct.
+//
+// It was a header of the platform's, and it had no business being one: it read battery_profile(),
+// BATTERY_PCT_LOW, PIN_BATTERY_ADC and the divider capacitor directly, which is what kept the
+// generic part of it unmandatory, unportable and untested. Those were never dependencies -- they
+// are arguments, and an argument belongs to the caller.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+static uint8_t power_chem_of(const battery_type_t type) {
+    switch (type) {
+    case BATTERY_TYPE_LIPO:
+        return IOTDATA_NODE_BB_PW_CHEM_LIPO;
+    case BATTERY_TYPE_LIFEPO4:
+        return IOTDATA_NODE_BB_PW_CHEM_LIFEPO4;
+    case BATTERY_TYPE_LIION:
+    default:
+        return IOTDATA_NODE_BB_PW_CHEM_LIION;
+    }
+}
+
+/* THE BOARD, AS DATA. `adc` and `bod` are the CALLER'S buffers and may be NULL: a struct that
+   pointed at this function's own locals would ship dead stack the moment it returned, which has
+   happened twice in this tree already (see the encoder's TLV note). */
+static iotdata_node_bb_power_board_t iapp_power_board(const bool battery_present, char *const adc, const size_t adcsz, char *const bod, const size_t bodsz) {
+    const battery_profile_t *const prof = battery_profile();
+    int min_mv = 0, max_mv = 0;
+    battery_range_mv(prof, false, false, &min_mv, &max_mv);
+    iotdata_node_bb_power_board_t b = {
+        .present = battery_present,
+        .chem = power_chem_of(prof->type),
+        .cells = 1, /* 1S only: a series pack reads plausibly and gauges nonsense -- see the profile */
+        .min_mv = min_mv,
+        .max_mv = max_mv,
+        .capacity_mah = prof->capacity_mah,
+        .ratio_x100 = BATTERY_DIVIDER_RATIO_X100,
+        .offset_mv = prof->offset_mv,
+        .pct_low = BATTERY_PCT_LOW,
+        .pct_critical = BATTERY_PCT_CRITICAL,
+        .supply_nominal_mv = 3300,
+        .measured = NULL,
+        .supply_floor = NULL,
+    };
+    if (adc && battery_present)
+        b.measured = snprintf_inline(adc, adcsz, "gpio%d/%dnf", (int)PIN_BATTERY_ADC, BATTERY_DIVIDER_C1_NF);
+#if defined(D_PLATFORM_SUPPLY_FLOOR_LVL)
+    /* The capability comes from d_platform_<platform>.h; a platform without one records no detail. */
+    if (bod)
+        b.supply_floor = snprintf_inline(bod, bodsz, "lvl%d", D_PLATFORM_SUPPLY_FLOOR_LVL);
+#else
+    (void)bod;
+    (void)bodsz;
 #endif
-#include "iotdata_node_diagnostics_device_batt.h"
+    return b;
+}
+
+static void power_startup(const int16_t now_mv) {
+    iotdata_node_diagnostics_power_floor(now_mv);
+}
+
+static void power_describe(const bool battery_present) {
+    char adc[32], bod[16];
+    const iotdata_node_bb_power_board_t b = iapp_power_board(battery_present, adc, sizeof(adc), bod, sizeof(bod));
+    iotdata_node_diagnostics_power_board(&b);
+}
+
+/* `ambient_c` is NULL when nothing measured one -- a pointer rather than a value so that absent
+   stays distinguishable from a genuine 0 degC. It is rounded HERE, which is why the generic layer
+   needs no math.h. */
+static void power_sample(const battery_reading_t *const r, const float *const ambient_c, const uint32_t cycles, const int16_t was_mv, const uint8_t now_pct) {
+    const iotdata_node_bb_power_board_t b = iapp_power_board(true, NULL, 0, NULL, 0);
+    const int8_t degc = ambient_c ? (int8_t)lrintf(*ambient_c) : 0;
+    iotdata_node_diagnostics_power_reading(&b, r->voltage_mv, now_pct, r->charging, ambient_c ? &degc : NULL, cycles,
+                                           (was_mv > 0) ? battery_percent_of(was_mv, battery_profile(), false, false) : (uint8_t)IOTDATA_NODE_BB_PW_NO_PCT);
+}
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -459,8 +535,15 @@ static void _iapp_node_status(__attribute__((unused)) const uint16_t station, io
     }
 }
 
+/* EVERY OUTBOUND FRAME, recorded here because this is the ONE place they all pass: the node layer
+   transmits through this callback, the startup reports do, and so does an advert riding on a data
+   packet. The station and the sequence come out of the frame's own header rather than from the
+   node, so what is recorded is what went on the air and not what we meant to send. */
 static bool _iapp_node_transmit(const uint8_t *const packet, const size_t len) {
-    return lora_write_complete(packet, len, /*wait_complete=*/true) == ESP_OK;
+    const bool ok = lora_write_complete(packet, len, /*wait_complete=*/true) == ESP_OK;
+    if (len >= IOTDATA_MIN_PACKET_SIZE)
+        iotdata_node_diagnostics_frame_tx((uint16_t)(((uint16_t)(packet[0] & 0x0F) << 8) | packet[1]), (uint16_t)(((uint16_t)packet[2] << 8) | packet[3]), packet, len, ok ? IOTDATA_NODE_BB_FT_SENT : IOTDATA_NODE_BB_FT_FAILED, 0);
+    return ok;
 }
 
 static int _iapp_node_config_build(uint8_t *const buf, const size_t size, iotdata_node_partial_t *const partial, const uint8_t *const sel, const size_t sellen) {
@@ -531,7 +614,19 @@ static void iapp_node_receive(iapp_state_t *const as) {
         int len = 0, rssi_dbm = 0;
         if (lora_read(as->running->packet_buffer, sizeof(as->running->packet_buffer), &len, &rssi_dbm, 0) == ESP_OK && len > 0) {
             frames++;
-            acted += iotdata_node_on_frame(n, as->running->packet_buffer, (size_t)len, now_ms, &reboot) ? 1 : 0;
+            const bool took = iotdata_node_on_frame(n, as->running->packet_buffer, (size_t)len, now_ms, &reboot);
+            acted += took ? 1 : 0;
+            /* EVERY FRAME HEARD IN THIS WINDOW, with its RSSI and its first bytes. The verdict is
+               only as fine as this layer can tell: on_frame returns one bool, so a frame addressed
+               to somebody else, one that would not decode, and one carrying nothing we handle are
+               all HEARD here. The node's own ND records say which of those it was -- and a finer
+               verdict needs on_frame to report one, which is a signature change and a decision. */
+            if (len >= IOTDATA_MIN_PACKET_SIZE)
+                iotdata_node_diagnostics_frame_rx((uint16_t)(((uint16_t)(as->running->packet_buffer[0] & 0x0F) << 8) | as->running->packet_buffer[1]),
+                                                  (uint16_t)(((uint16_t)as->running->packet_buffer[2] << 8) | as->running->packet_buffer[3]), (int16_t)rssi_dbm, as->running->packet_buffer, (size_t)len,
+                                                  took ? IOTDATA_NODE_BB_FR_DECODED : IOTDATA_NODE_BB_FR_HEARD);
+            else
+                iotdata_node_diagnostics_frame_rx(0, 0, (int16_t)rssi_dbm, as->running->packet_buffer, (size_t)len, IOTDATA_NODE_BB_FR_MALFORMED);
         }
         hw_delay_ms_yieldable(RECEIVE_POLL_MS); /* yield and pat the watchdog: the window is long by MCU standards */
     }

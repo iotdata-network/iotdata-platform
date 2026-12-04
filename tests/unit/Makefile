@@ -99,6 +99,27 @@ test:
 	@$(TEST_DIR)/test_node_diagnostics_on
 	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=0 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics.c -o $(TEST_DIR)/test_node_diagnostics_off -lm
 	@$(TEST_DIR)/test_node_diagnostics_off
+## THE RECORD TYPES of the three additions (power, frame, node), and the FIRST CALLER anywhere of a
+## blackbox record DECODER -- every codec in this module had been written and maintained without its
+## reading half ever being run, because the host-side reader is blackbox/js/csv2json.js. A round trip
+## is also the only test that pins the FIELD ORDER, which is what drifts when a field is inserted.
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics_records.c -o $(TEST_DIR)/test_node_diagnostics_records -lm
+	@$(TEST_DIR)/test_node_diagnostics_records
+## THE INSTRUMENTATION, which is a different claim from the records: this one drives a node and then
+## reads the store to see whether anything was written. It is also the only test of the INCLUDE
+## ORDER the trace seam depends on -- reorder its includes and it fails to compile, by #error.
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics_instrument.c $(TEST_VERSION_DEFS) -o $(TEST_DIR)/test_node_diagnostics_instrument -lm
+	@$(TEST_DIR)/test_node_diagnostics_instrument
+## THE UMBRELLA ITSELF, which no other suite here includes: every one of them names its own headers
+## in its own order, so until 2026-12-04 nothing compiled iotdata_node_platform.h on a host and the
+## two functions it adds -- the boot pair all five applications call -- had no reference in any suite
+## in any repo. Including it IS half the test (the seam order is a compile-time claim) and driving
+## the pair is the other. The store goes under $(TEST_DIR) rather than the default "diag" in the
+## source tree: the FILE backend takes its path from this, and a test must not leave a record file
+## beside the code it tests.
+	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_BLACKBOX) -I$(IOTDATA_SRC_HPATCH) -DIOTDATA_NODE_DIAGNOSTICS_PARTITION='"$(TEST_DIR)/diag-platform"' test_node_platform.c $(TEST_VERSION_DEFS) -o $(TEST_DIR)/test_node_platform -lm
+	@rm -f $(TEST_DIR)/diag-platform
+	@$(TEST_DIR)/test_node_platform
 	@$(TEST_CC) $(TEST_CFLAGS) -UIOTDATA_NO_JSON test_node_status.c -o $(TEST_DIR)/test_node_status -lm -lcjson
 	@$(TEST_DIR)/test_node_status
 # THE GROUP SPLIT, built BOTH WAYS -- with the mesh group and without it -- because the whole point

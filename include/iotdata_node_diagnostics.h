@@ -6,9 +6,27 @@
 //
 // iotdata_node_diagnostics.h - what a node RECORDED: the single source of truth for DIAGNOSTICS.
 //
+// THE CORE, AND THE ADDITIONS BESIDE IT (2026-12-03). This file is the recorder and the ONE record
+// every node shares; every other KIND of record is a sibling file, named for its subject:
+//
+//     iotdata_node_diagnostics_power.h    PWE/PWS/PWD    -- rails, and what they are doing
+//     iotdata_node_diagnostics_frame.h    FRX/FTX        -- every frame off the air, and onto it
+//     iotdata_node_diagnostics_node.h     ND/NDC/NDS/NDT -- what the node PLATFORM itself did
+//
+// THREE, and all three MANDATORY: they are included by iotdata_node_platform.h, which is the only
+// file allowed to include a node header, and no application names one. There was a fourth for an
+// afternoon -- iotdata_node_diagnostics_battery.h, a PRODUCER rather than a definer of records --
+// and it folded into power.h once the board facts it read (BATTERY_TYPE, PIN_BATTERY_ADC, the
+// divider, the two thresholds) were made into ARGUMENTS instead of dependencies. What is left of it
+// lives in the application that owns the board, which is a struct and six lines.
+//
+// An addition owns its structs, its codec pair, its struct configs and its two call layers (one
+// against any handle, one against the singleton, with compiled-out stubs so no call site needs an
+// #if). It shares only the field walkers at the foot of this file. The core knows about none of
+// them, which is the point: a node that records no power compiles none of it.
+//
 // THE ADAPTER binds the blackbox recorder (iotdata-depend/blackbox) to iotdata: the backend for
-// this platform, the clock, and the one record type every node shares -- a lifecycle event. That
-// part is unchanged; only the file name is.
+// this platform, the clock, and the one record type every node shares -- a lifecycle event.
 //
 // THE RECORDER is the scaffolding each app used to carry itself: a pool, a handle, a config, a
 // did-it-start flag, start/event/flush, a tick, the node's DIAGNOSTICS and CONTROL hooks, and the
@@ -101,6 +119,18 @@
 #define BLACKBOX_CLOCK iotdata_node_blackbox_clock
 #endif
 
+/* HOW MUCH OF A LINE A RECORD'S FIELDS MAY ACTUALLY USE, and it is NOT the `n` an encoder is
+ * handed. blackbox_insert gives the encoder a buffer of BLACKBOX_LINE_MAX, and then composes
+ * "tag,clock,payload\n" into a buffer of the SAME size -- so a payload that fit its own buffer can
+ * still overflow the line, and an over-long line is DROPPED (counted in `dropped`, which nothing
+ * reads at the moment it matters). Every record that exists today is far short of this; the frame
+ * records are the first that can approach it, which is what made it worth naming.
+ *
+ * The clock is the run-ordered "seq:up_ms", two uint32 in decimal plus the colon = 21 at its very
+ * widest, and the wall-clock alternative is a 13-digit millisecond epoch, so 21 bounds both. */
+#define IOTDATA_NODE_BB_CLOCK_MAX   21u
+#define IOTDATA_NODE_BB_PAYLOAD_MAX ((size_t)BLACKBOX_LINE_MAX - (BLACKBOX_TAG_MAX + 1u) - (IOTDATA_NODE_BB_CLOCK_MAX + 1u) - 1u)
+
 /* stb-style: BLACKBOX_IMPLEMENTATION must be set BEFORE the first blackbox.h include. */
 #ifdef IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #ifndef BLACKBOX_IMPLEMENTATION
@@ -128,140 +158,6 @@ typedef struct {
 
 extern const blackbox_struct_config_t iotdata_node_blackbox_config_lifecycle;
 
-/* -------- power: what is supplying this node, and what that supply is doing -------------------
- *
- * A node has RAILS, not "a power supply": a panel feeds a charger feeds a pack feeds a regulator
- * feeds the device, and each is a separate thing with separate facts. Every record below carries a
- * rail index, and PWS carries from_rail, so the log describes the actual graph rather than one
- * anonymous supply. Three records, by how often they have anything new to say:
- *
- *   PWS  what a rail IS, and how it is measured. Once per boot, and on change.
- *   PWD  one source-specific fact as key=value. The escape hatch: BMS topology today, per-cell
- *        voltages tomorrow, vendor detail forever -- no schema change, no length ceiling. A key
- *        that turns out permanent and load-bearing graduates to a field in PWS or PW.
- *   PWE  what a rail is DOING. The frequent one, and the event says why the line exists.
- *
- * Two kinds of rail, and the distinction decides which fields mean anything: a STORAGE source has
- * a volume (capacity_mah, pct), a FLOW source has only a rate (limit_mw, and pct is meaningless).
- * A REGULATED rail is neither -- it is an output, and what is interesting is what feeds it.
- *
- * Absent fields are EMPTY in the encoded line, not zero. A recorder that cannot say "not measured"
- * invites a reader to believe a zero, and most of these fields are unmeasurable on most hardware.
- * Initialise with IOTDATA_NODE_BB_POWER_EVENT_INIT / _SOURCE_INIT so a struct never claims 0V by omission. */
-
-#define IOTDATA_NODE_BB_PW_NO_I32  INT32_MIN
-#define IOTDATA_NODE_BB_PW_NO_U32  0u /* a capacity or a rating of zero is not a fact */
-#define IOTDATA_NODE_BB_PW_NO_PCT  0xFFu
-#define IOTDATA_NODE_BB_PW_NO_DEGC INT8_MIN
-#define IOTDATA_NODE_BB_PW_NO_RAIL 0xFFu /* and, in from_rail, "nothing feeds this: it is a root" */
-
-typedef enum {
-    IOTDATA_NODE_BB_PW_SAMPLE = 0,    /* a periodic reading (emitted on change, see the note below) */
-    IOTDATA_NODE_BB_PW_BOOT,          /* the first reading of this session                         */
-    IOTDATA_NODE_BB_PW_LOW,           /* crossed into low                                          */
-    IOTDATA_NODE_BB_PW_CRITICAL,      /* crossed into critical                                     */
-    IOTDATA_NODE_BB_PW_MINIMUM,       /* a new lowest reading ever seen on this rail               */
-    IOTDATA_NODE_BB_PW_BROWNOUT_PRE,  /* the last reading BEFORE a brownout: where the floor IS     */
-    IOTDATA_NODE_BB_PW_CHARGE_START,  /* began taking charge                                       */
-    IOTDATA_NODE_BB_PW_CHARGE_STOP,   /* stopped                                                   */
-    IOTDATA_NODE_BB_PW_SOURCE_CHANGE, /* a rail appeared, vanished, or was swapped                 */
-    IOTDATA_NODE_BB_PW_FAULT,         /* the source, or the measurement of it, is faulty           */
-} iotdata_node_bb_pw_event_t;
-
-typedef enum {
-    IOTDATA_NODE_BB_PW_TYPE_UNKNOWN = 0,
-    IOTDATA_NODE_BB_PW_TYPE_BATTERY,   /* storage */
-    IOTDATA_NODE_BB_PW_TYPE_SUPERCAP,  /* storage */
-    IOTDATA_NODE_BB_PW_TYPE_SOLAR,     /* flow    */
-    IOTDATA_NODE_BB_PW_TYPE_MAINS,     /* flow    */
-    IOTDATA_NODE_BB_PW_TYPE_USB,       /* flow    */
-    IOTDATA_NODE_BB_PW_TYPE_POE,       /* flow    */
-    IOTDATA_NODE_BB_PW_TYPE_GENERATOR, /* flow    */
-    IOTDATA_NODE_BB_PW_TYPE_REGULATED, /* neither: an output rail, fed by from_rail */
-} iotdata_node_bb_pw_type_t;
-
-#define IOTDATA_NODE_BB_PW_FORM_DC 0
-#define IOTDATA_NODE_BB_PW_FORM_AC 1
-
-/* Chemistry of a storage rail. Its own numbering, with 0 = "not a chemistry": a caller maps its
-   own battery type onto this rather than assuming the two agree. */
-typedef enum {
-    IOTDATA_NODE_BB_PW_CHEM_NONE = 0,
-    IOTDATA_NODE_BB_PW_CHEM_LIION,
-    IOTDATA_NODE_BB_PW_CHEM_LIPO,
-    IOTDATA_NODE_BB_PW_CHEM_LIFEPO4,
-    IOTDATA_NODE_BB_PW_CHEM_NIMH,
-    IOTDATA_NODE_BB_PW_CHEM_LEAD,
-    IOTDATA_NODE_BB_PW_CHEM_ALKALINE,
-} iotdata_node_bb_pw_chem_t;
-
-#define IOTDATA_NODE_BB_PW_FLAG_PRESENT     (1U << 0) /* a source is actually attached                */
-#define IOTDATA_NODE_BB_PW_FLAG_CHARGING    (1U << 1)
-#define IOTDATA_NODE_BB_PW_FLAG_DISCHARGING (1U << 2)
-#define IOTDATA_NODE_BB_PW_FLAG_EXTERNAL    (1U << 3) /* running on something other than the storage  */
-#define IOTDATA_NODE_BB_PW_FLAG_LOW         (1U << 4)
-#define IOTDATA_NODE_BB_PW_FLAG_CRITICAL    (1U << 5)
-#define IOTDATA_NODE_BB_PW_FLAG_LIMITED     (1U << 6) /* at the source's RATING, not at its capacity  */
-#define IOTDATA_NODE_BB_PW_FLAG_FAULT       (1U << 7)
-
-// @blackbox tag=PWE
-typedef struct {
-    uint8_t event; /* iotdata_node_bb_pw_event_t                                                     */
-    uint8_t rail;
-    int32_t mv; /* signed, and wide: negative rails exist and 230V mains is 230000              */
-    int32_t ua; /* signed: + flowing INTO the load, - INTO the source (charging). uA to 2147A   */
-    int32_t mw; /* signed, same convention. Kept although V*I: on AC it is NOT derivable        */
-    uint8_t pct;
-    int8_t degc;   /* the SOURCE's temperature: its capacity and impedance both move with it    */
-    uint8_t flags; /* IOTDATA_NODE_BB_PW_FLAG_*                                                      */
-} iotdata_node_bb_power_event_t;
-
-// @blackbox tag=PWS
-typedef struct {
-    uint8_t rail;
-    uint8_t from_rail; /* what feeds this one, or IOTDATA_NODE_BB_PW_NO_RAIL for a root */
-    uint8_t type;      /* iotdata_node_bb_pw_type_t */
-    uint8_t form;      /* IOTDATA_NODE_BB_PW_FORM_* */
-    uint8_t hz;        /* AC only */
-    uint8_t chem;      /* storage only */
-    uint8_t cells;     /* storage only: cells in series */
-    int32_t nominal_mv, min_mv, max_mv;
-    uint32_t capacity_mah; /* STORAGE: the volume  */
-    uint32_t limit_mw;     /* FLOW: the rating     */
-    uint16_t ratio_x100;   /* how it is measured.. */
-    int16_t offset_mv;     /* ..and its calibration, so the numbers are still trustworthy later */
-} iotdata_node_bb_power_source_t;
-
-// @blackbox tag=PWD
-typedef struct {
-    uint8_t rail;
-    char key[16];
-    char value[48]; /* last in the line, so it may contain commas */
-} iotdata_node_bb_power_detail_t;
-
-#define IOTDATA_NODE_BB_POWER_EVENT_INIT(rail_) \
-    { .event = IOTDATA_NODE_BB_PW_SAMPLE, .rail = (rail_), .mv = IOTDATA_NODE_BB_PW_NO_I32, .ua = IOTDATA_NODE_BB_PW_NO_I32, .mw = IOTDATA_NODE_BB_PW_NO_I32, .pct = IOTDATA_NODE_BB_PW_NO_PCT, .degc = IOTDATA_NODE_BB_PW_NO_DEGC, .flags = 0 }
-
-#define IOTDATA_NODE_BB_POWER_SOURCE_INIT(rail_, type_) \
-    { .rail = (rail_), \
-      .from_rail = IOTDATA_NODE_BB_PW_NO_RAIL, \
-      .type = (uint8_t)(type_), \
-      .form = IOTDATA_NODE_BB_PW_FORM_DC, \
-      .hz = 0, \
-      .chem = IOTDATA_NODE_BB_PW_CHEM_NONE, \
-      .cells = 0, \
-      .nominal_mv = IOTDATA_NODE_BB_PW_NO_I32, \
-      .min_mv = IOTDATA_NODE_BB_PW_NO_I32, \
-      .max_mv = IOTDATA_NODE_BB_PW_NO_I32, \
-      .capacity_mah = IOTDATA_NODE_BB_PW_NO_U32, \
-      .limit_mw = IOTDATA_NODE_BB_PW_NO_U32, \
-      .ratio_x100 = 0, \
-      .offset_mv = 0 }
-
-extern const blackbox_struct_config_t iotdata_node_blackbox_config_power;
-extern const blackbox_struct_config_t iotdata_node_blackbox_config_power_source;
-extern const blackbox_struct_config_t iotdata_node_blackbox_config_power_detail;
-
 /* iotdata_node_blackbox_clock (the BLACKBOX_CLOCK hook) is already forward-declared by blackbox.h. */
 
 /* Seed the clock. Call ONCE before blackbox_init(). The clock's `seq` lives in the reset-surviving
@@ -288,22 +184,6 @@ int iotdata_node_blackbox_clock_wall(char *out, size_t n);
 /* Convenience: record a lifecycle event against any handle. */
 static inline int iotdata_node_blackbox_lifecycle(blackbox_handle_t *h, iotdata_node_bb_lc_event_t ev, uint8_t reason) {
     return blackbox_insert(h, &iotdata_node_blackbox_config_lifecycle, &(const iotdata_node_bb_lifecycle_t){ (uint8_t)ev, reason });
-}
-
-/* Convenience: record a power state, a rail description, or one detail, against any handle. */
-static inline int iotdata_node_blackbox_power(blackbox_handle_t *h, const iotdata_node_bb_power_event_t *const r) {
-    return blackbox_insert(h, &iotdata_node_blackbox_config_power, r);
-}
-
-static inline int iotdata_node_blackbox_power_source(blackbox_handle_t *h, const iotdata_node_bb_power_source_t *const r) {
-    return blackbox_insert(h, &iotdata_node_blackbox_config_power_source, r);
-}
-
-static inline int iotdata_node_blackbox_power_detail(blackbox_handle_t *h, const uint8_t rail, const char *const key, const char *const value) {
-    iotdata_node_bb_power_detail_t r = { .rail = rail, .key = { 0 }, .value = { 0 } };
-    (void)snprintf(r.key, sizeof(r.key), "%s", key ? key : "");
-    (void)snprintf(r.value, sizeof(r.value), "%s", value ? value : "");
-    return blackbox_insert(h, &iotdata_node_blackbox_config_power_detail, &r);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -431,10 +311,37 @@ static inline blackbox_handle_t *iotdata_node_diagnostics_handle(void) {
    the difference between the two lifecycle events a sleeping node alternates between. Returns
    false if the store could not be opened -- worth logging, but never fatal: a node with no
    recorder still answers a diagnostics request, emptily. */
+/* PERSIST WHAT IS STAGED ON THE WAY OUT, ONCE, FOR EVERY RESTART PATH THERE IS.
+ *
+ * The default policy is BLACKBOX_FLUSH_BATCH_TIME at 60s, which is the right trade on a flash-backed
+ * store -- a write per record would cost wear and milliseconds for no reader's benefit. The price is
+ * that up to a minute of records live only in the pool, and a restart that does not flush loses
+ * them.
+ *
+ * MEASURED ON THE BENCH, 2026-12-04: ten records in, four back after a commanded restart. The node
+ * CONTROL reboot flushes (relay app.c), and the CONSOLE's `boot` does not -- console_restart() in
+ * d_console_esp32.h flushes stdout and calls esp_restart(). Two reboot paths, one of them correct,
+ * which is the same shape as finding 35. Registering the flush as a shutdown handler fixes all of
+ * them at once and keeps the knowledge in ONE place: an OTA's restart and any path added later are
+ * covered without being told. See doc/node.md finding 43.
+ *
+ * IT IS NOT A PANIC HOOK. Nothing runs on a panic or a watchdog, by design -- that is what the
+ * RTC_NOINIT pool is for, and whether a flash-backed store actually recovers it is finding 44. */
+#if defined(D_PLATFORM_HAS_SHUTDOWN_HOOK)
+static void _iotdata_node_diagnostics_on_shutdown(void) {
+    if (_iotdata_node_diagnostics_ready)
+        (void)blackbox_flush(&_iotdata_node_diagnostics_handle);
+}
+#endif
+
 static inline bool _iotdata_node_diagnostics_start(const iotdata_node_bb_lc_event_t ev, const uint8_t reason) {
     iotdata_node_blackbox_begin(); /* seed the clock BEFORE init: see the note on the magic word */
-    if ((_iotdata_node_diagnostics_ready = (blackbox_init(&_iotdata_node_diagnostics_handle, &_iotdata_node_diagnostics_config) == 0)))
+    if ((_iotdata_node_diagnostics_ready = (blackbox_init(&_iotdata_node_diagnostics_handle, &_iotdata_node_diagnostics_config) == 0))) {
         (void)iotdata_node_blackbox_lifecycle(&_iotdata_node_diagnostics_handle, ev, reason);
+#if defined(D_PLATFORM_HAS_SHUTDOWN_HOOK)
+        (void)esp_register_shutdown_handler(_iotdata_node_diagnostics_on_shutdown);
+#endif
+    }
     return _iotdata_node_diagnostics_ready;
 }
 
@@ -518,21 +425,6 @@ static inline void iotdata_node_diagnostics_end(const iotdata_node_bb_lc_event_t
 static inline void iotdata_node_diagnostics_event(const iotdata_node_bb_lc_event_t ev, const uint8_t reason) {
     if (_iotdata_node_diagnostics_ready)
         (void)iotdata_node_blackbox_lifecycle(&_iotdata_node_diagnostics_handle, ev, reason);
-}
-
-static inline void iotdata_node_diagnostics_power(const iotdata_node_bb_power_event_t *const r) {
-    if (_iotdata_node_diagnostics_ready)
-        (void)iotdata_node_blackbox_power(&_iotdata_node_diagnostics_handle, r);
-}
-
-static inline void iotdata_node_diagnostics_power_source(const iotdata_node_bb_power_source_t *const r) {
-    if (_iotdata_node_diagnostics_ready)
-        (void)iotdata_node_blackbox_power_source(&_iotdata_node_diagnostics_handle, r);
-}
-
-static inline void iotdata_node_diagnostics_power_detail(const uint8_t rail, const char *const key, const char *const value) {
-    if (_iotdata_node_diagnostics_ready)
-        (void)iotdata_node_blackbox_power_detail(&_iotdata_node_diagnostics_handle, rail, key, value);
 }
 
 static inline void iotdata_node_diagnostics_flush(void) {
@@ -759,12 +651,6 @@ static inline void iotdata_node_diagnostics_end(__attribute__((unused)) const io
 }
 static inline void iotdata_node_diagnostics_event(__attribute__((unused)) const iotdata_node_bb_lc_event_t ev, __attribute__((unused)) const uint8_t reason) {
 }
-static inline void iotdata_node_diagnostics_power(__attribute__((unused)) const iotdata_node_bb_power_event_t *const r) {
-}
-static inline void iotdata_node_diagnostics_power_source(__attribute__((unused)) const iotdata_node_bb_power_source_t *const r) {
-}
-static inline void iotdata_node_diagnostics_power_detail(__attribute__((unused)) const uint8_t rail, __attribute__((unused)) const char *const key, __attribute__((unused)) const char *const value) {
-}
 static inline void iotdata_node_diagnostics_flush(void) {
 }
 static inline void iotdata_node_diagnostics_enable(__attribute__((unused)) const bool on) {
@@ -818,23 +704,25 @@ static int iotdata_node_bb__dec_lifecycle(__attribute__((unused)) const blackbox
 }
 const blackbox_struct_config_t iotdata_node_blackbox_config_lifecycle = { "LC", iotdata_node_bb__enc_lifecycle, iotdata_node_bb__dec_lifecycle };
 
-/* Power. Fields are positional and MAY BE EMPTY, which sscanf cannot express, so the decoders walk
-   to a field and parse from there -- strtol stops at the comma of its own accord, and an empty
-   field yields the caller's "unknown". The value of a PWD is last so it may contain commas. */
+/* THE FIELD WALKERS, SHARED BY EVERY ADDITION'S DECODER. Fields are positional and MAY BE EMPTY,
+   which sscanf cannot express, so a decoder walks to a field and parses from there -- strtol stops
+   at the comma of its own accord, and an empty field yields the caller's "unknown". `static inline`
+   rather than `static` because an addition that needs none of them must not cost a
+   -Wunused-function: with the power records gone from this file, the LC decoder needs none. */
 
-static const char *iotdata_node_bb__field(const char *in, const int idx) {
+static inline const char *iotdata_node_bb__field(const char *in, const int idx) {
     for (int i = 0; i < idx && in; i++)
         in = (in = strchr(in, ',')) ? in + 1 : NULL;
     return in;
 }
-static bool iotdata_node_bb__field_absent(const char *const f) {
+static inline bool iotdata_node_bb__field_absent(const char *const f) {
     return !f || *f == '\0' || *f == ',' || *f == '\n';
 }
-static long iotdata_node_bb__field_num(const char *const in, const int idx, const long absent) {
+static inline long iotdata_node_bb__field_num(const char *const in, const int idx, const long absent) {
     const char *const f = iotdata_node_bb__field(in, idx);
     return iotdata_node_bb__field_absent(f) ? absent : strtol(f, NULL, 10);
 }
-static void iotdata_node_bb__field_str(const char *const in, const int idx, char *const out, const size_t outlen, const bool to_end) {
+static inline void iotdata_node_bb__field_str(const char *const in, const int idx, char *const out, const size_t outlen, const bool to_end) {
     const char *const f = iotdata_node_bb__field(in, idx);
     out[0] = '\0';
     if (!iotdata_node_bb__field_absent(f)) {
@@ -845,88 +733,12 @@ static void iotdata_node_bb__field_str(const char *const in, const int idx, char
 }
 
 /* An absent numeric field is printed as nothing at all: ",,". */
-#define _IOTDATA_NODE_BB_PW_NUM(buf, val, absent) \
+#define _IOTDATA_NODE_BB_NUM(buf, val, absent) \
     do { \
         (buf)[0] = '\0'; \
         if ((val) != (absent)) \
             (void)snprintf((buf), sizeof(buf), "%ld", (long)(val)); \
     } while (0)
-
-static int iotdata_node_bb__enc_power(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
-    const iotdata_node_bb_power_event_t *r = (const iotdata_node_bb_power_event_t *)data;
-    char mv[12], ua[12], mw[12], pct[5], degc[6];
-    _IOTDATA_NODE_BB_PW_NUM(mv, r->mv, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(ua, r->ua, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(mw, r->mw, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(pct, r->pct, IOTDATA_NODE_BB_PW_NO_PCT);
-    _IOTDATA_NODE_BB_PW_NUM(degc, r->degc, IOTDATA_NODE_BB_PW_NO_DEGC);
-    return snprintf(out, n, "%u,%u,%s,%s,%s,%s,%s,%u", (unsigned)r->event, (unsigned)r->rail, mv, ua, mw, pct, degc, (unsigned)r->flags);
-}
-static int iotdata_node_bb__dec_power(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
-    iotdata_node_bb_power_event_t *r = (iotdata_node_bb_power_event_t *)data;
-    if (iotdata_node_bb__field_absent(iotdata_node_bb__field(in, 1)))
-        return -1; /* event and rail are the only two that are never absent */
-    r->event = (uint8_t)iotdata_node_bb__field_num(in, 0, 0);
-    r->rail = (uint8_t)iotdata_node_bb__field_num(in, 1, IOTDATA_NODE_BB_PW_NO_RAIL);
-    r->mv = (int32_t)iotdata_node_bb__field_num(in, 2, IOTDATA_NODE_BB_PW_NO_I32);
-    r->ua = (int32_t)iotdata_node_bb__field_num(in, 3, IOTDATA_NODE_BB_PW_NO_I32);
-    r->mw = (int32_t)iotdata_node_bb__field_num(in, 4, IOTDATA_NODE_BB_PW_NO_I32);
-    r->pct = (uint8_t)iotdata_node_bb__field_num(in, 5, IOTDATA_NODE_BB_PW_NO_PCT);
-    r->degc = (int8_t)iotdata_node_bb__field_num(in, 6, IOTDATA_NODE_BB_PW_NO_DEGC);
-    r->flags = (uint8_t)iotdata_node_bb__field_num(in, 7, 0);
-    return 0;
-}
-const blackbox_struct_config_t iotdata_node_blackbox_config_power = { "PWE", iotdata_node_bb__enc_power, iotdata_node_bb__dec_power };
-
-static int iotdata_node_bb__enc_power_source(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
-    const iotdata_node_bb_power_source_t *r = (const iotdata_node_bb_power_source_t *)data;
-    char nom[12], lo[12], hi[12], cap[12], lim[12], ratio[8], off[8];
-    _IOTDATA_NODE_BB_PW_NUM(nom, r->nominal_mv, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(lo, r->min_mv, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(hi, r->max_mv, IOTDATA_NODE_BB_PW_NO_I32);
-    _IOTDATA_NODE_BB_PW_NUM(cap, r->capacity_mah, IOTDATA_NODE_BB_PW_NO_U32);
-    _IOTDATA_NODE_BB_PW_NUM(lim, r->limit_mw, IOTDATA_NODE_BB_PW_NO_U32);
-    _IOTDATA_NODE_BB_PW_NUM(ratio, r->ratio_x100, 0);
-    _IOTDATA_NODE_BB_PW_NUM(off, r->offset_mv, 0);
-    return snprintf(out, n, "%u,%u,%u,%u,%u,%u,%u,%s,%s,%s,%s,%s,%s,%s", (unsigned)r->rail, (unsigned)r->from_rail, (unsigned)r->type, (unsigned)r->form, (unsigned)r->hz, (unsigned)r->chem, (unsigned)r->cells, nom, lo, hi, cap, lim, ratio,
-                    off);
-}
-static int iotdata_node_bb__dec_power_source(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
-    iotdata_node_bb_power_source_t *r = (iotdata_node_bb_power_source_t *)data;
-    if (iotdata_node_bb__field_absent(iotdata_node_bb__field(in, 2)))
-        return -1;
-    r->rail = (uint8_t)iotdata_node_bb__field_num(in, 0, IOTDATA_NODE_BB_PW_NO_RAIL);
-    r->from_rail = (uint8_t)iotdata_node_bb__field_num(in, 1, IOTDATA_NODE_BB_PW_NO_RAIL);
-    r->type = (uint8_t)iotdata_node_bb__field_num(in, 2, IOTDATA_NODE_BB_PW_TYPE_UNKNOWN);
-    r->form = (uint8_t)iotdata_node_bb__field_num(in, 3, IOTDATA_NODE_BB_PW_FORM_DC);
-    r->hz = (uint8_t)iotdata_node_bb__field_num(in, 4, 0);
-    r->chem = (uint8_t)iotdata_node_bb__field_num(in, 5, IOTDATA_NODE_BB_PW_CHEM_NONE);
-    r->cells = (uint8_t)iotdata_node_bb__field_num(in, 6, 0);
-    r->nominal_mv = (int32_t)iotdata_node_bb__field_num(in, 7, IOTDATA_NODE_BB_PW_NO_I32);
-    r->min_mv = (int32_t)iotdata_node_bb__field_num(in, 8, IOTDATA_NODE_BB_PW_NO_I32);
-    r->max_mv = (int32_t)iotdata_node_bb__field_num(in, 9, IOTDATA_NODE_BB_PW_NO_I32);
-    r->capacity_mah = (uint32_t)iotdata_node_bb__field_num(in, 10, IOTDATA_NODE_BB_PW_NO_U32);
-    r->limit_mw = (uint32_t)iotdata_node_bb__field_num(in, 11, IOTDATA_NODE_BB_PW_NO_U32);
-    r->ratio_x100 = (uint16_t)iotdata_node_bb__field_num(in, 12, 0);
-    r->offset_mv = (int16_t)iotdata_node_bb__field_num(in, 13, 0);
-    return 0;
-}
-const blackbox_struct_config_t iotdata_node_blackbox_config_power_source = { "PWS", iotdata_node_bb__enc_power_source, iotdata_node_bb__dec_power_source };
-
-static int iotdata_node_bb__enc_power_detail(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
-    const iotdata_node_bb_power_detail_t *r = (const iotdata_node_bb_power_detail_t *)data;
-    return snprintf(out, n, "%u,%s,%s", (unsigned)r->rail, r->key, r->value);
-}
-static int iotdata_node_bb__dec_power_detail(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
-    iotdata_node_bb_power_detail_t *r = (iotdata_node_bb_power_detail_t *)data;
-    if (iotdata_node_bb__field_absent(iotdata_node_bb__field(in, 1)))
-        return -1;
-    r->rail = (uint8_t)iotdata_node_bb__field_num(in, 0, IOTDATA_NODE_BB_PW_NO_RAIL);
-    iotdata_node_bb__field_str(in, 1, r->key, sizeof(r->key), false);
-    iotdata_node_bb__field_str(in, 2, r->value, sizeof(r->value), true);
-    return 0;
-}
-const blackbox_struct_config_t iotdata_node_blackbox_config_power_detail = { "PWD", iotdata_node_bb__enc_power_detail, iotdata_node_bb__dec_power_detail };
 
 /*
  * THE RECORD CLOCK: "seq:up_ms", and ONE clock on every platform.

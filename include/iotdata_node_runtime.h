@@ -54,6 +54,20 @@
 
 #include <assert.h>
 
+/* THE DIAGNOSTICS SEAM, no-opped here so that this header depends on nothing. The real definitions
+   are in iotdata_node_diagnostics_node.h, which an app includes BEFORE this file; the sentinel is
+   how that file turns the wrong order into a build error rather than into a node that silently
+   records nothing. See that header for the whole argument. */
+#ifndef IOTDATA_NODE_DIAG
+/* THE ARGUMENTS ARE DISCARDED UNEXPANDED, which is the point and not laziness: a call site names
+   IOTDATA_NODE_BB_ND_* constants that only iotdata_node_diagnostics_node.h declares, and a macro
+   that discards its arguments never compiles them. So this header stays dependency-free and a
+   build with no recorder costs nothing -- at the price that such a build does not TYPE-CHECK these
+   call sites. Any build with the module in (every dev build, and the unit suite) does. */
+#define IOTDATA_NODE_DIAG(...)       ((void)0)
+#define _IOTDATA_NODE_DIAG_DEFAULTED 1
+#endif
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -79,8 +93,24 @@ _Static_assert((unsigned)IOTDATA_NODE_SETTINGS_DEFAULT_INTERVAL_M *(unsigned)IOT
    forms of "a period is minutes" must agree, or every cadence in the tree is wrong by 1000. */
 _Static_assert((unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_MS == (unsigned)IOTDATA_NODE_SETTINGS_PERIOD_UNIT_S * 1000u, "a period's unit in ms and in s must be the same unit");
 
+/* ONE DIAGNOSTIC RECORD, and it has to be as wide as one can BE. It was 128 while
+   BLACKBOX_LINE_MAX is 160, and blackbox_pull TRUNCATES silently into whatever buffer it is given
+   -- it caps the copy, advances the cursor past the whole record, and returns the short length
+   with no way for a caller to tell a truncated 127-byte record from a real one. So every record
+   between 128 and 160 bytes went over the air with its tail cut off, and a truncated CSV line can
+   still PARSE, one field short, which is the "a plausible wrong value is worse than none" trap
+   again. An FRX of a long frame is exactly such a record. See doc/node.md finding 38.
+   AND THE API GAP IS CLOSED TOO, 2026-12-04: blackbox_pull now returns BLACKBOX_PULL_TOOLONG for a
+   record that did not fit, so the next caller with a narrow buffer is told rather than left to
+   publish a tail-less record. The size below is what makes that return unreachable here.
+   BLACKBOX_LINE_MAX comes from the recorder, so a build with no recorder keeps the old number --
+   it allocates nothing either way, because n->cfg->diag is NULL. */
 #ifndef IOTDATA_NODE_DIAG_RECORD_MAX
-#define IOTDATA_NODE_DIAG_RECORD_MAX 128 /* one diagnostic record: only allocated when a device HAS a recorder */
+#if defined(BLACKBOX_LINE_MAX)
+#define IOTDATA_NODE_DIAG_RECORD_MAX BLACKBOX_LINE_MAX
+#else
+#define IOTDATA_NODE_DIAG_RECORD_MAX 128
+#endif
 #endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -668,10 +698,11 @@ static inline void iotdata_node_window_end(iotdata_node_t *const n) {
 // Length 0 is a valid answer, so callers test for -1 and never for 0.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline void iotdata_node_add_str(iotdata_kvr_t *const kv, const uint8_t key, const char *const s) {
-    if (kv && s && *s != '\0')
-        iotdata_kvr_add_str(kv, key, s);
-}
+/* `iotdata_node_add_str()` lived here -- a skip-the-empty-string wrapper over iotdata_kvr_add_str()
+   -- and was deleted 2026-12-04 with no caller anywhere in any repo, no suite naming it, and no
+   production site: the one thing the audit of 274 functions classified as dead rather than thin
+   (doc/node.md finding 29). Every builder that wants the behaviour writes the test it needs, and a
+   wrapper nothing calls is a decision nobody has made. */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -708,7 +739,8 @@ static inline bool iotdata_node_receive_append(iotdata_node_t *const n, iotdata_
         it is not worth having without the holder half -- a stated delay is held until the next snoop
         rather than woken for, so it would cost a delivery instead of earning one. A node that wants
         to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
-        const size_t kvlen = iotdata_node_receive_build(n->_rxbuf, sizeof(n->_rxbuf), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
+        const size_t kvlen =
+            iotdata_node_receive_build(n->_rxbuf, sizeof(n->_rxbuf), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
         return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, n->_rxbuf, (uint8_t)kvlen) == IOTDATA_OK;
     }
     return false;
@@ -957,8 +989,18 @@ static inline int iotdata_node_build_diagnostics(const iotdata_node_t *const n, 
         uint8_t packed = 0;
         bool more = false;
         if (n->cfg->diag) {
-            static char rec[IOTDATA_NODE_DIAG_RECORD_MAX]; // XXX
-            size_t cursor = 0, reclen;
+            static char rec[IOTDATA_NODE_DIAG_RECORD_MAX];
+            /* RESUME WHERE THE LAST CHUNK STOPPED, which this builder did not do until 2026-12-04.
+               `cursor` was a LOCAL initialised to 0 on every call, so the second chunk of a paged
+               DIAGNOSTICS report walked the store from the beginning and sent the SAME records
+               again -- for ever, while index and total on the wire claimed progress. Four other
+               builders (VARIANT, CONFIG, the mesh tables, content manifests) all read p->cursor;
+               this was the only one that did not, and it is the subject whose dump is the most
+               likely in the tree to need a second frame. See doc/node.md finding 37.
+               The partial's cursor is 32-bit and a store offset is a size_t: these nodes have a
+               few KB of pool or a few hundred KB of flash, so the narrowing is safe -- but it is a
+               narrowing, which is why it is written out rather than implied. */
+            size_t cursor = p ? (size_t)p->cursor : 0u, reclen;
             iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAG_BLACKBOX);
             while ((reclen = n->cfg->diag(&cursor, rec, sizeof(rec))) > 0) {
                 if (reclen > 255u || kv.len + 2u + reclen > size) {
@@ -968,6 +1010,8 @@ static inline int iotdata_node_build_diagnostics(const iotdata_node_t *const n, 
                 iotdata_kvr_add(&kv, IOTDATA_NODE_DIAGNOSTICS_DATA, rec, (uint8_t)reclen);
                 packed++;
             }
+            if (p)
+                p->cursor = more ? (uint32_t)cursor : 0u; /* 0: the store is drained, a later request starts again */
         }
         if (p) {
             p->chunk = packed;
@@ -1198,31 +1242,44 @@ static inline bool iotdata_node_report_paged(iotdata_node_t *const n, const uint
         const int kvlen = iotdata_node_build(n, type, n->_kvbuf, room < sizeof(n->_kvbuf) ? room : sizeof(n->_kvbuf), sel, sellen, partial);
         if (kvlen < 0) {
             n->stat_reports_failed++;
+            /* A SUBJECT THAT WOULD NOT BUILD, which is the gap findings 1 and 15 both live in: the
+               node accepted the question, counted it, and produced nothing. The counter says how
+               many; this says WHICH. */
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, 0, IOTDATA_NODE_BB_ND_INVALID);
             return false;
         }
+        IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, iotdata_node_partial_needed(partial) ? IOTDATA_NODE_BB_ND_PARTIAL : (kvlen == 0 ? IOTDATA_NODE_BB_ND_EMPTY : IOTDATA_NODE_BB_ND_OK));
         size_t len = 0;
         if (iotdata_encode_begin(&n->_encoder, n->_packet, budget, 0, n->station, n->sequence) != IOTDATA_OK) {
             n->stat_reports_failed++;
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_NOSPACE);
             return false;
         }
         if (iotdata_node_partial_needed(partial) && !iotdata_node_partial_emit(&n->_encoder, partial)) {
             n->stat_reports_failed++;
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_NOSPACE);
             return false;
         }
         if (iotdata_encode_tlv(&n->_encoder, type, n->_kvbuf, (uint8_t)kvlen) != IOTDATA_OK) {
             n->stat_reports_failed++;
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_NOSPACE);
             return false;
         }
         if (iotdata_encode_end(&n->_encoder, &len) != IOTDATA_OK) {
             n->stat_reports_failed++;
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_BUILD, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_NOSPACE);
             return false;
         }
         n->stat_reports++;
         if (n->cfg->tx(n->_packet, len)) {
             iotdata_node_sequence_used(n);      /* only now: the rule is that a refused frame consumes nothing */
             iotdata_node_partial_sent(partial); /* only now: a refused frame must not skip its records */
+            IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_TRANSMIT, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)len, IOTDATA_NODE_BB_ND_OK);
             return true;
         }
+        /* BUILT AND NOT SENT, and the two are worth telling apart: everything above this line is
+           the node's own doing, and this is the radio's. `stat_reports` has already counted it. */
+        IOTDATA_NODE_DIAG(type, IOTDATA_NODE_BB_ND_TRANSMIT, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)len, IOTDATA_NODE_BB_ND_NOSPACE);
     }
     return false;
 }
@@ -1289,9 +1346,16 @@ static inline void iotdata_node_process_request(iotdata_node_t *const n, const u
             report, and a subject we do not implement is unknown rather than serviced */
             if (iotdata_node_tlv_is_reportable(subject)) {
                 n->stat_requests++;
+                /* ASKED, recorded BEFORE the answer: the pair of records either side of this one is
+                   what shows a request that was accepted and never answered. The station is
+                   deliberately absent -- a down frame carries its TARGET, not its origin, so this
+                   layer genuinely does not know who asked. */
+                IOTDATA_NODE_DIAG(subject, IOTDATA_NODE_BB_ND_REQUEST, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)vlen, IOTDATA_NODE_BB_ND_OK);
                 (void)iotdata_node_report_select(n, subject, (vlen > 0u) ? val : NULL, vlen);
-            } else
+            } else {
                 n->stat_unknown++; /* a proprietary subject, or one from a newer manager: skipped, not fatal */
+                IOTDATA_NODE_DIAG(subject, IOTDATA_NODE_BB_ND_REQUEST, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)vlen, IOTDATA_NODE_BB_ND_UNKNOWN);
+            }
         }
     }
 }
@@ -1354,7 +1418,12 @@ static inline void iotdata_node_process_settings(iotdata_node_t *const n, const 
         if (n->cfg->settings && iotdata_node_settings_apply(n->cfg->settings, kv, kvlen)) {
             (void)iotdata_node_settings_commit(n->cfg->settings, n->cfg->state);
             (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(n->cfg->settings));
-        }
+        } else
+            /* APPLY RETURNED FALSE, which is NOT a failure and is the trap §1.9 names: a frame
+               every field of which was already the node's value, or was pinned, changes nothing
+               and says so. The per-key records from iotdata_node_settings_apply() are what tell
+               those apart; this one says the frame arrived and moved nothing. */
+            IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_SETTINGS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_EMPTY);
         (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
     }
 }
@@ -1413,12 +1482,14 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
             const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
             if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONFIG) {
                 iotdata_node_process_config(n, t->raw, t->length, reboot_out);
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_REQUEST) {
                 iotdata_node_process_request(n, t->raw, t->length);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
                 iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTROL, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_SETTINGS) {
                 iotdata_node_process_settings(n, t->raw, t->length, reboot_out);
@@ -1428,9 +1499,15 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
                 what some content IS, and whether it ever wants the bytes is its own decision, taken
                 later and on its own power budget. */
                 n->cfg->content(t->raw, t->length, now_ms);
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
-            } else
+            } else {
                 n->stat_unknown++;
+                /* THE ONE THAT MATTERS MOST HERE: a TLV this node has no handler for. The counter
+                   has never said WHICH, and a frame that arrives, decodes and is then dropped
+                   whole looks identical to one that was never heard. */
+                IOTDATA_NODE_DIAG(t->type, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_UNKNOWN);
+            }
         }
     }
     return acted;

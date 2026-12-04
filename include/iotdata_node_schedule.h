@@ -130,10 +130,28 @@ static inline const iotdata_node_settings_t *_iotdata_node_sched_settings(const 
     return n->sched_settings ? n->sched_settings : (n->cfg ? n->cfg->settings : NULL);
 }
 
-/* WHOSE EMITTER. See iotdata_node_schedule_report_fn. */
-static inline bool _iotdata_node_sched_emit(iotdata_node_t *const n, const uint8_t subject, const uint8_t *const sel, const uint8_t sellen, const uint32_t now_ms) {
+/* THE DIAGNOSTICS SEAM -- no-opped here, defined by iotdata_node_diagnostics_node.h when an app
+   includes that BEFORE this header. See it for why this is a macro and not a function pointer. */
+#ifndef IOTDATA_NODE_DIAG_SCHEDULE
+#define IOTDATA_NODE_DIAG_SCHEDULE(...)  ((void)0)
+#define _IOTDATA_NODE_DIAG_DEFAULTED 1
+#endif
+
+/* WHOSE EMITTER. See iotdata_node_schedule_report_fn.
+ *
+ * AND THE ONE PLACE EVERY UNPROMPTED REPORT PASSES THROUGH, which is why the record is here and
+ * not at the call site: a report that fires is the one event in the node with no asker to name it,
+ * so without this the log shows a transmission and nothing about WHY. The trigger is the answer
+ * and it is the caller's to supply -- see _iotdata_node_sched_fire. */
+static inline bool _iotdata_node_sched_emit_rule(iotdata_node_t *const n, const uint8_t subject, const uint8_t *const sel, const uint8_t sellen, const uint32_t now_ms, __attribute__((unused)) const uint8_t trigger) {
     assert(n);
-    return n->sched_report ? n->sched_report(n->sched_ctx, subject, sel, sellen, now_ms) : iotdata_node_report_select(n, subject, sel, sellen);
+    const bool ok = n->sched_report ? n->sched_report(n->sched_ctx, subject, sel, sellen, now_ms) : iotdata_node_report_select(n, subject, sel, sellen);
+    IOTDATA_NODE_DIAG_SCHEDULE(subject, trigger, sellen, ok ? IOTDATA_NODE_BB_ND_OK : IOTDATA_NODE_BB_ND_NOTREADY);
+    return ok;
+}
+
+static inline bool _iotdata_node_sched_emit(iotdata_node_t *const n, const uint8_t subject, const uint8_t *const sel, const uint8_t sellen, const uint32_t now_ms) {
+    return _iotdata_node_sched_emit_rule(n, subject, sel, sellen, now_ms, 0u);
 }
 
 /* Say whose rules and whose emitter, for a node layer that is not this header's. Call it before
@@ -483,7 +501,7 @@ static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uin
                             rule onto a selection and asks. `specific` is NOT projected: see the projection. */
                             uint8_t sel[IOTDATA_NODE_SELECT_KEYS_MAX];
                             const uint8_t sellen = _iotdata_node_sched_select(set->report[ri].subject, r->scope, sel, (uint8_t)sizeof(sel));
-                            if (_iotdata_node_sched_emit(n, set->report[ri].subject, sellen ? sel : NULL, sellen, now_ms)) {
+                            if (_iotdata_node_sched_emit_rule(n, set->report[ri].subject, sellen ? sel : NULL, sellen, now_ms, r->trigger)) {
                                 n->sched_last_ms[ri][j] = now_ms;
                                 n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
                                 n->sched_tries[ri][j] = 0;

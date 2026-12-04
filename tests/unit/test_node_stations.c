@@ -70,6 +70,20 @@ static void test_kind(void) {
     CHECK(t.s[0].kind == STATION_KIND_RELAY, "UNKNOWN does not overwrite a known kind");
     stations_note_kind(&t, 0x999, STATION_KIND_GATEWAY); /* absent: must not crash or invent a row */
     CHECK(stations_count(&t) == 1, "noting an absent station adds nothing");
+
+    /* AND THE WORD FOR EACH KIND, which had no assertion anywhere until 2026-12-04 (doc/node.md
+       finding 29). It is a second table over the same enum and nothing made the two agree: a kind
+       added without a case here falls to the default and every station of that kind renders "?",
+       which a reader reads as "we have not heard enough from it yet" rather than as a missing case.
+       Every value named, every name distinct, and the fallthrough asserted as itself. */
+    CHECK(strcmp(station_kind_name(STATION_KIND_GATEWAY), "GATE") == 0, "a gateway is GATE");
+    CHECK(strcmp(station_kind_name(STATION_KIND_RELAY), "RLAY") == 0, "a relay is RLAY");
+    CHECK(strcmp(station_kind_name(STATION_KIND_SENSOR), "SENS") == 0, "a sensor is SENS");
+    CHECK(strcmp(station_kind_name(STATION_KIND_UNKNOWN), "?") == 0, "and one we cannot place is ? -- the state every station starts in");
+    CHECK(strcmp(station_kind_name((station_kind_t)42), "?") == 0, "as is a kind this table was never taught, which is why ? must not also mean a missing case");
+    /* FOUR WIDTHS THE SAME, because these line up in a column in `node stat` and in a dump: the
+       three real ones are four characters and must stay so. */
+    CHECK(strlen(station_kind_name(STATION_KIND_GATEWAY)) == 4 && strlen(station_kind_name(STATION_KIND_RELAY)) == 4 && strlen(station_kind_name(STATION_KIND_SENSOR)) == 4, "every named kind is four characters wide, which is what makes a table a table");
 }
 
 static void test_full_table_evicts_oldest(void) {

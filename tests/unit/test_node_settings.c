@@ -386,7 +386,10 @@ static void test_pinning(void) {
 
     /* --- nothing is pinned to begin with, which is the precondition every assertion below needs - */
     CHECK(!iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION), "a fresh process pins no station");
-    CHECK(!iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_WINDOW), "nor the window");
+    /* THE WINDOW IS PINNED BY ITS SUBJECT AND NOT BY A SCALAR BIT, which is what PIN_WINDOW's
+       deletion says (finding 30): it is RECEIVE's own ON_PERIOD rule, so pin_report(RECEIVE) is
+       the only thing that protects it, and asking about a scalar bit was asking the wrong axis. */
+    CHECK(!iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_RECEIVE), "nor the window, which is RECEIVE's rule and pinned as one");
     CHECK(!iotdata_node_settings_report_is_pinned(IOTDATA_NODE_TLV_STATUS), "nor any subject's schedule");
 
     /* --- A STATION OFF THE AIR IS ADOPTED WHILE UNPINNED, which is the half that proves the next
@@ -469,6 +472,53 @@ static void test_pinning(void) {
         CHECK(any_subject_pinned, "and a key ABOVE the scalar count reads the per-subject mask, so the two halves of the index are wired to the two different masks");
         CHECK(!iotdata_node_settings_key_is_pinned(IOTDATA_NODE_SETTINGS_KEY_COUNT + 5), "while a key past the end is not pinned rather than reading off the end of either");
         CHECK(!iotdata_node_settings_key_is_pinned(-1), "and nor is a negative index");
+    }
+
+    /* --- AND THE KEY-LEVEL WRITE, WHICH IS THE ONE REAL CALLER AND HAD NO ASSERTION AT ALL.
+           This group pins through pin() and pin_report() and reads back through key_is_pinned(), so
+           the by-key-INDEX entry point -- iotdata_node_settings_key_pin(), the gateway's argv
+           pinning at iotdata_gateway_conf.h:250 and nothing else -- was never called by anything
+           (doc/node.md finding 29; §1.9 had claimed this family was covered whole, which is finding
+           18's shape in an entry written to fix finding 18).
+           WHAT CAN GO WRONG IS THE BOUNDARY, in the direction that is silent: an index mapped to
+           the wrong mask pins SOMETHING, so an operator's `-D` still reports as protected while the
+           value it names moves off the air. So each half is pinned by index and read back on the
+           mask it belongs to, and on the other one too. ---------------------------------------- */
+    {
+        /* A SUBJECT NOBODY HAS PINNED YET, found rather than assumed: this file pins STATUS above
+           and there is no unpin, so the first unpinned reportable subject is the only safe target
+           and asserting the precondition is what makes the flip below mean anything. */
+        int key = -1;
+        uint8_t subject = 0;
+        for (int i = IOTDATA_NODE_SETTINGS_SCALAR_COUNT; i < IOTDATA_NODE_SETTINGS_KEY_COUNT && key < 0; i++) {
+            const uint8_t sub = _iotdata_node_settings_key_subject(i);
+            if (iotdata_node_tlv_is_reportable(sub) && !iotdata_node_settings_report_is_pinned(sub)) {
+                key = i;
+                subject = sub;
+            }
+        }
+        CHECK(key >= 0, "there is a reportable subject whose schedule nothing has pinned");
+        CHECK(!iotdata_node_settings_key_is_pinned(key), "and its key reads as unpinned, which is this assertion's precondition");
+        iotdata_node_settings_key_pin(key);
+        CHECK(iotdata_node_settings_key_is_pinned(key), "pinning BY KEY INDEX pins it");
+        CHECK(iotdata_node_settings_report_is_pinned(subject), "and it landed in the per-SUBJECT mask, which is where a schedule key is consulted");
+
+        /* AND THE SCALAR HALF LANDS IN THE OTHER MASK. Key 0 is the station and is already pinned
+           here, so what is asserted is that the write is idempotent and does not spill: a scalar
+           index must not reach the report mask, or one `-D station=` would freeze a schedule. */
+        const uint32_t reports_before = _iotdata_node_settings_pin_report;
+        iotdata_node_settings_key_pin(0);
+        CHECK(iotdata_node_settings_is_pinned(IOTDATA_NODE_SETTINGS_PIN_STATION), "pinning key 0 pins the station scalar");
+        CHECK(_iotdata_node_settings_pin_report == reports_before, "and touches no subject's schedule: the two halves of the index are two masks and nothing crosses");
+
+        /* OUT OF RANGE PINS NOTHING -- both ends, and neither may reach a mask. A negative index
+           shifted into a mask is undefined behaviour, which is the reason this guard exists. */
+        const uint8_t scalars_before = _iotdata_node_settings_pin;
+        const uint32_t reports_after = _iotdata_node_settings_pin_report;
+        iotdata_node_settings_key_pin(-1);
+        iotdata_node_settings_key_pin(IOTDATA_NODE_SETTINGS_KEY_COUNT);
+        iotdata_node_settings_key_pin(IOTDATA_NODE_SETTINGS_KEY_COUNT + 99);
+        CHECK(_iotdata_node_settings_pin == scalars_before && _iotdata_node_settings_pin_report == reports_after, "an index outside the vocabulary pins nothing at all, at either end");
     }
 
     /* --- FREEZE: the restore-to image, which is the only way anything can say what a default WAS.

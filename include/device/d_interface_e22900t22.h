@@ -265,10 +265,32 @@ void _lora_pins_disable(void) {
 #define _LORA_TX_GUARD_USB_MS 400
 #endif
 
+/* 0 MEANS "NO GUARD HAS EVER BEEN SET", AND IT HAS TO BE TESTED FOR RATHER THAN SUBTRACTED FROM.
+ *
+ * THIS COST THE BENCH A MORNING (2026-12-04) and would have cost a remote site far more, because it
+ * is a TIME BOMB with a 24.855-day fuse that only goes off on a RESTART.
+ *
+ * hw_time_ms() is the low 32 bits of monotonic uptime in milliseconds. The usual
+ * `(int32_t)(now - then) >= 0` idiom is correct for two instants CLOSE TOGETHER -- that is the
+ * whole point of the cast, and it survives the wrap at 49.7 days. It is NOT correct when `then` is
+ * 0, because 0 is not an instant: once uptime passes 2^31 ms the difference is a number near
+ * -2^31, the cast makes it NEGATIVE, and a module that is perfectly ready reports busy FOR EVER.
+ *
+ * So a gateway with a USB radio ran fine for 25 days and then could not transmit a single frame
+ * after its next restart -- while still RECEIVING normally, because the read path has no guard.
+ * It announced itself as `lora_wait_ready: timeout (module still busy)`, which points at the
+ * hardware, and it would have cleared up on its own at 49.7 days of uptime. The host it was found
+ * on had crossed the boundary 16 hours earlier; the process running at the time had started before
+ * that and was unaffected, because every successful write leaves the guard a few hundred ms behind
+ * `now` where the arithmetic is sound.
+ *
+ * THE REST OF THE TREE ALREADY KNOWS THIS RULE: d_module_buffers.h tests `expiry_ms != 0` before
+ * the same comparison and iotdata_node_content_manifest.h tests `advertised_ms != 0u` AND the sign
+ * of the result. This was the one site that subtracted from an unset instant. */
 static uint32_t _lora_tx_guard_until_ms = 0;
 
 bool lora_is_ready(void) {
-    return _LORA_IS_USB() ? ((int32_t)(hw_time_ms() - _lora_tx_guard_until_ms) >= 0) : hw_gpio_get(PIN_DEVICE_LORA_AUX);
+    return _LORA_IS_USB() ? (_lora_tx_guard_until_ms == 0u || (int32_t)(hw_time_ms() - _lora_tx_guard_until_ms) >= 0) : hw_gpio_get(PIN_DEVICE_LORA_AUX);
 }
 
 static inline void _lora_settle(void) {
@@ -796,7 +818,13 @@ esp_err_t lora_write(const uint8_t *const data, const size_t len) {
     // Block until the UART has physically clocked every byte out to the module
     ESP_RETURN_ON_ERROR(hw_uart_wait_tx_done(E22_UART_PORT, _LORA_CMD_TIMEOUT_MS), __tag_device_e22900t22, "write: tx drain");
     if (_LORA_IS_USB())
-        _lora_tx_guard_until_ms = hw_time_ms() + _LORA_TX_GUARD_USB_MS;
+        {
+            /* AND THE GUARD IS NEVER STORED AS 0, which would read as "unset" above. One instant
+               in 2^32 lands there and the hole is a single skipped guard, but closing it costs a
+               line and leaves nothing to reason about later. */
+            const uint32_t until_ms = hw_time_ms() + _LORA_TX_GUARD_USB_MS;
+            _lora_tx_guard_until_ms = until_ms ? until_ms : 1u;
+        }
 #if LORA_RX_FORENSICS
     _lora_tx_last_ms = hw_time_ms();
 #endif

@@ -22,15 +22,18 @@
 #endif
 #include "iotdata_node_status_content.h"
 #include "iotdata_node_status.h"
-#include "iotdata_node_settings.h"
-#include "iotdata_node_config.h"
 #include "iotdata_node_control.h"
-#define IOTDATA_NODE_DIAGNOSTICS 2
-#define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
-#include "iotdata_node_diagnostics.h"
+#include "iotdata_node_config.h"
 #include "iotdata_node_content.h"
 #include "iotdata_node_content_manifest.h"
 #include "iotdata_node_content_ota.h"
+#define IOTDATA_NODE_DIAGNOSTICS 2
+#define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
+#include "iotdata_node_diagnostics.h"
+#include "iotdata_node_diagnostics_power.h"
+#include "iotdata_node_diagnostics_frame.h"
+#include "iotdata_node_diagnostics_node.h"
+#include "iotdata_node_settings.h"
 
 // console
 #include "iotdata_node_console.h"
@@ -101,10 +104,28 @@ static inline bool iotdata_node_platform_begin(const iotdata_node_platform_conf_
         char buf[_BUF_SIZ];
 #undef _BUF_SIZ
 #undef _BUF_MAX
-        _IOTDATA_NODE_PLATFORM_PRINT(conf, PLATFORM_LOG_INFO, "version", iotdata_node_version_str(buf, IOTDATA_NODE_VERSION_STR_MAX + 1, &(const iotdata_node_version_t){ .caps = conf->caps }));
+        /* THE STRING IS BUILT BEFORE ANYBODY IS TOLD IT, and that is a fix rather than a style:
+           _IOTDATA_NODE_PLATFORM_PRINT evaluates its argument only `if (conf->print_fn)`, so with
+           the call nested inside it a boot with NO print hook left `buf` untouched -- and the
+           recorder below then wrote UNINITIALISED STACK into an NDT as this node's version. Seen as
+           `NDT,8:...,version,0PԆ` the first time the facade was driven without a console (the new
+           test_node_platform.c, which is what found it), and the record travels over the air, so it
+           is a stack leak and not merely a wrong string. All five applications pass a print_fn
+           today, which is why it had never fired; the record must not depend on whether anybody is
+           listening, which is the whole point of the pair. doc/node.md finding 46. */
+        (void)iotdata_node_version_str(buf, IOTDATA_NODE_VERSION_STR_MAX + 1, &(const iotdata_node_version_t){ .caps = conf->caps });
+        _IOTDATA_NODE_PLATFORM_PRINT(conf, PLATFORM_LOG_INFO, "version", buf);
+        /* AND INTO THE RECORDER, which is the point of the whole startup pair: a log line is gone
+           the moment the console is unplugged, and the one question asked of every returned node is
+           "what was it RUNNING". The ND says a boot happened and the NDT says what it was, which is
+           why the escape-hatch record exists -- a version string has no fixed field to live in. */
+        IOTDATA_NODE_DIAG_TEXT(IOTDATA_NODE_TLV_VERSION, "version", buf);
+        IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_BB_ND_STARTUP, IOTDATA_NODE_BB_ND_NO_STATION, 0, iotdata_node_version_stamp_is_real() ? IOTDATA_NODE_BB_ND_OK : IOTDATA_NODE_BB_ND_INVALID);
         if (!iotdata_node_version_stamp_is_real())
             _IOTDATA_NODE_PLATFORM_PRINT(conf, PLATFORM_LOG_WARN, "version", "build stamp is unset -- this binary cannot say when it was built");
-        _IOTDATA_NODE_PLATFORM_PRINT(conf, PLATFORM_LOG_INFO, "firmware", iotdata_node_firmware_str(buf, IOTDATA_NODE_FIRMWARE_STR_MAX + 1));
+        (void)iotdata_node_firmware_str(buf, IOTDATA_NODE_FIRMWARE_STR_MAX + 1);
+        _IOTDATA_NODE_PLATFORM_PRINT(conf, PLATFORM_LOG_INFO, "firmware", buf);
+        IOTDATA_NODE_DIAG_TEXT(IOTDATA_NODE_TLV_VERSION, "firmware", buf);
 
         return true;
     }
