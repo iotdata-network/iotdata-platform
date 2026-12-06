@@ -484,7 +484,7 @@ static void test_who_ignores_an_offer_and_why(void) {
     setup();
     (void)plant(gw, GW_IMAGE, 448u, 0x11u);
     CHECK(iotdata_node_content_manifest_author(&gw->offers, &gw->content, GW_IMAGE, "image", 0u, 1440u, GW_SIG, now_ms) == IOTDATA_NODE_CONTENT_OK, "an offer exists");
-    CHECK(filter_insert(&node[2].filter, SEN1, FILTER_BLOCK, FILTER_MANUAL), "sensor1 blocks its own id, as a test rig would");
+    CHECK(filter_insert(&node[2].filter, 0u, SEN1, FILTER_BLOCK), "sensor1 blocks its own id, as a test rig would");
     CHECK(advertise(gw, GW_IMAGE, SEN1) == 0, "the unicast offer is refused");
     CHECK(node[2].filter.stat_blocked == 1u, "and counted as blocked, so it is visible rather than silent");
 
@@ -493,7 +493,7 @@ static void test_who_ignores_an_offer_and_why(void) {
     setup();
     (void)plant(gw, GW_IMAGE, 448u, 0x11u);
     CHECK(iotdata_node_content_manifest_author(&gw->offers, &gw->content, GW_IMAGE, "image", 0u, 1440u, GW_SIG, now_ms) == IOTDATA_NODE_CONTENT_OK, "an offer exists");
-    CHECK(filter_insert(&node[2].filter, RLY, FILTER_ALLOW, FILTER_MANUAL), "sensor1 whitelists the relay alone");
+    CHECK(filter_insert(&node[2].filter, 0u, RLY, FILTER_ALLOW), "sensor1 whitelists the relay alone");
     CHECK(advertise(gw, GW_IMAGE, IOTDATA_STATION_BROADCAST) == 3, "and still takes a broadcast offer");
 
     /* 4. NONSENSE. A value that is not a manifest makes no row and is counted: a node being told
@@ -887,7 +887,7 @@ static void test_a_node_is_told_over_the_air_to_offer_what_it_holds(void) {
 
     /* the gateway tells it to start offering that file */
     uint8_t n = build_set(LOCAL, 5u, "logs-0.1");
-    CHECK(air_command(gw, SEN1, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "a MANIFEST_SET goes out addressed to the sensor");
+    CHECK(air_command(gw, SEN1, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "a MANIFEST_SET goes out addressed to the sensor");
     CHECK(sen->commanded == 1u && sen->declined == 0u, "the sensor carries it out");
 
     const iotdata_node_content_manifest_t *row = iotdata_node_content_manifest_find(&sen->offers, LOCAL);
@@ -924,7 +924,7 @@ static void test_a_manifest_set_over_the_air_is_refused_for_the_right_reasons(vo
        somebody else's refuses -- and this is the check at the point the command is processed,
        which is the only place it can be made: the command is legitimate, the id is not. */
     uint8_t n = build_set(0x001ABCu, 5u, "not-ours");
-    CHECK(air_command(gw, SEN1, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "the gateway names an id out of its OWN range");
+    CHECK(air_command(gw, SEN1, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "the gateway names an id out of its OWN range");
     CHECK(sen->commanded == 0u && sen->declined == 1u, "the sensor refuses it");
     CHECK(sen->refusal != NULL && strstr(sen->refusal, "another station") != NULL, "saying that the id belongs to another station, which is the useful answer");
     CHECK(iotdata_node_content_manifest_find(&sen->offers, 0x001ABCu) == NULL, "and no offer is made");
@@ -934,7 +934,7 @@ static void test_a_manifest_set_over_the_air_is_refused_for_the_right_reasons(vo
     sen->declined = 0u;
     sen->refusal = NULL;
     n = build_set(0x57D0FFu, 5u, "nothing-here");
-    CHECK(air_command(gw, SEN1, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "an id in the sensor's own range, but holding nothing");
+    CHECK(air_command(gw, SEN1, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n) > 0, "an id in the sensor's own range, but holding nothing");
     CHECK(sen->commanded == 0u && sen->declined == 1u, "refused as well");
     CHECK(iotdata_node_content_manifest_find(&sen->offers, 0x57D0FFu) == NULL, "with nothing left behind");
 
@@ -943,10 +943,10 @@ static void test_a_manifest_set_over_the_air_is_refused_for_the_right_reasons(vo
     const uint32_t LOCAL = 0x57D00Bu;
     CHECK(plant(sen, LOCAL, 96u, 0x44u) != 0u, "a file the sensor holds");
     n = build_set(LOCAL, 5u, "briefly-0.1");
-    (void)air_command(gw, SEN1, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n);
+    (void)air_command(gw, SEN1, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n);
     CHECK(iotdata_node_content_manifest_find(&sen->offers, LOCAL) != NULL, "offered, when told to be");
     n = build_set(LOCAL, 0u, "briefly-0.1");
-    (void)air_command(gw, SEN1, IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n);
+    (void)air_command(gw, SEN1, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set_args, n);
     const iotdata_node_content_manifest_t *const row = iotdata_node_content_manifest_find(&sen->offers, LOCAL);
     CHECK(row == NULL || row->expiry_m == 0u, "and withdrawn by an expiry of zero, told the same way");
 }

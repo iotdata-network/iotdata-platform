@@ -44,6 +44,16 @@ static int fails = 0;
 #include "iotdata_node_config_down.h" /* and now iotdata_node_config_down_apply() */
 #include "iotdata_node_config_mesh.h" /* and now the cross-entry validator bodies */
 
+/* ONE CONFIG RECORD, by hand: [key][vlen][value] -- a plain kvr entry since 2026-12-06, with no
+   type on the wire. It was [id:12][type:4][value], which is why these tests used to compose a u16
+   `rec` first; the receiving node reads the key against its own table to know the width. */
+static size_t rec_u8(uint8_t *const b, const uint8_t id, const uint8_t v) {
+    b[0] = id;
+    b[1] = 1u; /* one byte of value */
+    b[2] = v;
+    return 3u;
+}
+
 static bool set_one(datastore_t *const ds, const uint16_t id, const uint64_t u) {
     iotdata_node_config_update_t up;
     iotdata_node_config_update_begin(&up, false);
@@ -60,17 +70,28 @@ int main(void) {
     /* the build-time switch in iotdata_node_config.h is what actually proves this: a reused id is a
        duplicate case label and this file would not have compiled. The count is the visible half. */
     CHECK(IOTDATA_NODE_CFG_COUNT == 31, "three down + four common + twelve relay + nine ack + three gateway");
-    CHECK(IOTDATA_NODE_CFG_DOWN_TTL_MIN == 0x020, "the downstream hold store at 0x020 -- not mesh: a gateway with no mesh still holds");
-    CHECK(IOTDATA_NODE_CFG_MESH_ENABLE == 0x040, "common is based at 0x040");
-    CHECK(IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB == 0x051, "relay at 0x05x");
+    /* THE BLOCKS MOVED ON 2026-12-06, when a row id became an 8-bit kvr key. They were nibble-
+       aligned over a twelve-bit space and forty-four of them sat above 0x80 -- which is the DEVICE's
+       half now, so the offered blocks came down into 0x00..0x7F and the spacing tightened from
+       sixteen to eight. Mesh is one contiguous run of 28 rather than four nibble blocks; the
+       sub-groups are still in order inside it, and the order is what these assertions pin. */
+    CHECK(IOTDATA_NODE_CFG_DOWN_TTL_MIN == 0x00, "the downstream hold store based at 0x00 -- not mesh: a gateway with no mesh still holds");
+    CHECK(IOTDATA_NODE_CFG_MESH_ENABLE == 0x18, "mesh is based at 0x18, and common leads it");
+    CHECK(IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB == 0x1D, "relay follows common");
     /* the round counts KEPT the ids their millisecond predecessors held -- the one recorded
        exception to never-reuse, taken while nothing deployed can be confused by it. See the note
-       in iotdata_node_config_mesh.h and NOTES_ISSUES.md I.1. */
-    CHECK(IOTDATA_NODE_CFG_MESH_PEER_TTL_ROUNDS == 0x042 && IOTDATA_NODE_CFG_MESH_PARENT_MISS_ROUNDS == 0x050, "same ids, new unit");
-    CHECK(IOTDATA_NODE_CFG_MESH_REPORT_PEERS_MS == 0x05B, "the neighbour-report cadence paces a FRAME, so it is mesh config and not the app's");
-    CHECK(IOTDATA_NODE_CFG_MESH_BEACON_INTERVAL_S == 0x060, "gateway at 0x060");
-    CHECK(IOTDATA_NODE_CFG_MESH_ACK_DIRECT == 0x061 && IOTDATA_NODE_CFG_MESH_ACK_DIRECT_SLOT == 0x062, "the direct ack with it: a gateway's, so 0x06x");
-    CHECK(IOTDATA_NODE_CFG_MESH_ACK_MAX_RETRIES == 0x070, "the relay ack block at 0x070 -- a SECOND range, not a renumbering of the first");
+       in iotdata_node_config_mesh.h and NOTES_ISSUES.md I.1. The renumber preserved their ORDER,
+       which is all that exception was ever about. */
+    CHECK(IOTDATA_NODE_CFG_MESH_PEER_TTL_ROUNDS == 0x1A && IOTDATA_NODE_CFG_MESH_PARENT_MISS_ROUNDS == 0x1C, "adjacent still, new unit");
+    CHECK(IOTDATA_NODE_CFG_MESH_REPORT_PEERS_MS == 0x27, "the neighbour-report cadence paces a FRAME, so it is mesh config and not the app's");
+    CHECK(IOTDATA_NODE_CFG_MESH_BEACON_INTERVAL_S == 0x28, "the gateway group after the relay group");
+    CHECK(IOTDATA_NODE_CFG_MESH_ACK_DIRECT == 0x29 && IOTDATA_NODE_CFG_MESH_ACK_DIRECT_SLOT == 0x2A, "the direct ack with it, being a gateway's");
+    CHECK(IOTDATA_NODE_CFG_MESH_ACK_MAX_RETRIES == 0x2B, "then the relay ack block, last of the four");
+    CHECK(IOTDATA_NODE_CFG_MESH_ACK_PARK_MS == 0x33, "and mesh ends at 0x33, 28 rows from 0x18");
+    /* THE WHOLE POINT OF THE REPACK, in one line: every offered row is in the lower half, so a
+       device's own rows at 0x80 and up cannot land on one. */
+    for (int r = 0; r < (int)IOTDATA_NODE_CFG_COUNT; r++)
+        CHECK(iotdata_node_config_table[r].id < IOTDATA_NODE_CONFIG_ID_PROPRIETARY, "an offered block row stays out of the device's half");
 
     printf("\ndefaults are the values the code used as #defines\n");
     iotdata_node_config_defaults();
@@ -113,46 +134,28 @@ int main(void) {
     CHECK(n > 0 && !p.more, "the whole table fits one frame");
     CHECK(p.total == IOTDATA_NODE_CFG_COUNT && p.chunk == IOTDATA_NODE_CFG_COUNT, "and says so");
     { /* hand-build a two-record write: hysteresis 20, forward-suppress 2 */
-        uint8_t w[8];
+        uint8_t w[16];
         size_t at = 0;
-        const uint16_t r1 = iotdata_node_config_rec(IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, IOTDATA_NODE_CONFIG_TYPE_U8);
-        w[at++] = (uint8_t)(r1 >> 8);
-        w[at++] = (uint8_t)r1;
-        w[at++] = 20;
-        const uint16_t r2 = iotdata_node_config_rec(IOTDATA_NODE_CFG_MESH_FORWARD_SUPPRESS, IOTDATA_NODE_CONFIG_TYPE_U8);
-        w[at++] = (uint8_t)(r2 >> 8);
-        w[at++] = (uint8_t)r2;
-        w[at++] = 2;
+        at += rec_u8(w + at, IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, 20);
+        at += rec_u8(w + at, IOTDATA_NODE_CFG_MESH_FORWARD_SUPPRESS, 2);
         bool reboot = false;
         CHECK(iotdata_node_config_apply(w, at, &ds, &reboot), "accepted");
         CHECK(iotdata_node_config_u8(MESH_HYSTERESIS_DB) == 20 && iotdata_node_config_u8(MESH_FORWARD_SUPPRESS) == 2, "both took");
         CHECK(!reboot, "neither needs one");
     }
     { /* one bad value rejects the pair: half a radio reconfiguration is how a node is lost */
-        uint8_t w[8];
+        uint8_t w[16];
         size_t at = 0;
-        const uint16_t r1 = iotdata_node_config_rec(IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, IOTDATA_NODE_CONFIG_TYPE_U8);
-        w[at++] = (uint8_t)(r1 >> 8);
-        w[at++] = (uint8_t)r1;
-        w[at++] = 5;
-        const uint16_t r2 = iotdata_node_config_rec(IOTDATA_NODE_CFG_MESH_FORWARD_SUPPRESS, IOTDATA_NODE_CONFIG_TYPE_U8);
-        w[at++] = (uint8_t)(r2 >> 8);
-        w[at++] = (uint8_t)r2;
-        w[at++] = 99; /* out of range */
+        at += rec_u8(w + at, IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, 5);
+        at += rec_u8(w + at, IOTDATA_NODE_CFG_MESH_FORWARD_SUPPRESS, 99); /* out of range */
         CHECK(!iotdata_node_config_apply(w, at, &ds, NULL), "refused");
         CHECK(iotdata_node_config_u8(MESH_HYSTERESIS_DB) == 20, "and the GOOD one did not take either");
     }
     { /* an id this build does not have is SKIPPED, not fatal: an older node, a newer manager */
-        uint8_t w[8];
+        uint8_t w[16];
         size_t at = 0;
-        const uint16_t r1 = iotdata_node_config_rec(0x7FF, IOTDATA_NODE_CONFIG_TYPE_U8); /* nothing has this */
-        w[at++] = (uint8_t)(r1 >> 8);
-        w[at++] = (uint8_t)r1;
-        w[at++] = 1;
-        const uint16_t r2 = iotdata_node_config_rec(IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, IOTDATA_NODE_CONFIG_TYPE_U8);
-        w[at++] = (uint8_t)(r2 >> 8);
-        w[at++] = (uint8_t)r2;
-        w[at++] = 7;
+        at += rec_u8(w + at, 0x7Fu, 1); /* a row id nothing has */
+        at += rec_u8(w + at, IOTDATA_NODE_CFG_MESH_HYSTERESIS_DB, 7);
         CHECK(iotdata_node_config_apply(w, at, &ds, NULL), "the unknown one is ignored, not a rejection");
         CHECK(iotdata_node_config_u8(MESH_HYSTERESIS_DB) == 7, "and the known one took");
     }

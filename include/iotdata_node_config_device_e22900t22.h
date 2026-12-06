@@ -91,15 +91,15 @@ static inline bool iotdata_node_config_lora_changed(__attribute__((unused)) cons
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_LORA_ADDRESS        0x030
-#define IOTDATA_NODE_CFGID_LORA_NETWORK        0x031
-#define IOTDATA_NODE_CFGID_LORA_CHANNEL        0x032
-#define IOTDATA_NODE_CFGID_LORA_TRANSMIT_POWER 0x033
-#define IOTDATA_NODE_CFGID_LORA_PACKET_RATE    0x034
-#define IOTDATA_NODE_CFGID_LORA_PACKET_SIZE    0x035
-#define IOTDATA_NODE_CFGID_LORA_LBT            0x036
-#define IOTDATA_NODE_CFGID_LORA_CRYPT          0x037
-#define IOTDATA_NODE_CFGID_LORA_DEBUG          0x038
+#define IOTDATA_NODE_CFGID_LORA_ADDRESS        0x08
+#define IOTDATA_NODE_CFGID_LORA_NETWORK        0x09
+#define IOTDATA_NODE_CFGID_LORA_CHANNEL        0x0A
+#define IOTDATA_NODE_CFGID_LORA_TRANSMIT_POWER 0x0B
+#define IOTDATA_NODE_CFGID_LORA_PACKET_RATE    0x0C
+#define IOTDATA_NODE_CFGID_LORA_PACKET_SIZE    0x0D
+#define IOTDATA_NODE_CFGID_LORA_LBT            0x0E
+#define IOTDATA_NODE_CFGID_LORA_CRYPT          0x0F
+#define IOTDATA_NODE_CFGID_LORA_DEBUG          0x10
 
 #define IOTDATA_NODE_CONFIG_ENTRIES_LORA(X) \
     X(LORA_ADDRESS, IOTDATA_NODE_CFGID_LORA_ADDRESS, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_LORA_ADDRESS, IOTDATA_NODE_CONFIG_FLAG_REBOOT, NULL, IOTDATA_NODE_CONFIG_LORA_NOTIFY, "E22 address") \

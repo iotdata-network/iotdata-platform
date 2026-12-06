@@ -113,8 +113,10 @@ int main(void) {
         const uint8_t subject = iotdata_node_diagnostics_control_actions[i * 2], action = iotdata_node_diagnostics_control_actions[i * 2 + 1];
         if (!iotdata_node_diagnostics_control(subject, action, NULL, 0))
             printf("  FAIL: advertises %02X/%02X but does not service it\n", subject, action), fails++;
-        if (subject != IOTDATA_NODE_TLV_DIAGNOSTICS)
-            printf("  FAIL: advertises %02X/%02X, which is not a DIAGNOSTICS action\n", subject, action), fails++;
+        /* THE RECORDER, NOT ITS REPORT (2026-12-06): a verb hangs off the subsystem it is done to,
+           and DIAGNOSTICS (0x06) is only the report the recorder produces. */
+        if (subject != IOTDATA_NODE_SUBJECT_RECORDER)
+            printf("  FAIL: advertises %02X/%02X, which is not a RECORDER action\n", subject, action), fails++;
     }
     CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_REBOOT, NULL, 0), "and refuses what is not its own");
 #if IOTDATA_NODE_DIAGNOSTICS
@@ -278,7 +280,7 @@ int main(void) {
     said_reset();
     cursor = 0;
     CHECK(iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) == 0, "nothing is read from a store that is shut");
-    CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, NULL, 0), "no command is claimed, so a node answers 'not implemented here' rather than silently succeeding");
+    CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, NULL, 0), "no command is claimed, so a node answers 'not implemented here' rather than silently succeeding");
     iotdata_node_diagnostics_stat();
     CHECK(said_contains("unavailable"), "and an operator is told why");
 #endif

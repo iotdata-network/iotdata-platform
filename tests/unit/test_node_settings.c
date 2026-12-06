@@ -585,6 +585,124 @@ static void test_keys(void) {
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* Build a SETTINGS buffer of N filter records (or one with no value, which is the clear). */
+static uint8_t f_kv[128];
+static size_t f_filter(const uint8_t *entries, const uint8_t len) {
+    iotdata_kvr_t b;
+    iotdata_kvr_init(&b, f_kv, sizeof(f_kv));
+    iotdata_kvr_add(&b, IOTDATA_NODE_SETTINGS_FILTER, entries, len);
+    return b.len;
+}
+#define F_ENTRY(ix, st, ac) (uint8_t)(ix), (uint8_t)((st) >> 8), (uint8_t)((st) & 0xFF), (uint8_t)(ac)
+
+static void test_filter_policy(void) {
+    printf("\nthe filter policy: data, not verbs, and every row has an address\n");
+    fresh();
+
+    CHECK(iotdata_node_settings_filter_count(&s) == 0u, "a fresh node filters nobody: the policy is empty, which is an answer");
+
+    /* ONE ROW, ADDRESSED. This is what the retired FILTERS_UPDATE could not do: say which row. */
+    const uint8_t one[] = { F_ENTRY(3, 0x537, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(one, sizeof(one))), "a filter row is written");
+    CHECK(iotdata_node_settings_filter_count(&s) == 1u, "and there is one");
+    const iotdata_node_settings_filter_t *r = iotdata_node_settings_filter_at(&s, 0);
+    CHECK(r && r->index == 3u && r->station == 0x537u && r->action == IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK, "with the index, station and action it was given");
+    CHECK((iotdata_node_settings_dirty_take() & IOTDATA_NODE_SETTINGS_DIRTY_FILTER) != 0u, "and the policy's OWN dirty bit moved");
+
+    /* NOT A SUBJECT BIT. Key 0x03 would be subject 3's schedule, and touching that would reset
+       CONTROL's report clock on every filter write -- which is why the policy has a bit of its own. */
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(one, sizeof(one))) == false, "an identical write moves nothing");
+    const uint8_t two[] = { F_ENTRY(4, 0x538, IOTDATA_NODE_CONTROL_NODE_FILTERS_ALLOW) };
+    (void)iotdata_node_settings_apply(&s, f_kv, f_filter(two, sizeof(two)));
+    CHECK((iotdata_node_settings_dirty_take() & (1u << IOTDATA_NODE_SETTINGS_FILTER)) == 0u, "and a filter write does NOT touch subject 3's schedule bit");
+
+    /* RE-POINT ONE ROW, which is the whole argument for the index: the same address, a different
+       station, and nothing said about any other row. */
+    const uint8_t moved[] = { F_ENTRY(3, 0x5BF, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(moved, sizeof(moved))), "a row is re-pointed");
+    CHECK(iotdata_node_settings_filter_count(&s) == 2u, "without adding one");
+    r = iotdata_node_settings_filter_at(&s, 0);
+    CHECK(r && r->index == 3u && r->station == 0x5BFu, "and it names the new station");
+
+    /* NONE CLEARS THE ROW AT THAT INDEX, and the word was already in the vocabulary. */
+    const uint8_t gone[] = { F_ENTRY(3, 0, IOTDATA_NODE_CONTROL_NODE_FILTERS_NONE) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(gone, sizeof(gone))), "NONE removes the row it addresses");
+    CHECK(iotdata_node_settings_filter_count(&s) == 1u, "leaving the other");
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(gone, sizeof(gone))) == false, "and removing it again moves nothing");
+    r = iotdata_node_settings_filter_at(&s, 0);
+    CHECK(r && r->index == 4u, "the survivor is the one that was not addressed");
+
+    /* A GROUP IN ONE RECORD -- "individual or in group", so the only framing rule is the divisor. */
+    const uint8_t group[] = { F_ENTRY(0, 0x100, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK), F_ENTRY(1, 0x101, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK), F_ENTRY(2, 0x102, IOTDATA_NODE_CONTROL_NODE_FILTERS_ALLOW) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(group, sizeof(group))), "three rows in one record");
+    CHECK(iotdata_node_settings_filter_count(&s) == 4u, "all three landed beside the one that was there");
+
+    /* AN EMPTY VALUE CLEARS THE OPERATOR'S HALF, which is what retiring FILTERS_CLEAR cost and
+       bought: one shape instead of three, and it persists. */
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(NULL, 0)), "an empty filter value clears");
+    CHECK(iotdata_node_settings_filter_count(&s) == 0u, "every operator row");
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(NULL, 0)) == false, "and clearing an empty policy moves nothing");
+
+    /* THE DEVICE'S HALF IS NOT WRITABLE FROM HERE. Ignored, not refused -- the ignore-unknown rule
+       applied to a half this side does not own -- so the rest of a mixed write still takes. */
+    const uint8_t mixed[] = { F_ENTRY(0x80, 0x200, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK), F_ENTRY(0x7F, 0x201, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(mixed, sizeof(mixed))), "a mixed write is applied");
+    CHECK(iotdata_node_settings_filter_count(&s) == 1u, "and only the operator's row took");
+    r = iotdata_node_settings_filter_at(&s, 0);
+    CHECK(r && r->index == 0x7Fu, "0x7F is the last row an operator owns; 0x80 is the device's and was ignored");
+
+    /* MALFORMED IS REFUSED RATHER THAN PART-APPLIED: a length that does not divide by the entry
+       size is not a list of entries, and guessing where one ends is how a wrong row gets written. */
+    const uint8_t ragged[] = { 1, 2, 3 };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(ragged, sizeof(ragged))) == false, "a ragged value changes nothing");
+    CHECK(iotdata_node_settings_filter_count(&s) == 1u, "and leaves the policy as it was");
+
+    /* AN ACTION OUTSIDE THE VOCABULARY, and a station outside the space, are both refused -- but
+       BROADCAST is a legitimate thing to filter and must not be. */
+    const uint8_t badact[] = { F_ENTRY(5, 0x300, 0x09) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(badact, sizeof(badact))) == false, "an action that is not block, allow or none is refused");
+    const uint8_t bcast[] = { F_ENTRY(5, IOTDATA_STATION_BROADCAST, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(bcast, sizeof(bcast))), "blocking BROADCAST is allowed: that entry is how you refuse every broadcast");
+    const uint8_t zero[] = { F_ENTRY(6, 0, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(zero, sizeof(zero))) == false, "station 0 is nobody and is refused");
+
+    /* FULL IS REFUSED, NOT WRAPPED. */
+    fresh();
+    for (unsigned i = 0; i < IOTDATA_NODE_SETTINGS_FILTER_MAX; i++) {
+        const uint8_t e[] = { F_ENTRY(i, 0x400 + i, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+        CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(e, sizeof(e))), "the policy fills to its maximum");
+    }
+    const uint8_t over[] = { F_ENTRY(0x70, 0x4FF, IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(over, sizeof(over))) == false, "and one more is refused");
+    CHECK(iotdata_node_settings_filter_count(&s) == (uint8_t)IOTDATA_NODE_SETTINGS_FILTER_MAX, "leaving it exactly full");
+    /* A ROW IT ALREADY HOLDS IS NOT A NEW ROW, so a full table can still be edited. */
+    const uint8_t edit[] = { F_ENTRY(0, 0x4AA, IOTDATA_NODE_CONTROL_NODE_FILTERS_ALLOW) };
+    CHECK(iotdata_node_settings_apply(&s, f_kv, f_filter(edit, sizeof(edit))), "and a row it HAS can still be changed when full");
+
+    /* IT READS BACK ON THE WIRE, which is what makes the setting an answer and not just a store. */
+    uint8_t out[256];
+    iotdata_kvr_t kv;
+    iotdata_kvr_init(&kv, out, sizeof(out));
+    const uint8_t sel = IOTDATA_NODE_SETTINGS_FILTER;
+    CHECK(iotdata_node_settings_encode(&s, &kv, &sel, 1) > 0, "a FILTER-only request is answered");
+    size_t cur = 0, rows = 0;
+    uint8_t key, vlen;
+    const uint8_t *val;
+    bool all_filter = true, all_operator = true;
+    while (iotdata_kvr_next(out, kv.len, &cur, &key, &val, &vlen)) {
+        if (key != IOTDATA_NODE_SETTINGS_FILTER)
+            all_filter = false;
+        else {
+            rows++;
+            if (vlen != IOTDATA_NODE_SETTINGS_FILTER_ENTRY_SIZE || val[0] >= IOTDATA_NODE_SETTINGS_FILTER_INDEX_PROPRIETARY)
+                all_operator = false;
+        }
+    }
+    CHECK(all_filter, "a FILTER selection answers with filter records and nothing else -- not the station, not a schedule");
+    CHECK(rows == (size_t)IOTDATA_NODE_SETTINGS_FILTER_MAX, "one record per row");
+    CHECK(all_operator, "and every one is an operator row: the device's half is never reported as policy");
+}
+
 static void test_persistence(void) {
     printf("\nsettings live in the state block, and a node with no store says so\n");
     fresh();
@@ -787,6 +905,7 @@ int main(void) {
     test_text_round_trip();
     test_wire_form();
     test_keys();
+    test_filter_policy();
     test_persistence();
     test_boundaries();
     /* LAST OF THE BEHAVIOURAL GROUPS, and deliberately: pinning is file-static with no unpin, so a

@@ -79,14 +79,14 @@ static inline bool iotdata_node_config_cart_changed(__attribute__((unused)) cons
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_CART_ENABLE       0x0D0
-#define IOTDATA_NODE_CFGID_CART_INTERVAL_MIN 0x0D1
-#define IOTDATA_NODE_CFGID_CART_BOOT_S       0x0D2
-#define IOTDATA_NODE_CFGID_CART_SILENT_S     0x0D3
-#define IOTDATA_NODE_CFGID_CART_SETTLE_S     0x0D4
-#define IOTDATA_NODE_CFGID_CART_LIMIT_MIN    0x0D5
-#define IOTDATA_NODE_CFGID_CART_RETRY_MIN    0x0D6
-#define IOTDATA_NODE_CFGID_CART_RETRY_MAX    0x0D7
+#define IOTDATA_NODE_CFGID_CART_ENABLE       0x58
+#define IOTDATA_NODE_CFGID_CART_INTERVAL_MIN 0x59
+#define IOTDATA_NODE_CFGID_CART_BOOT_S       0x5A
+#define IOTDATA_NODE_CFGID_CART_SILENT_S     0x5B
+#define IOTDATA_NODE_CFGID_CART_SETTLE_S     0x5C
+#define IOTDATA_NODE_CFGID_CART_LIMIT_MIN    0x5D
+#define IOTDATA_NODE_CFGID_CART_RETRY_MIN    0x5E
+#define IOTDATA_NODE_CFGID_CART_RETRY_MAX    0x5F
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 

@@ -650,7 +650,7 @@ static void test_control_words(void) {
     CHECK(filestore_ram_plant(&fs, 0x0537f2u, b, sizeof(b)), "planted");
 
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_LIST, NULL, 0u, 1000u, NULL), "list is ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_LIST, NULL, 0u, 1000u, NULL), "list is ours");
     CHECK(said_has("0537f1"), "and lists the first");
     CHECK(said_has("0537f2"), "and the second");
     CHECK(said_has("2 files"), "and counts them last");
@@ -659,20 +659,20 @@ static void test_control_words(void) {
        only check that the two layers agree about the width of a content id. */
     said_reset();
     const uint8_t id_f1[3] = { 0x05u, 0x37u, 0xf1u };
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_VALIDATE, id_f1, 3u, 1000u, NULL), "validate is ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_VALIDATE, id_f1, 3u, 1000u, NULL), "validate is ours");
     char want[80];
     snprintf(want, sizeof(want), "crc64=0x%016llX", (unsigned long long)_iotdata_crc64(a, sizeof(a), _IOTDATA_CRC64_INIT));
     CHECK(said_has(want), "and reports the store's own sum");
     CHECK(!said_has("INCOMPLETE"), "over a whole file");
 
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_DELETE, id_f1, 3u, 1000u, NULL), "delete is ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE, id_f1, 3u, 1000u, NULL), "delete is ours");
     CHECK(said_has("deleted"), "and says so");
     uint32_t total = 0u, held = 0u;
     CHECK(!iotdata_node_content_stat(&store, 0x0537f1u, &total, &held), "and it is gone");
 
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_DELETE, id_f1, 3u, 1000u, NULL), "a second delete is still ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE, id_f1, 3u, 1000u, NULL), "a second delete is still ours");
     CHECK(!said_has("deleted"), "but deletes nothing");
     /* And says WHY in the words an operator needs: a well-formed id with nothing under it is not
        the same complaint as an id that could never name anything. */
@@ -683,11 +683,11 @@ static void test_control_words(void) {
        "claimed" and assume it ran. The reason comes back with it, because the operator who typed
        the command is the only one who can act on it. */
     const char *why = NULL;
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_DELETE, NULL, 0u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "an id-less command is OURS and refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE, NULL, 0u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "an id-less command is OURS and refused");
     CHECK(said_has("no id"), "and says which");
     CHECK(why != NULL && strcmp(why, "no id given") == 0, "to the seam as well as to the console");
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "a command that ran is DONE, not merely claimed");
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, 0x7Fu, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_UNKNOWN, "an action we do not have is not ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "a command that ran is DONE, not merely claimed");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, 0x7Fu, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_UNKNOWN, "an action we do not have is not ours");
     CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_ACTION_CONTENT_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_UNKNOWN, "nor another subject's");
 }
 
@@ -711,7 +711,7 @@ static void test_offer_words(void) {
        layers agree about the shape. */
     const uint8_t set[] = { 0x05u, 0x37u, 0xa1u, 0x00u, 0x05u, 0xA0u, 0x05u, 0x37u, 0xa2u, 'i', 'm', 'g', '\0' };
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, (uint8_t)sizeof(set), 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "the manifest is authored");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, (uint8_t)sizeof(set), 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "the manifest is authored");
     const iotdata_node_content_manifest_t *m = iotdata_node_content_manifest_find(&offers, 0x0537a1u);
     CHECK(m != NULL, "and the table has it");
     if (m != NULL) {
@@ -727,7 +727,7 @@ static void test_offer_words(void) {
     CHECK(said_has("img"), "and the name");
 
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "the offers list");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "the offers list");
     CHECK(said_has("0537A1"), "naming the id");
     CHECK(said_has("1 offer of"), "and how many of the table is in use");
 
@@ -735,7 +735,7 @@ static void test_offer_words(void) {
        be a MANIFEST TLV for that id -- which is checked by parsing them back. */
     said_reset();
     const uint8_t adv[] = { 0x05u, 0x37u, 0xa1u, 0x05u, 0x7Du };
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "it is advertised");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "it is advertised");
     CHECK(aired.calls == 1, "once");
     CHECK(aired.audience == 0x057Du, "to the station the request named");
     iotdata_content_manifest_t w;
@@ -747,7 +747,7 @@ static void test_offer_words(void) {
        bits of generation exhaust in sixteen, so a loop would burn them in under a minute. */
     said_reset();
     const char *why = NULL;
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a second origination at once is refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a second origination at once is refused");
     CHECK(aired.calls == 1, "and nothing more went on the air");
     CHECK(said_has("too recently"), "and the reason is the floor, not the two rules it is not");
     CHECK(why != NULL && strstr(why, "four bits") != NULL, "to the seam as well");
@@ -759,14 +759,14 @@ static void test_offer_words(void) {
     uint8_t first[128];
     const size_t first_len = aired.len;
     memcpy(first, aired.val, first_len);
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), spaced_ms, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "advertised again");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), spaced_ms, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "advertised again");
     CHECK(aired.len == first_len && memcmp(aired.val, first, first_len) != 0, "same size, different bytes");
 
     /* A TRANSMIT THAT FAILS IS REFUSED RATHER THAN CLAIMED, so the operator knows nothing went. */
     said_reset();
     aired.fail = true;
     const uint32_t spaced2_ms = spaced_ms + (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_MIN_S * 1000u + 1000u;
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), spaced2_ms, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a failed send is refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), spaced2_ms, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a failed send is refused");
     CHECK(why != NULL && strstr(why, "could not be sent") != NULL, "and says why");
     aired.fail = false;
 
@@ -774,7 +774,7 @@ static void test_offer_words(void) {
        cannot leave a holder serving what this node has already thrown away. */
     said_reset();
     const uint8_t id_a1[3] = { 0x05u, 0x37u, 0xa1u };
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_REVOKE, id_a1, 3u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "it is revoked");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_REVOKE, id_a1, 3u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "it is revoked");
     CHECK(iotdata_content_manifest_decode(aired.val, aired.len, &w) && w.expiry_m == IOTDATA_CONTENT_EXPIRY_REVOKED, "the frame that went out is a zero expiry");
     CHECK(w.id == 0x0537a1u, "for that id");
     uint32_t total = 0u, held = 0u;
@@ -792,14 +792,14 @@ static void test_offer_words_refuse_honestly(void) {
     const uint8_t set[] = { 0x05u, 0x37u, 0xb9u, 0x00u, 0xFFu, 0xFFu, 0x00u, 0x00u, 0x00u, '\0' };
     said_reset();
     const char *why = NULL;
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, (uint8_t)sizeof(set), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, (uint8_t)sizeof(set), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "refused");
     CHECK(said_has("no such content id"), "naming what the store said");
     CHECK(iotdata_node_content_manifests_count(&offers) == 0u, "and no row is left behind");
 
     /* TOO SHORT TO BE A MANIFEST. Nine bytes is the fixed part with no terminator for the name,
        and there is no length field to consult for a second opinion. */
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, 9u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a truncated argument is refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, set, 9u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "a truncated argument is refused");
     CHECK(why != NULL && strstr(why, "malformed") != NULL, "as malformed");
 
     /* AN OFFER WE ONLY HEARD MUST NOT BE RE-ORIGINATED, which is a rule and not a fault: the
@@ -811,7 +811,7 @@ static void test_offer_words_refuse_honestly(void) {
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &store, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "we know of it");
     said_reset();
     const uint8_t adv_heard[] = { 0x06u, 0x01u, 0xa1u, 0x0Fu, 0xFFu };
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv_heard, (uint8_t)sizeof(adv_heard), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "and must not re-originate it");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv_heard, (uint8_t)sizeof(adv_heard), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "and must not re-originate it");
     CHECK(aired.calls == 0, "nothing went on the air");
     CHECK(said_has("not ours to originate"), "and the reason says which of the three it is");
     CHECK(why != NULL && strstr(why, "not ours") != NULL, "to the seam too");
@@ -820,15 +820,15 @@ static void test_offer_words_refuse_honestly(void) {
        rather than going quiet, so the verb is not "unknown" on some nodes and real on others. */
     rig_offers(false);
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv_heard, (uint8_t)sizeof(adv_heard), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "refused, not unknown");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv_heard, (uint8_t)sizeof(adv_heard), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "refused, not unknown");
     CHECK(said_has("cannot originate"), "and says what this build is");
     /* ... but it can still be TOLD, and still answer what it knows. */
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "listing still works");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "listing still works");
 
     /* AND A BUILD WITH NO OFFERS TABLE AT ALL. Same honesty, one layer further out. */
     iotdata_node_content_control_offers_init(NULL, NULL, NULL);
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "no table is refused");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "no table is refused");
     CHECK(said_has("tracks none"), "and says so");
     rig_offers(true);
     /* AND THE FOURTH REASON, which destroys the evidence for itself: advertise() DROPS an offer
@@ -847,7 +847,7 @@ static void test_offer_words_refuse_honestly(void) {
         CHECK(filestore_ram_plant(&fs, 0x0537a1u, two, sizeof(two)), "and a different build dropped in under the same id");
         const uint8_t adv[] = { 0x05u, 0x37u, 0xa1u, 0x0Fu, 0xFFu }; /* id then audience: broadcast */
         said_reset();
-        CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "advertising it is refused");
+        CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, adv, (uint8_t)sizeof(adv), 1000u, &why) == IOTDATA_NODE_CONTROL_RESULT_REFUSED, "advertising it is refused");
         CHECK(said_has("replaced"), "saying the bytes under it were replaced");
         CHECK(!said_has("no offer of ours"), "and NOT that the id was unknown, which is what it used to say");
     }
@@ -902,7 +902,7 @@ static void test_inspect_ota(void) {
     const uint32_t head = faux(0x053801u, "relay", 0x40000u, 64u, 64u);
     CHECK(head > 0u, "a bundle this build could take");
     said_reset();
-    CHECK(iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_ok, 3u, 1000u, NULL), "inspect is ours");
+    CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_ok, 3u, 1000u, NULL), "inspect is ours");
     CHECK(said_has("app=relay semver=1.2.3 stamp=202610111200"), "the identity");
     CHECK(said_has("form=full codec=none"), "the shape");
     CHECK(said_has("payload=64"), "and what the payload should weigh");
@@ -911,7 +911,7 @@ static void test_inspect_ota(void) {
 
     (void)faux(0x053802u, "gateway", 0x40000u, 64u, 64u);
     said_reset();
-    (void)iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_app, 3u, 1000u, NULL);
+    (void)iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_app, 3u, 1000u, NULL);
     CHECK(said_has("app=gateway"), "a bundle for something else parses");
     CHECK(said_has("ota check: different application"), "and is refused for the right reason");
 
@@ -919,7 +919,7 @@ static void test_inspect_ota(void) {
        Nothing in the header is wrong -- it is the FILE that is short, and only the store knows. */
     (void)faux(0x053803u, "relay", 0x40000u, 64u, 32u);
     said_reset();
-    (void)iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_short, 3u, 1000u, NULL);
+    (void)iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_short, 3u, 1000u, NULL);
     CHECK(said_has("ota check: not equal to the header length"), "a short file is caught here, not at the far end of a decode");
 
     /* Most content is not firmware, and inspect says nothing about OTA for it rather than
@@ -928,7 +928,7 @@ static void test_inspect_ota(void) {
     fill(plain, sizeof(plain), 61u);
     CHECK(filestore_ram_plant(&fs, 0x053804u, plain, sizeof(plain)), "an ordinary file");
     said_reset();
-    (void)iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_plain, 3u, 1000u, NULL);
+    (void)iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_plain, 3u, 1000u, NULL);
     CHECK(said_has("053804 200 of 200 bytes"), "is described");
     CHECK(!said_has("ota"), "and is not accused of being a bundle");
 
@@ -936,7 +936,7 @@ static void test_inspect_ota(void) {
        the useful answer. */
     CHECK(filestore_ram_plant(&fs, 0x053805u, IOTDATA_NODE_OTA_MAGIC, (uint32_t)IOTDATA_NODE_OTA_MAGIC_LEN), "a bundle that is only its magic");
     said_reset();
-    (void)iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_trunc, 3u, 1000u, NULL);
+    (void)iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_trunc, 3u, 1000u, NULL);
     CHECK(said_has("ota header:"), "says the header is the problem");
     CHECK(!said_has("ota check:"), "and does not go on to judge what it could not read");
 
@@ -944,7 +944,7 @@ static void test_inspect_ota(void) {
        judging against zeroes and calling a good bundle unacceptable. */
     iotdata_node_content_control_init(&store, NULL);
     said_reset();
-    (void)iotdata_node_content_control(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_ok, 3u, 1000u, NULL);
+    (void)iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, id_ok, 3u, 1000u, NULL);
     CHECK(said_has("app=relay"), "still parses");
     CHECK(said_has("not judged"), "and says why it will not say");
 }
@@ -967,8 +967,10 @@ static void test_control_argv_agrees(void) {
     uint8_t key = 0, vlen = 0;
     const uint8_t *val = NULL;
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen), "one entry");
-    CHECK(iotdata_node_control_tlv(c) == (uint8_t)IOTDATA_NODE_TLV_CONTROL, "a CONTROL");
-    CHECK(key == IOTDATA_NODE_TLV_CONTENT, "keyed by its SUBJECT, which is the content store");
+    /* A REQUEST SINCE 2026-12-06: the store's verbs are the platform's, and every platform verb
+       travels as REQUEST now. CONTROL carries the APPLICATION's keys and nothing else. */
+    CHECK(iotdata_node_control_tlv(c) == (uint8_t)IOTDATA_NODE_TLV_REQUEST, "a REQUEST, because a store verb is the platform's");
+    CHECK(key == IOTDATA_NODE_SUBJECT_STORE, "keyed by its SUBJECT, which is the content store");
     CHECK(vlen == 4u, "action and three bytes of id -- the subject is the key, not the first byte");
     CHECK(val[0] == IOTDATA_NODE_ACTION_CONTENT_DELETE, "and the value leads with the verb");
     uint32_t id = 0u;

@@ -72,10 +72,49 @@ static void test_vocabulary(void) {
             fails++;
         }
     }
+    /* EVERY PLATFORM WORD TRAVELS AS REQUEST SINCE 2026-12-06, question and verb alike, which is the
+       half of the migration that moved the TRANSPORT (the first half moved the verbs' subjects to
+       0x40 and up and left them in CONTROL, so CONTROL was still the verb channel). What tells a
+       question from a verb is the SUBJECT'S RANGE, asserted just below, and no longer the type. */
     CHECK(iotdata_node_control_tlv(iotdata_node_control_find("vers")) == (uint8_t)IOTDATA_NODE_TLV_REQUEST, "a question travels as a REQUEST");
-    CHECK(iotdata_node_control_tlv(iotdata_node_control_find("boot")) == (uint8_t)IOTDATA_NODE_TLV_CONTROL, "and a verb as a CONTROL");
+    CHECK(iotdata_node_control_tlv(iotdata_node_control_find("boot")) == (uint8_t)IOTDATA_NODE_TLV_REQUEST, "and so does a verb, now that the platform owns one type and not two");
     CHECK(iotdata_node_control_tlv(iotdata_node_control_find("reports")) == (uint8_t)IOTDATA_NODE_TLV_REQUEST, "`reports` is a pile of questions, so it is a REQUEST too");
     CHECK(iotdata_node_control_tlv(NULL) == (uint8_t)IOTDATA_NODE_TLV_NONE, "and a word nobody resolved travels as nothing encodeable, rather than quietly as a command");
+
+    /* NOT ONE PLATFORM COMMAND TRAVELS AS CONTROL, and that is the whole claim: CONTROL is the
+       application's type, all 256 keys of it, and nothing in this table may allocate one. A single
+       row left behind would make the claim false and is exactly what this loop is here to catch. */
+    unsigned verbs = 0, questions = 0;
+    for (uint8_t i = 0;; i++) {
+        const iotdata_node_control_command_t *const c = iotdata_node_control_at(i);
+        if (c == NULL)
+            break;
+        if (iotdata_node_control_tlv(c) == (uint8_t)IOTDATA_NODE_TLV_CONTROL) {
+            printf("  FAIL: %s still travels as CONTROL, which is the application's type\n", c->name);
+            fails++;
+        }
+        if (c->arg != IOTDATA_NODE_CONTROL_ARG_REPORTS) {
+            if (iotdata_node_subject_has_action(c->subject))
+                verbs++;
+            else
+                questions++;
+        }
+    }
+    CHECK(verbs > 0 && questions > 0, "and the table holds both kinds, so the check above is not passing by being empty");
+
+    /* THE RANGE IS THE DISCRIMINATOR, said as an invariant over the whole table rather than about
+       one row: a verb's subject is a subsystem and a question's is a reportable type. */
+    for (uint8_t i = 0;; i++) {
+        const iotdata_node_control_command_t *const c = iotdata_node_control_at(i);
+        if (c == NULL)
+            break;
+        if (c->arg == IOTDATA_NODE_CONTROL_ARG_REPORTS || c->subject >= IOTDATA_NODE_SUBJECT_PROPRIETARY)
+            continue;
+        if (iotdata_node_subject_has_action(c->subject) == iotdata_node_tlv_is_reportable(c->subject)) {
+            printf("  FAIL: %s has subject 0x%02X, which is both a subsystem and a report type, or neither\n", c->name, c->subject);
+            fails++;
+        }
+    }
 }
 
 /* THE THREE OUTCOMES, AND THE WORD FOR EACH -- `result_of()` had no assertion anywhere and ten
@@ -157,12 +196,14 @@ static void test_console(void) {
     CHECK(a.station == 0x537, "the station was read");
     CHECK(a.action == IOTDATA_NODE_CONTROL_MESH_PEER_NONE, "and `remove` is the action");
 
-    c = argv_find(&a, &used, 5, "node", "filters", "update", "0xABC", "block");
-    CHECK(c != NULL && a.action == IOTDATA_NODE_CONTROL_NODE_FILTERS_BLOCK, "`block` is an action");
-    c = argv_find(&a, &used, 3, "node", "filters", "clear");
-    CHECK(c != NULL && a.scope_filter == IOTDATA_NODE_CONTROL_NODE_FILTERS_SCOPE_ALL, "no scope word = every entry");
-    c = argv_find(&a, &used, 4, "node", "filters", "clear", "manual");
-    CHECK(c != NULL && a.scope_filter == IOTDATA_NODE_CONTROL_NODE_FILTERS_SCOPE_MANUAL, "and a scope word is read");
+    /* `node filters update|clear` USED TO BE CHECKED HERE and the commands are retired (2026-12-06):
+       the filter policy is SETTINGS key FILTER, written with `sett-set filter=...`, so neither the
+       filter action words nor the all/manual/auto scope has a CONTROL form any more. `node filters
+       dump` remains and takes no argument. */
+    CHECK(argv_find(&a, &used, 5, "node", "filters", "update", "0xABC", "block") == NULL, "the filter write is not a command any more");
+    CHECK(argv_find(&a, &used, 4, "node", "filters", "clear", "manual") == NULL, "nor is the filter clear");
+    c = argv_find(&a, &used, 3, "node", "filters", "dump");
+    CHECK(c != NULL && strcmp(c->name, "node-filters-dump") == 0, "but the dump stays: it is a question, not a change");
     c = argv_find(&a, &used, 2, "stat", "mesh");
     CHECK(c != NULL && a.scope_status == IOTDATA_NODE_STATUS_SCOPE_MESH, "`stat mesh` scopes the status");
 
@@ -235,15 +276,18 @@ static void test_console(void) {
        MQTT topic in this system spells 0x57D, and it used to parse as decimal 57 and send the
        command to a different node in silence. Decimal stays the default -- changing that would
        redirect existing scripts -- so what is refused is the ambiguous spelling. */
-    CHECK(argv_find(&a, &used, 4, "node", "filters", "update", "57d") == NULL, "a bare hex station is refused, not read as 57");
-    c = argv_find(&a, &used, 4, "node", "filters", "update", "0x57d");
+    /* THE VEHICLE IS `mesh peers update` and it is incidental: these checks are about how a STATION
+       WORD parses, and they rode on `node filters update` until that command retired. Any command
+       taking ARG_STATION_ACTION proves the same thing. */
+    CHECK(argv_find(&a, &used, 4, "mesh", "peers", "update", "57d") == NULL, "a bare hex station is refused, not read as 57");
+    c = argv_find(&a, &used, 4, "mesh", "peers", "update", "0x57d");
     CHECK(c != NULL && a.station == 0x57Du, "with the 0x it is the station it looks like");
-    c = argv_find(&a, &used, 4, "node", "filters", "update", "1405");
+    c = argv_find(&a, &used, 4, "mesh", "peers", "update", "1405");
     CHECK(c != NULL && a.station == 0x57Du, "and decimal still means decimal: the same node");
     /* and a leading zero is not octal: `057` was station 47 under strtol's base 0 */
-    c = argv_find(&a, &used, 4, "node", "filters", "update", "057");
+    c = argv_find(&a, &used, 4, "mesh", "peers", "update", "057");
     CHECK(c != NULL && a.station == 57u, "a leading zero is decimal, not octal");
-    CHECK(argv_find(&a, &used, 4, "node", "filters", "update", "12abc") == NULL, "and trailing rubbish is refused rather than ignored");
+    CHECK(argv_find(&a, &used, 4, "mesh", "peers", "update", "12abc") == NULL, "and trailing rubbish is refused rather than ignored");
 
     CHECK(argv_find(&a, &used, 1, "nonesuch") == NULL, "an unknown verb resolves to nothing");
     CHECK(argv_find(&a, &used, 2, "mesh", "nonesuch") == NULL, "and so does an unknown subcommand");
@@ -309,8 +353,7 @@ static void test_media_agree(void) {
         const char *argv[8]; /* `content manifest <id> <name> <expiry> <enc> <sig>` is the longest */
     } cases[] = {
         { "{\"cmd\":\"mesh-peers-update\",\"station\":\"0x537\",\"action\":\"remove\"}", 5, { "mesh", "peers", "update", "0x537", "remove" } },
-        { "{\"cmd\":\"node-filters-update\",\"station\":\"0xABC\",\"action\":\"block\"}", 5, { "node", "filters", "update", "0xABC", "block" } },
-        { "{\"cmd\":\"node-filters-clear\",\"scope\":\"manual\"}", 4, { "node", "filters", "clear", "manual" } },
+        { "{\"cmd\":\"node-filters-dump\"}", 3, { "node", "filters", "dump" } },
         { "{\"cmd\":\"diag-bbox-enable\"}", 3, { "diag", "bbox", "enable" } },
         { "{\"cmd\":\"stat\",\"scope\":\"mesh\"}", 2, { "stat", "mesh" } },
         { "{\"cmd\":\"vers\"}", 1, { "vers" } },
@@ -449,75 +492,102 @@ static void test_report(void) {
     uint8_t key, vlen;
     const uint8_t *val;
 
-    /* --- REQUEST's report: the askable subjects, and nothing of the device's ------------------
-       It takes NO report struct, and that asymmetry with CONTROL below is the split itself: what
-       you may ask is the protocol's set, so an application has nothing to add to it.
-       ONE EMPTY-VALUED ENTRY PER SUBJECT: the subject is the key and an unqualified request has no
-       value, so "you may ask me for this" and "tell me all of this" are the same two bytes in
-       opposite directions, which is correct -- the frame's direction is what distinguishes them. */
+    /* --- REQUEST's report: BOTH HALVES, since the verbs travel here (2026-12-06) --------------
+     *
+     * It took no report struct while the answer was only the askable set -- "what you may ask is
+     * the protocol's, so an application has nothing to add" -- and the VERBS are the device's, so
+     * now it does. What it emits is two kinds of entry in one list:
+     *
+     *     key < 0x40, EMPTY value    "you may ask me for this"
+     *     key >= 0x40, one byte      "you may tell me to do this"
+     *
+     * AND THE SHAPE MATCHES THE RANGE, which is the property that makes one list safe for both: an
+     * askable subject with no value and a verb with its action are the same two shapes a request
+     * and a command take on the way IN, so "you may ask me for this" and "tell me all of this" stay
+     * the same two bytes in opposite directions. */
+    const iotdata_node_control_report_t meshy = { .actions = own, .actions_count = (uint8_t)(sizeof(own) / 2u) };
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    const int rqlen = iotdata_node_request_encode(&kv, NULL, 0);
-    CHECK(rqlen > 0, "the askables pack");
-    uint8_t seen = 0, valued = 0;
-    bool status = false, dup = false;
+    const int rqlen = iotdata_node_request_encode(&kv, &meshy, NULL, 0);
+    CHECK(rqlen > 0, "the inventory packs");
+    uint8_t seen = 0, askables = 0, verbs = 0;
+    bool status = false, dup = false, reboot = false, mine = false, bad_shape = false;
     uint8_t keys_seen[32] = { 0 };
     cur = 0;
     while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen)) {
         seen++;
-        if (vlen != 0)
-            valued++;
-        if (key < sizeof(keys_seen) && keys_seen[key]++)
-            dup = true;
+        if (iotdata_node_subject_has_action(key)) {
+            verbs++;
+            if (vlen != 1)
+                bad_shape = true; /* a verb is exactly one action byte under its subject */
+        } else {
+            askables++;
+            if (vlen != 0)
+                bad_shape = true; /* an inventory STATES a subject, it does not answer one */
+            if (key < sizeof(keys_seen) && keys_seen[key]++)
+                dup = true;
+        }
         if (key == IOTDATA_NODE_TLV_STATUS)
             status = true;
-    }
-    CHECK(valued == 0, "every entry is a bare subject: an inventory states a subject, it does not answer one");
-    CHECK(!dup, "and each subject appears ONCE -- the old shape repeated one key ten times, which a JSON reader rendered as one member");
-    /* TEN requestable types -- every one that carries something of its own, DISCRIMINATOR excluded
-       because a modifier has no state to state, and REQUEST itself included because "what may I ask
-       you" is as answerable as "what may I tell you". Nine until the split added the tenth. */
-    CHECK(seen == 10, "ten requests, one per reportable type");
-    CHECK(status, "a request for STATUS is advertised, and covers the tables");
-    CHECK(rqlen == 20, "and it is TWENTY BYTES: two per subject, where the fixed key cost three");
-
-    /* --- CONTROL's report: the verbs, the node's own and the device's ------------------------- */
-    iotdata_kvr_init(&kv, buf, sizeof(buf));
-    const iotdata_node_control_report_t meshy = { .actions = own, .actions_count = (uint8_t)(sizeof(own) / 2u) };
-    CHECK(iotdata_node_control_encode(&kv, &meshy, NULL, 0) > 0, "and the verbs pack");
-    bool mine = false, reboot = false, askable = false;
-    uint8_t wide = 0;
-    cur = 0;
-    while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen)) {
-        if (vlen != 1)
-            wide++;
         if (key == IOTDATA_NODE_SUBJECT_NODE && vlen == 1 && val[0] == IOTDATA_NODE_ACTION_NODE_REBOOT)
             reboot = true;
         if (key == IOTDATA_NODE_SUBJECT_MESH && vlen == 1 && val[0] == 0x7F)
             mine = true;
-        if (vlen == 0)
-            askable = true; /* a bare subject here would be REQUEST's shape, not CONTROL's */
     }
-    CHECK(reboot, "the node's own actions");
+    CHECK(!bad_shape, "every entry's SHAPE matches its key's RANGE: empty below 0x40, one action byte above");
+    CHECK(!dup, "and each askable subject appears ONCE -- the old shape repeated one key ten times, which a JSON reader rendered as one member");
+    /* TEN requestable types -- every one that carries something of its own, DISCRIMINATOR excluded
+       because a modifier has no state to state, and REQUEST itself included because "what may I ask
+       you" is as answerable as "what may I tell you". Nine until the split added the tenth. */
+    CHECK(askables == 10, "ten askable subjects, one per reportable type");
+    CHECK(status, "a request for STATUS is advertised, and covers the tables");
+    CHECK(reboot, "the node's OWN verbs are here now, which is where they are sent");
     CHECK(mine, "and the device's own, at the subject it declared");
-    CHECK(wide == 0, "each entry is exactly one action byte under its subject");
-    /* THE SPLIT, ASSERTED: the command inventory no longer carries the request half. Before
-       2026-11-27 this same buffer held both, and a manager asking "what can I tell it" was handed
-       "and here is what you may ask" whether it wanted it or not. */
-    CHECK(!askable, "and NOT one askable subject: that half is REQUEST's own report now");
+    CHECK(verbs == 3, "three verbs: REBOOT and RESET from the platform, and the device's one");
+    CHECK(seen == askables + verbs, "and nothing else in the list");
+    CHECK(rqlen == 20 + 3 * 3, "TWENTY bytes of askables -- two each, where the fixed key cost three -- and three per verb");
+
+    /* --- CONTROL's report: the APPLICATION's keys, and nothing of the platform's --------------
+       It was the verb inventory until 2026-12-06. What is left is a list of keys the application
+       allocated in a space the platform does not touch -- so they are BARE, like an askable: an
+       empty value is "you may send me this", and the platform cannot say more because it does not
+       know what any of them take. */
+    static const uint8_t appkeys[] = { 0x00u, 0x40u, 0xA3u };
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_control_encode(&kv, appkeys, 3u, NULL, 0) == 6, "three application keys, two bytes each");
+    unsigned app_seen = 0;
+    bool app_valued = false, app_0x40 = false;
+    cur = 0;
+    while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen)) {
+        app_seen++;
+        if (vlen != 0)
+            app_valued = true;
+        if (key == 0x40u)
+            app_0x40 = true;
+    }
+    CHECK(app_seen == 3 && !app_valued, "each a bare key: the key IS the command, so there is no action byte");
+    /* AND 0x40 IS JUST A KEY HERE. In REQUEST that number is SUBJECT_NODE and carries verbs; in
+       CONTROL the range rule does not apply at all, because the whole space is the application's.
+       That is the difference the migration created, and it is worth pinning: an application is free
+       to use 0x40 without colliding with anything. */
+    CHECK(app_0x40, "0x40 is an ordinary application key in CONTROL -- the range rule is REQUEST's, not the protocol's everywhere");
+
+    /* A NODE WITH NO APPLICATION COMMANDS answers emptily, which is an answer and the common case. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_control_encode(&kv, NULL, 0u, NULL, 0) == 0, "no application commands is an EMPTY report, not an error");
 
     /* a buffer too small must fail rather than advertise half a list -- a truncated report is a
        node claiming less than it can do, which is a worse lie than claiming more */
     uint8_t small[4];
     iotdata_kvr_init(&kv, small, sizeof(small));
-    CHECK(iotdata_node_control_encode(&kv, &meshy, NULL, 0) == -1, "a short buffer is an error");
+    CHECK(iotdata_node_control_encode(&kv, appkeys, 3u, NULL, 0) == -1, "a short buffer is an error");
     iotdata_kvr_init(&kv, small, sizeof(small));
-    CHECK(iotdata_node_request_encode(&kv, NULL, 0) == -1, "for either report");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, NULL, 0) == -1, "for either report");
 
     /* --- AND NOW THE SELECTION MEANS SOMETHING (2026-11-27) -----------------------------------
        A SUBJECT LIST, honoured per subject rather than once for the whole report. This is the
        narrowing that the one-fixed-key shape could not express at all. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_STATUS }, 2) == 4, "`requ version status` is TWO entries and nothing else");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_STATUS }, 2) == 4, "`requ version status` is TWO entries and nothing else");
     cur = 0;
     bool only_two = true;
     while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen))
@@ -525,28 +595,37 @@ static void test_report(void) {
             only_two = false;
     CHECK(only_two, "and they are the two that were named");
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == 2, "one subject is one entry");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == 2, "one subject is one entry");
 
+    /* A SELECTION CAN NARROW TO THE VERBS TOO, now that they are in the same report -- which is the
+       question `ctrl mesh` used to be, asked of the type that answers it now. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_control_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_MESH }, 1) > 0, "`ctrl mesh` is the mesh's verbs");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_MESH }, 1) > 0, "`requ mesh` is the mesh's verbs");
     cur = 0;
     bool mesh_only = true;
     while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen))
         if (key != IOTDATA_NODE_SUBJECT_MESH)
             mesh_only = false;
-    CHECK(mesh_only, "and NOT the node's -- which is the question `ctrl` could not be asked before");
+    CHECK(mesh_only, "and NOT the node's, nor the askables -- which is the narrowing the fixed key could not express");
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_control_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_NODE }, 1) > 0, "and `ctrl node` is the node's");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_NODE }, 1) == 6, "and `requ node` is the node's two verbs");
+
+    /* AND CONTROL'S SELECTION NARROWS BY KEY, the same way. */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_control_encode(&kv, appkeys, 3u, (const uint8_t[]){ 0xA3u }, 1) == 2, "one application key named is one entry");
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_control_encode(&kv, appkeys, 3u, (const uint8_t[]){ 0x7Eu }, 1) == 0, "and a key this application does not have is an EMPTY answer, not an error");
 
     /* A SUBJECT THE REPORT HAS NOTHING FOR IS AN EMPTY ANSWER, not a refusal: the question was
-       understood. This is the seam's rule everywhere, and it is now asked of a real subject rather
-       than of the other axis's constant. */
+       understood. This is the seam's rule everywhere. VERSION bears no verbs and is not a
+       subsystem, so asking REQUEST for it yields its askable entry and no verb -- which is why the
+       old "`ctrl version` is empty" check moved to asserting a SHAPE above rather than a count. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_control_encode(&kv, &meshy, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == 0, "VERSION bears no verbs, so `ctrl version` is an EMPTY report, not an error");
+    CHECK(iotdata_node_request_encode(&kv, &meshy, (const uint8_t[]){ 0x7F }, 1) == 0, "a subject number nothing has claimed is an empty answer");
+    /* AND NODE IS NOT REPORTABLE, so it contributes no askable -- only its verbs, which is exactly
+       what `requ node` returning 6 and not 8 above says. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_NODE }, 1) == 0, "and NODE reports nothing, so `requ node` is empty for the same reason");
-    iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_request_encode(&kv, (const uint8_t[]){ 0x7F }, 1) == 0, "as is a subject number nothing has claimed");
+    CHECK(iotdata_node_request_encode(&kv, NULL, (const uint8_t[]){ IOTDATA_NODE_SUBJECT_MESH }, 1) == 0, "and with no device report struct, `requ mesh` is empty: the platform has no mesh verbs of its own");
 }
 
 /* REQUEST'S OWN EDGES, added 2026-12-03. The group above proves the inventory's SHAPE and the
@@ -568,14 +647,14 @@ static void test_request_edges(void) {
 
     /* A NULL ENCODER IS A REFUSAL, not a crash. The group above passes a NULL SELECTION, which is a
        legitimate caller meaning "everything"; the encoder itself is a different argument. */
-    CHECK(iotdata_node_request_encode(NULL, NULL, 0) == -1, "a NULL encoder refuses");
-    CHECK(iotdata_node_request_encode(NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == -1, "and refuses with a selection too, rather than reading it first");
+    CHECK(iotdata_node_request_encode(NULL, NULL, NULL, 0) == -1, "a NULL encoder refuses");
+    CHECK(iotdata_node_request_encode(NULL, NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION }, 1) == -1, "and refuses with a selection too, rather than reading it first");
 
     /* A SUBJECT NAMED TWICE IS STILL ONE ENTRY. A selection is a SET, so `requ version version` and
        `requ version` are the same question -- and the inventory group already asserts no key
        repeats, which a duplicated selection must not be able to break. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    const int twice = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_VERSION }, 2);
+    const int twice = iotdata_node_request_encode(&kv, NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_VERSION }, 2);
     CHECK(twice == 2, "a subject named twice is ONE entry: a selection is a set, not a multiset");
     unsigned n = 0;
     cur = 0;
@@ -586,10 +665,10 @@ static void test_request_edges(void) {
     /* AND ORDER DOES NOT CHANGE THE ANSWER, which VERSION's key axis asserts and this one did not */
     uint8_t fwd[64], rev[64];
     iotdata_kvr_init(&kv, fwd, sizeof(fwd));
-    const int lf = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_STATUS }, 2);
+    const int lf = iotdata_node_request_encode(&kv, NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TLV_STATUS }, 2);
     const size_t lenf = kv.len;
     iotdata_kvr_init(&kv, rev, sizeof(rev));
-    const int lr = iotdata_node_request_encode(&kv, (const uint8_t[]){ IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TLV_VERSION }, 2);
+    const int lr = iotdata_node_request_encode(&kv, NULL, (const uint8_t[]){ IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_TLV_VERSION }, 2);
     CHECK(lf == lr && lf == 4, "two subjects are four bytes whichever order they were named in");
     CHECK(lenf == kv.len && memcmp(fwd, rev, lenf) == 0, "and the BYTES are identical: the report is in the node's order, not the asker's");
 
@@ -597,13 +676,19 @@ static void test_request_edges(void) {
        that one subject alone comes back as exactly that one entry. The second half is the promise
        being kept -- advertised AND individually askable, which is what a manager walks. */
     iotdata_kvr_init(&kv, buf, sizeof(buf));
-    CHECK(iotdata_node_request_encode(&kv, NULL, 0) > 0, "the whole inventory encodes");
+    CHECK(iotdata_node_request_encode(&kv, NULL, NULL, 0) > 0, "the whole inventory encodes");
+    /* THE ASKABLE HALF ONLY, because that is what this promise is about: a VERB is advertised here
+       too since 2026-12-06, and "asked for alone it comes back as itself" is not a claim about a
+       verb -- asking for subject NODE yields its verbs, not an askable entry. The platform's own
+       REBOOT and RESET appear whatever report struct is passed, which is why filtering by range is
+       the right filter and a count is not. */
     uint8_t subjects[16];
     uint8_t count = 0;
     cur = 0;
     while (iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && count < (uint8_t)sizeof(subjects))
-        subjects[count++] = key;
-    CHECK(count == 10, "ten advertised subjects, as the shape group counts them");
+        if (iotdata_node_subject_has_selection(key))
+            subjects[count++] = key;
+    CHECK(count == 10, "ten advertised ASKABLE subjects, as the shape group counts them");
     unsigned named = 0, askable = 0;
     for (uint8_t i = 0; i < count; i++) {
         if (iotdata_node_tlv_name(subjects[i]) != NULL)
@@ -611,7 +696,7 @@ static void test_request_edges(void) {
         uint8_t one[8];
         iotdata_kvr_t k1;
         iotdata_kvr_init(&k1, one, sizeof(one));
-        if (iotdata_node_request_encode(&k1, &subjects[i], 1) == 2 && k1.len >= 1 && one[0] == subjects[i])
+        if (iotdata_node_request_encode(&k1, NULL, &subjects[i], 1) == 2 && k1.len >= 1 && one[0] == subjects[i])
             askable++;
     }
     CHECK(named == count, "every advertised subject has a NAME a manager can type -- an unnameable subject is unaskable in practice");
@@ -699,19 +784,21 @@ static void test_version_request_bytes(void) {
     BUILD(3, "stat", "mesh", "serial");
     CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL && strcmp(a.keys_unknown, "serial") == 0, "and another subject's key is refused by name, as everywhere else");
 
-    /* CONFIG IS THE SUBJECT WHOSE UNIT IS NOT A KEY: its rows are [id:12][type:4][value], so a
-       selection is a list of TWELVE-BIT IDS in two bytes each. `[scope][id:u16]*`. */
+    /* CONFIG'S UNIT IS A KEY LIKE EVERYBODY ELSE'S NOW (2026-12-06): its rows are a plain kvr,
+       [key][vlen][type][value], so a selection is `[scope][id:u8]*` -- the same shape as STATUS's
+       `[scope][key]*`. It was a list of TWELVE-BIT ids in two bytes each, which is what
+       iotdata_node_select_has_id16() existed for and why a rule's key window could not name a row. */
     BUILD(1, "conf");
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 0, "`conf` alone is the subject by itself");
     BUILD(2, "conf", "written");
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 1 && val[0] == IOTDATA_NODE_CONFIG_SCOPE_WRITTEN, "`conf written` is the scope alone");
-    BUILD(3, "conf", "all", "0x104");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 3 && val[0] == IOTDATA_NODE_CONFIG_SCOPE_ALL && val[1] == 0x01u && val[2] == 0x04u,
-          "`conf all 0x104` carries the scope and then the id BIG-ENDIAN -- and the zero scope goes, because an id's meaning is its position");
-    BUILD(4, "conf", "all", "0x104", "261");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 5 && val[3] == 0x01u && val[4] == 0x05u, "and a second row, typed in decimal, because an id is an id either way");
-    BUILD(3, "conf", "all", "0x1000");
-    CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL, "an id past the twelve-bit space does not parse: refused, not clamped");
+    BUILD(3, "conf", "all", "0x4A");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 2 && val[0] == IOTDATA_NODE_CONFIG_SCOPE_ALL && val[1] == 0x4Au,
+          "`conf all 0x4A` carries the scope and then ONE BYTE of id -- and the zero scope goes, because an id's meaning is its position");
+    BUILD(4, "conf", "all", "0x4A", "75");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONFIG && vlen == 3 && val[2] == 0x4Bu, "and a second row, typed in decimal, because an id is an id either way");
+    BUILD(3, "conf", "all", "0x100");
+    CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL, "an id past the eight-bit key space does not parse: refused, not clamped");
     BUILD(3, "conf", "all", "sample-interval");
     CHECK(iotdata_node_control_from_argv(3, v, &a, NULL) == NULL, "nor does a row NAME -- those live in the application's table, which this layer cannot see");
     BUILD(2, "conf", "0x104");
@@ -724,27 +811,34 @@ static void test_version_request_bytes(void) {
     BUILD(1, "ctrl");
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONTROL && vlen == 0, "and `ctrl` for what it can be TOLD to do");
 
-    /* AND THE NARROWING THEY COULD NOT TAKE BEFORE (2026-11-27). The key of either inventory is a
-       SUBJECT, so its selection is a list of subject NAMES -- which is a question an operator
-       actually has, where `ctrl control` was the same answer said twice. */
+    /* AND THE NARROWING REQUEST COULD NOT TAKE BEFORE (2026-11-27). Its key is a SUBJECT, so its
+       selection is a list of subject NAMES -- which is a question an operator actually has.
+       `ctrl mesh` IS NOW REFUSED BY NAME, and that is the migration's point arriving at the console:
+       MESH is a platform subsystem, its verbs travel as REQUEST, and CONTROL's keys are the
+       APPLICATION's. So the word does not resolve -- and must not, because 0x41 in CONTROL is an
+       ordinary application key and silently sending one there would be a word meant for the platform
+       delivered to the device as something else entirely. */
     BUILD(2, "ctrl", "mesh");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONTROL && vlen == 1 && val[0] == IOTDATA_NODE_SUBJECT_MESH, "`ctrl mesh` asks what may be told to the MESH, and nothing else");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL && strcmp(a.keys_unknown, "mesh") == 0, "`ctrl mesh` is refused BY NAME: a subsystem's verbs are REQUEST's, not an application key");
+    BUILD(2, "requ", "mesh");
+    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_REQUEST && vlen == 1 && val[0] == IOTDATA_NODE_SUBJECT_MESH, "while `requ mesh` asks what may be told to the MESH, and nothing else");
     BUILD(3, "requ", "version", "status");
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_REQUEST && vlen == 2 && val[0] == IOTDATA_NODE_TLV_VERSION && val[1] == IOTDATA_NODE_TLV_STATUS,
           "and `requ version status` names two of them, in the order typed");
     BUILD(2, "requ", "nonesuch");
     CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL && strcmp(a.keys_unknown, "nonesuch") == 0, "a word that is no subject is refused BY NAME, the same rule as `vers mesh`");
 
-    /* THE WORD THAT PICKED A HALF PARSES AGAIN, AND MEANS SOMETHING ELSE -- recorded because it
-       reversed twice in two days. `ctrl request` was the question until the split, then refused by
-       name (`request` being REQUEST's key, not CONTROL's), and now parses once more because
-       `request` is a SUBJECT and every subject is a key of both inventories. What it asks is "what
-       verbs do you have for the REQUEST subject", whose honest answer is NONE -- so it comes back
-       EMPTY rather than refused, which is the seam's rule and not a special case. The question an
-       operator wants is still `requ`. */
+    /* THE WORD THAT PICKED A HALF, AND WHAT BECAME OF IT -- recorded because it reversed three times
+       in ten days, which is the most any one word here has moved:
+         until 2026-11-27  `ctrl request` picked the request HALF of one inventory;
+         then              refused by name, `request` being REQUEST's key and not CONTROL's;
+         then 2026-11-27   parsed again, every subject being a key of BOTH inventories;
+         now  2026-12-06   refused again, and for the reason that will last: CONTROL has no subjects
+                           at all, so there is no reading under which a subject word belongs to it.
+       Three of those four states are reachable spellings of "ask the wrong type", which is why this
+       sits in the suite rather than in a comment. The question an operator wants is `requ`. */
     BUILD(2, "ctrl", "request");
-    CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_CONTROL && vlen == 1 && val[0] == IOTDATA_NODE_TLV_REQUEST, "`ctrl request` parses as a SUBJECT narrowing now");
-    CHECK(!iotdata_node_subject_has_action(IOTDATA_NODE_TLV_REQUEST), "and the subject it names bears no verbs, so the answer is empty rather than refused");
+    CHECK(iotdata_node_control_from_argv(2, v, &a, NULL) == NULL && strcmp(a.keys_unknown, "request") == 0, "`ctrl request` is refused by name: CONTROL has no subjects to narrow by");
     BUILD(2, "requ", "control");
     CHECK(iotdata_kvr_next(buf, kv.len, &cur, &key, &val, &vlen) && key == IOTDATA_NODE_TLV_REQUEST && vlen == 1 && val[0] == IOTDATA_NODE_TLV_CONTROL,
           "while `requ control` is a question with a real answer: CONTROL is one of the subjects you may ask about");

@@ -53,7 +53,49 @@
 #include <assert.h>
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// RECORD -- id(12) | type(4), one 16-bit word, and it is the SAME shape in the datastore and on the wire.
+// RECORD -- A PLAIN KVR ENTRY: [key:u8][vlen:u8][type:u8][value ...], and it is the SAME shape in
+// the datastore and on the wire.
+//
+// IT WAS [id:12][type:4][value] UNTIL 2026-12-06, a 16-bit word of its own invention, and CONFIG
+// was the one node TLV that was not a kvr. Three things came of normalising it:
+//
+//   ONE DECODER FOR THE WHOLE NODE PROTOCOL. CONFIG stops being the exception to "node TLVs are
+//   FMT_RAW carrying a kvr" (iotdata_node.h), and a row id becomes an ordinary 8-bit kvr KEY -- so
+//   a selection of rows is a list of bytes like every other subject's, and a reporting rule's key
+//   window can finally address config rows. iotdata_node_select_has_id16() existed for this one
+//   caller and is gone with it.
+//
+//   IT IS SELF-DELIMITING FOREVER, not just for the types we have today. The old record derived
+//   its length from the TYPE NIBBLE, so types 0xC..0xF -- the spare ones -- made record_peek()
+//   return 0, "unreadable: stop rather than guess where the next record begins", and no later
+//   record could be found either. One unknown type blinded a reader to the whole rest of the
+//   image. `vlen` is the length, so an unknown type is skipped and the walk goes on. (Same class
+//   of bug as blackbox finding 38, and the same fix: say the length, do not infer it.)
+//
+//   THE KEY SPACE IS 8 BITS AND HALVES AT 0x80, like every other space in this protocol. 0x00..0x7F
+//   is where the platform's offered blocks sit (mesh, mqtt, bbox, content ...) by CONVENTION rather
+//   than reservation -- the way kvr itself is offered -- and 0x80..0xFF is the device's own and is
+//   never claimed, so an app that later adopts a block cannot collide with it.
+//
+// NO TYPE ON THE WIRE, AND THE VALUE IS OPAQUE. A plain kvr is key, length, value and nothing else,
+// and that is all a CONFIG record is: the type is INFERRED FROM THE TABLE by the only party that
+// has one. A node reading a write looks the key up and knows the width it expects; a write whose
+// length disagrees is refused there, which is also the only place that knows the bounds.
+//
+// IT WAS BRIEFLY [type:u8][value] (2026-12-06, same day, not shipped), on the argument that a
+// gateway holding another node's rows -- never compiled into it -- could then render them typed.
+// Matt's call, and the right one: *"that's just inventing an extra bit of data that might not be
+// necessary as the type is inferred from the config. i know that makes the data opaque, but it goes
+// with the protocol's intent to be as compact and efficient as possible."* A byte per row on an
+// LPWAN, spent on something one reader finds convenient, is not a trade this protocol makes.
+//
+// WHAT THAT COSTS, SAID PLAINLY: a reader with no table for the node can report a row's id and its
+// BYTES, and nothing about their meaning -- so the gateway publishes text where the bytes look like
+// text and hex otherwise. A manager that wants more needs the row table, which it already needs for
+// names, units and ranges.
+//
+// AND THE RECORD IS THE SAME SIZE IT ALWAYS WAS: 2 + w for a fixed-width row, and 2 + n for a
+// string, which used to carry a length byte of its own and now gets it from `vlen`.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #define IOTDATA_NODE_CONFIG_TYPE_BOOL   0x0
@@ -77,15 +119,40 @@
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline uint16_t iotdata_node_config_rec(const uint16_t id, const uint8_t type) {
-    return (uint16_t)(((id & IOTDATA_NODE_CONFIG_ID_MAX) << 4) | (type & 0x0Fu));
-}
-static inline uint16_t iotdata_node_config_rec_id(const uint16_t rec) {
-    return (uint16_t)(rec >> 4);
-}
-static inline uint8_t iotdata_node_config_rec_type(const uint16_t rec) {
-    return (uint8_t)(rec & 0x0Fu);
-}
+/* THE FRAMING, named rather than spelled 2 at six call sites: the key and the length. A record is
+   HEAD + the value's own bytes, and the value is the row's bytes alone. */
+#define IOTDATA_NODE_CONFIG_RECORD_HEAD 2u
+
+/* THE LONGEST STRING A ROW MAY DECLARE, which is `vlen`'s own ceiling. Asserted per row in the
+   expansion below, so a row declaring more is a BUILD failure and not a frame that truncates in the
+   field -- which is the guard that matters, whatever the number happens to be. */
+#define IOTDATA_NODE_CONFIG_STRING_MAX  255u
+
+/* THE OFFERED MAP, which is where the platform's own blocks sit in the lower half (2026-12-06, with
+   the 8-bit key). IT IS A CONVENTION AND NOT A RESERVATION: an application includes the blocks it
+   uses and inherits their ids, so one manager's row table reads the same row on every node in a
+   fleet -- which is the whole value of allocating them centrally, and all the protocol claims.
+ *
+ *   0x00..0x02  down        0x38..0x3E  mqtt        0x58..0x5F  cart
+ *   0x08..0x10  lora (E22)  0x40..0x46  ddup        0x60..0x64  battery
+ *   0x18..0x33  mesh        0x48..0x4D  blackbox    0x68..0x6B  content
+ *                           0x50..0x54  stat
+ *   0x6C..0x7F  unspent, for offered blocks yet to be written
+ *   0x80..0xFF  THE DEVICE'S OWN, never claimed here
+ *
+ * EIGHTY-TWO ROWS WERE RENUMBERED TO BUILD IT, and it is worth saying why rather than only what.
+ * They were nibble-aligned across 0x020..0x111 -- twelve bits, four of those ids above the byte, and
+ * forty-four of them above 0x80, which is to say sitting in what is now the device's half. A device
+ * with no room of its own is what the split exists to prevent, so the blocks came down and the
+ * spacing tightened from sixteen to eight. Two guards make the move safe rather than hopeful: the
+ * duplicate-case switch above, which refuses two rows sharing an id at BUILD time, and the per-row
+ * assert below, which refuses an id that will not fit a key.
+ *
+ * AND THE SAVED IMAGE IS DISCARDED, NOT REINTERPRETED, which the format marker by the store key
+ * takes care of -- because a renumber is exactly the change where an old image's bytes would still
+ * parse and mean something else.
+ */
+
 
 static inline uint8_t iotdata_node_config_type_size(const uint8_t type) {
     switch (type) {
@@ -111,6 +178,7 @@ static inline uint8_t iotdata_node_config_type_size(const uint8_t type) {
 static inline bool iotdata_node_config_type_is_signed(const uint8_t type) {
     return type == IOTDATA_NODE_CONFIG_TYPE_I8 || type == IOTDATA_NODE_CONFIG_TYPE_I16 || type == IOTDATA_NODE_CONFIG_TYPE_I32 || type == IOTDATA_NODE_CONFIG_TYPE_I64;
 }
+
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // TABLE
@@ -311,6 +379,16 @@ __attribute__((unused)) static void _iotdata_node_config_ids_are_unique(const in
     }
 }
 
+/* AND EACH ROW FITS THE RECORD IT WILL BE WRITTEN INTO -- two facts the wire now depends on and
+   neither of which the table itself states, so they are asserted per row at BUILD time rather than
+   discovered as a truncated frame (2026-12-06, with the 8-bit kvr record):
+     - an id is a kvr KEY, so it has to fit one. A row at 0x111 compiled perfectly well against the
+       twelve-bit space and would now be written as key 0x11, silently landing on another row.
+     - a STRING's length travels in `vlen`, so a declared max above a byte cannot be carried. No row
+       declares one today; the assert is what keeps it that way. */
+#define _IOTDATA_NODE_CFG_FITS(n, id, t, mn, mx, df, fl, va, no, hp)     static_assert((id) >= 0 && (id) <= (int)IOTDATA_NODE_CONFIG_ID_MAX, "config row " #n ": its id is outside the 8-bit row-id space");     static_assert(IOTDATA_NODE_CONFIG_TYPE_##t != IOTDATA_NODE_CONFIG_TYPE_STRING || (mx) <= (int)IOTDATA_NODE_CONFIG_STRING_MAX, "config row " #n ": a STRING max above 255 cannot carry its length in the record's vlen");
+IOTDATA_NODE_CONFIG_ENTRIES(_IOTDATA_NODE_CFG_FITS)
+
 enum {
     IOTDATA_NODE_CONFIG_ENTRIES(_IOTDATA_NODE_CFG_ID) _IOTDATA_NODE_CFG_ID_END
 };
@@ -438,9 +516,25 @@ static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *c
 #ifndef IOTDATA_NODE_CONFIG_STORE_KEY
 #define IOTDATA_NODE_CONFIG_STORE_KEY "config"
 #endif
-/* Ten bytes covers the widest fixed record ([id|type] + u64); a string adds its own declared max
-   plus the length byte, and sizeof(_iotdata_node_config_strings) is exactly the sum of those maxima. */
-#define IOTDATA_NODE_CONFIG_IMAGE_MAX                                (IOTDATA_NODE_CFG_COUNT * 10u + sizeof(_iotdata_node_config_strings) + 4u)
+
+/* THE IMAGE SAYS WHAT FORMAT IT IS, in one leading byte (2026-12-06). It had no marker while there
+   was only ever one format, and the day the record changed shape that became a problem: every node
+   in the field holds an image written by the old build, and a reader assuming the new shape reads an
+   old `[id:12][type:4]` word as a key and a length.
+ *
+ * IT HAPPENS TO FAIL SAFE AND THAT IS NOT GOOD ENOUGH. An old record's second byte is `(id << 4) |
+   type`, which for every id this tree allocates lands on a vlen the new reader rejects -- so the walk
+   would stop at the first record and every row default. The right answer, arrived at by luck, and
+   silent with it: an operator would find a node back on its defaults with nothing saying why.
+ *
+ * SO THE MARKER IS CHECKED AND THE DISCARD IS DELIBERATE. 0xC0 cannot begin a valid old image: the
+   first byte there is `id >> 4`, and the ids this tree allocates (0x020..0x111 before the renumber)
+   put it in 0x02..0x11. Bump the marker for the next format change, and an old image is then refused
+   by construction rather than by arithmetic that happens to work out. */
+#define IOTDATA_NODE_CONFIG_IMAGE_MAGIC 0xC0u
+/* Ten bytes covers the widest fixed record (key + vlen + u64); a string adds its own declared max
+   plus the head, and sizeof(_iotdata_node_config_strings) is exactly the sum of those maxima. */
+#define IOTDATA_NODE_CONFIG_IMAGE_MAX                                (IOTDATA_NODE_CFG_COUNT * 10u + sizeof(_iotdata_node_config_strings) + 5u) /* +4 slack, +1 the format marker */
 
 /* INITIALISED TO THE DEFAULTS AT COMPILE TIME, not left in .bss for iotdata_node_config_defaults() to
    fill. The two say the same thing, and the duplication is the point: a read that happens before
@@ -874,68 +968,98 @@ static inline bool iotdata_node_config_update_commit(iotdata_node_config_update_
 // THE IMAGE: one encoder for the datastore and the wire
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* One record, read WITHOUT the table: its id, its type, and its value as the type says to read it --
-   which is all a gateway has for another node's rows, never compiled into it. A STRING is BORROWED
-   from buf. Returns the record's length, or 0 when it cannot be read (truncated, or a type with
-   neither a width nor a length), after which no later record can be found either. */
-static inline size_t iotdata_node_config_record_peek(const uint8_t *const buf, const size_t len, uint16_t *const id_out, uint8_t *const type_out, iotdata_node_config_value_t *const val_out) {
-    size_t n = 0;
-    if (buf && len >= 3) {
-        const uint16_t rec = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
-        const uint8_t type = iotdata_node_config_rec_type(rec), w = iotdata_node_config_type_size(type);
-        iotdata_node_config_value_t v = { 0 };
-        /* A string is skippable by a build that has never heard of this id, which is the whole reason
-        the length is on the wire and not only in the table. */
-        if (type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
-            n = 3u + (size_t)buf[2];
-            if (len < n)
-                return 0; /* truncated: stop rather than guess where the next record begins */
-            v.s.p = (const char *)&buf[3];
-            v.s.len = buf[2];
-        } else {
-            n = (size_t)(2u + w);
-            if (w == 0 || len < n)
-                return 0; /* unreadable: stop rather than guess where the next record begins */
-            uint64_t raw = 0;
-            for (uint8_t b = 0; b < w; b++)
-                raw = (raw << 8) | buf[2u + b];
-            if (type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
-                const uint32_t bits = (uint32_t)raw;
-                memcpy(&v.f, &bits, sizeof(float));
-            } else if (iotdata_node_config_type_is_signed(type)) {
-                const uint8_t shift = (uint8_t)(64u - 8u * w);
-                v.i = (int64_t)(raw << shift) >> shift; /* sign-extend */
-            } else if (type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
-                v.b = (raw != 0u);
-            else
-                v.u = raw;
-        }
-        if (id_out)
-            *id_out = iotdata_node_config_rec_id(rec);
-        if (type_out)
-            *type_out = type;
-        if (val_out)
-            *val_out = v;
+/* DECODE A VALUE AS A TYPE SAYS TO READ IT, which only a party holding the TABLE can do -- the type
+   is not on the wire. Returns false, leaving `out` alone, when the bytes are the wrong WIDTH for the
+   type: a u16 arriving in three bytes is not a u16, and guessing is how a wrong number gets acted
+   on. A STRING is BORROWED from `raw`. */
+static inline bool iotdata_node_config_value_decode(const uint8_t type, const uint8_t *const raw, const size_t rawlen, iotdata_node_config_value_t *const out) {
+    if (raw == NULL || out == NULL)
+        return false;
+    iotdata_node_config_value_t v = { 0 };
+    if (type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+        if (rawlen > IOTDATA_NODE_CONFIG_STRING_MAX)
+            return false;
+        v.s.p = (const char *)raw;
+        v.s.len = (uint16_t)rawlen;
+    } else {
+        const uint8_t w = iotdata_node_config_type_size(type);
+        if (w == 0u || rawlen != (size_t)w)
+            return false; /* BLOB, a type with no width, or a width that disagrees */
+        uint64_t bits = 0;
+        for (uint8_t b = 0; b < w; b++)
+            bits = (bits << 8) | raw[b];
+        if (type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
+            const uint32_t f = (uint32_t)bits;
+            memcpy(&v.f, &f, sizeof(float));
+        } else if (iotdata_node_config_type_is_signed(type)) {
+            const uint8_t shift = (uint8_t)(64u - 8u * w);
+            v.i = (int64_t)(bits << shift) >> shift; /* sign-extend */
+        } else if (type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
+            v.b = (bits != 0u);
+        else
+            v.u = bits;
     }
+    *out = v;
+    return true;
+}
+
+/* ONE RECORD'S FRAMING, AND NOTHING ELSE: its key, and its value BORROWED as bytes. This is all a
+   reader without the table can have -- a gateway holding another node's rows, never compiled into
+   it -- because the type is not on the wire and the bytes mean nothing without a row to read them
+   against. Such a reader reports the id and the bytes; see node_json_config in the gateway.
+ *
+ * A LENGTH IS ALWAYS AVAILABLE, which is what the kvr framing buys: `vlen` says where the next
+   record starts whether or not this one means anything here. So 0 means only that the FRAMING is
+   broken -- a truncated buffer -- and NOTHING ELSE STOPS A WALK: a key this build has never heard of
+   is skipped and the walk goes on.
+ *
+ * THE OLD SHAPE COULD NOT DO THAT. A record was [id:12][type:4][value] and its length came from the
+   TYPE NIBBLE, so types 0xC..0xF -- the spare ones -- returned 0, "unreadable: stop rather than
+   guess where the next record begins", and no later record could be found either. One future type
+   blinded a reader to the whole rest of the image. (Same class of bug as blackbox finding 38, and
+   the same fix: say the length, do not infer it.) */
+static inline size_t iotdata_node_config_record_peek(const uint8_t *const buf, const size_t len, uint16_t *const id_out, const uint8_t **const val_out, uint8_t *const vlen_out) {
+    if (buf == NULL || len < IOTDATA_NODE_CONFIG_RECORD_HEAD)
+        return 0;
+    const uint8_t vlen = buf[1];
+    const size_t n = IOTDATA_NODE_CONFIG_RECORD_HEAD + (size_t)vlen;
+    if (len < n)
+        return 0; /* truncated: the framing itself is broken */
+    if (id_out)
+        *id_out = buf[0];
+    if (val_out)
+        *val_out = &buf[IOTDATA_NODE_CONFIG_RECORD_HEAD];
+    if (vlen_out)
+        *vlen_out = vlen;
     return n;
 }
 
-/* A record for THIS build: the value only for a row it has, at the type it has -- anything else is
-   skipped by its length, the ignore-unknown rule. */
+/* A record for THIS build: the value only for a row it HAS, read at the type its TABLE says -- and
+   anything else skipped by its length, the ignore-unknown rule. Two ways a record is skipped and
+   they are different facts: an unknown KEY (this build has no such row) and a WIDTH that disagrees
+   with the row's type (a u16 arriving in three bytes). Both leave `index_out` at -1 and both advance
+   by the record's own length.
+ *
+ * THE TABLE IS THE AUTHORITY ON TYPE, which is the whole reason nothing carries it on the wire: the
+   receiver cannot be told a row's type by a sender, only its bytes, so there is no frame that can
+   make it read a row as something it is not. Under the old framing a mismatched type nibble was
+   checked against the table and rejected; now it cannot be expressed. */
 static inline size_t iotdata_node_config_record_read(const uint8_t *const buf, const size_t len, uint16_t *const id_out, int *const index_out, iotdata_node_config_value_t *const val_out) {
     if (index_out)
         *index_out = -1;
     uint16_t id = 0;
-    uint8_t type = 0;
-    iotdata_node_config_value_t v = { 0 };
-    const size_t n = iotdata_node_config_record_peek(buf, len, &id, &type, &v);
+    const uint8_t *raw = NULL;
+    uint8_t vlen = 0;
+    const size_t n = iotdata_node_config_record_peek(buf, len, &id, &raw, &vlen);
     if (n == 0)
         return 0;
     if (id_out)
         *id_out = id;
     const int i = iotdata_node_config_index(id);
-    if (i >= 0 && iotdata_node_config_table[i].type == type && val_out) {
-        *val_out = v;
+    iotdata_node_config_value_t v = { 0 };
+    if (i >= 0 && iotdata_node_config_value_decode(iotdata_node_config_table[i].type, raw, vlen, &v)) {
+        if (val_out)
+            *val_out = v;
         if (index_out)
             *index_out = i;
     }
@@ -944,41 +1068,58 @@ static inline size_t iotdata_node_config_record_read(const uint8_t *const buf, c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* A STRING IS COPIED INTO ITS SLOT, NOT BORROWED FROM THE RECORD, and that is a FIX and not a
+   consequence of the reframing (2026-12-06).
+ *
+ * This assigned the value wholesale, so a loaded string left `s.p` pointing INTO
+   _iotdata_node_config_buffer -- a buffer that is reused by the next save -- at bytes that are NOT
+   NUL-terminated, since a record's length is its framing and never a terminator. Every reader of
+   iotdata_node_config_string() then walked off the end of the value.
+ *
+ * IT PASSED FOR AS LONG AS IT DID BY ARITHMETIC COINCIDENCE. Under the old framing the next record
+   began with `id >> 8`, and with ids below 0x100 that byte was 0x00 -- so the following record
+   terminated the preceding string, for free, for every row in the tree. The kvr record begins with
+   the key instead, 0x02 for the second row, and the same code walked straight on. A latent bug with
+   a load-bearing accident holding it up; the accident is what changed.
+ *
+ * So the slot copy is the same one every other write path already used
+   (_iotdata_node_config_string_set, which bounds by the row's own max and terminates). */
 static inline size_t iotdata_node_config_decode_row(const uint8_t *const buf, const size_t len) {
     uint16_t id = 0;
     int i = -1;
     iotdata_node_config_value_t v;
     const size_t n = iotdata_node_config_record_read(buf, len, &id, &i, &v);
-    if (n > 0 && i >= 0)
-        _iotdata_node_config_value[i] = v;
+    if (n > 0 && i >= 0) {
+        if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING)
+            _iotdata_node_config_string_set(i, v.s.p, v.s.len);
+        else
+            _iotdata_node_config_value[i] = v;
+    }
     return n;
 }
 
-/* Append one entry as [id|type][value], big-endian, the same shape the TLV carries. Returns the
-   bytes written, or 0 if it does not fit. */
+/* Append one entry as the kvr record [key][vlen][value], big-endian, the same shape the TLV carries
+   and the same the datastore holds. Returns the bytes written, or 0 if it does not fit.
+   NEITHER BRANCH WRITES A LENGTH OF ITS OWN: `vlen` is the length, for a string and for a
+   fixed-width type alike, so the string's second length byte went with the old framing. */
 static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const buf, const size_t size) {
     if (buf && i >= 0 && i < (int)IOTDATA_NODE_CFG_COUNT) {
         const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
-        const uint16_t rec = iotdata_node_config_rec(row->id, row->type);
-        /* A STRING carries its own length, because it has to: [id|type][len][bytes]. A fixed-width type
-        does not, because the type already said. The 255 ceiling is the length byte's, which is also
-        why a row may not declare a max above it. */
         if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
             const uint16_t n = _iotdata_node_config_value[i].s.len;
-            if (n > 255u || (size_t)(3u + n) > size)
+            if (n > IOTDATA_NODE_CONFIG_STRING_MAX || (size_t)(IOTDATA_NODE_CONFIG_RECORD_HEAD + n) > size)
                 return 0;
-            buf[0] = (uint8_t)(rec >> 8);
-            buf[1] = (uint8_t)rec;
-            buf[2] = (uint8_t)n;
+            buf[0] = (uint8_t)row->id;
+            buf[1] = (uint8_t)n;
             if (n > 0 && _iotdata_node_config_value[i].s.p)
-                memcpy(&buf[3], _iotdata_node_config_value[i].s.p, n);
-            return (size_t)(3u + n);
+                memcpy(&buf[IOTDATA_NODE_CONFIG_RECORD_HEAD], _iotdata_node_config_value[i].s.p, n);
+            return (size_t)(IOTDATA_NODE_CONFIG_RECORD_HEAD + n);
         }
         const uint8_t w = iotdata_node_config_type_size(row->type);
-        if (w == 0 || (size_t)(2u + w) > size)
-            return 0; /* a type with neither a width nor a length: nothing sensible to write */
-        buf[0] = (uint8_t)(rec >> 8);
-        buf[1] = (uint8_t)rec;
+        if (w == 0 || (size_t)(IOTDATA_NODE_CONFIG_RECORD_HEAD + w) > size)
+            return 0; /* a type with no width: nothing sensible to write (BLOB is still refused) */
+        buf[0] = (uint8_t)row->id;
+        buf[1] = w;
         uint64_t raw = iotdata_node_config_type_is_signed(row->type) ? (uint64_t)_iotdata_node_config_value[i].i : _iotdata_node_config_value[i].u;
         if (row->type == IOTDATA_NODE_CONFIG_TYPE_FLOAT) {
             uint32_t bits;
@@ -986,8 +1127,8 @@ static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const 
             raw = bits;
         }
         for (uint8_t b = 0; b < w; b++)
-            buf[2u + b] = (uint8_t)(raw >> (8u * (w - 1u - b)));
-        return (size_t)(2u + w);
+            buf[IOTDATA_NODE_CONFIG_RECORD_HEAD + b] = (uint8_t)(raw >> (8u * (w - 1u - b)));
+        return (size_t)(IOTDATA_NODE_CONFIG_RECORD_HEAD + w);
     }
     return 0;
 }
@@ -995,10 +1136,12 @@ static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* A SELECTION OF ROWS, BY ID, which CONFIG takes like every other subject even though it is not a
-   kvr (2026-11-26). The unit is a ROW ID -- twelve bits, so two bytes on the wire -- and the
-   selection is the list of them, read by iotdata_node_select_has_id16(). An EMPTY selection is
-   every row, which is what a CONFIG request has always meant and what every rule still sends.
+/* A SELECTION OF ROWS, BY ID, which CONFIG takes like every other subject -- and now BY THE SAME
+   MECHANISM, because a row id is a kvr KEY (2026-12-06). The unit was twelve bits in two bytes and
+   needed iotdata_node_select_has_id16() all to itself; it is one byte and reads through
+   iotdata_node_select_has_key(), so that function is deleted and a rule's key window addresses
+   config rows like any other subject's keys. An EMPTY selection is every row, which is what a
+   CONFIG request has always meant and what every rule still sends.
  *
  * THE TOTAL IS STILL THE WHOLE TABLE'S, not the selection's: `total` is a COMPLETENESS marker for
    a split answer, so a reader can tell "this is all of it" from "there is more coming". A narrowed
@@ -1010,7 +1153,7 @@ static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t si
         bool more = false;
         uint32_t cur = p ? p->cursor : 0u;
         for (; cur < (uint32_t)IOTDATA_NODE_CFG_COUNT; cur++) {
-            if (iotdata_node_select_has_id16(sel, sellen, iotdata_node_config_table[cur].id)) {
+            if (iotdata_node_select_has_key(sel, sellen, (uint8_t)iotdata_node_config_table[cur].id)) {
                 const size_t n = iotdata_node_config_encode_row((int)cur, buf + at, size - at);
                 if (n > 0) {
                     at += n;
@@ -1080,7 +1223,8 @@ static uint8_t _iotdata_node_config_buffer[IOTDATA_NODE_CONFIG_IMAGE_MAX]; // XX
 
 static inline bool iotdata_node_config_save(datastore_t *const ds) {
     if (ds) {
-        size_t at = 0;
+        _iotdata_node_config_buffer[0] = IOTDATA_NODE_CONFIG_IMAGE_MAGIC;
+        size_t at = 1;
         for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
             at += iotdata_node_config_encode_row(i, _iotdata_node_config_buffer + at, sizeof(_iotdata_node_config_buffer) - at);
         return datastore_write(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, at);
@@ -1090,12 +1234,17 @@ static inline bool iotdata_node_config_save(datastore_t *const ds) {
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* Returns whether an image was READ AND APPLIED. An image of another format is not one: the defaults
+   above stand and false says so, which is the same answer as no image at all -- because to this
+   node's configuration it is the same situation. */
 static inline bool iotdata_node_config_load(datastore_t *const ds) {
     iotdata_node_config_defaults(); // defaults first
     if (ds) {
         size_t len = 0;
         if (datastore_read(ds, IOTDATA_NODE_CONFIG_STORE_KEY, _iotdata_node_config_buffer, sizeof(_iotdata_node_config_buffer), &len)) {
-            for (size_t at = 0; at < len;) {
+            if (len < 1u || _iotdata_node_config_buffer[0] != IOTDATA_NODE_CONFIG_IMAGE_MAGIC)
+                return false; /* another format: every row keeps the default it already has */
+            for (size_t at = 1; at < len;) {
                 const size_t n = iotdata_node_config_decode_row(_iotdata_node_config_buffer + at, len - at);
                 if (n == 0)
                     break;

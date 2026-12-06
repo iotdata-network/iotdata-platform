@@ -79,13 +79,13 @@ static inline bool iotdata_node_config_mqtt_changed(__attribute__((unused)) cons
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_MQTT_CLIENT                0x080
-#define IOTDATA_NODE_CFGID_MQTT_SERVER                0x081
-#define IOTDATA_NODE_CFGID_MQTT_TLS_INSECURE          0x082
-#define IOTDATA_NODE_CFGID_MQTT_RECONNECT_DELAY_S     0x083
-#define IOTDATA_NODE_CFGID_MQTT_RECONNECT_DELAY_S_MAX 0x084
-#define IOTDATA_NODE_CFGID_MQTT_TOPIC_PREFIX          0x085
-#define IOTDATA_NODE_CFGID_MQTT_DEBUG                 0x086
+#define IOTDATA_NODE_CFGID_MQTT_CLIENT                0x38
+#define IOTDATA_NODE_CFGID_MQTT_SERVER                0x39
+#define IOTDATA_NODE_CFGID_MQTT_TLS_INSECURE          0x3A
+#define IOTDATA_NODE_CFGID_MQTT_RECONNECT_DELAY_S     0x3B
+#define IOTDATA_NODE_CFGID_MQTT_RECONNECT_DELAY_S_MAX 0x3C
+#define IOTDATA_NODE_CFGID_MQTT_TOPIC_PREFIX          0x3D
+#define IOTDATA_NODE_CFGID_MQTT_DEBUG                 0x3E
 
 #define IOTDATA_NODE_CONFIG_ENTRIES_MQTT(X) \
     X(MQTT_CLIENT, IOTDATA_NODE_CFGID_MQTT_CLIENT, STRING, 1, 63, IOTDATA_NODE_CONFIG_MQTT_CLIENT, IOTDATA_NODE_CONFIG_FLAG_REBOOT, NULL, IOTDATA_NODE_CONFIG_MQTT_NOTIFY, "client id to use with the broker") \

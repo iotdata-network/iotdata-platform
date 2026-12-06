@@ -552,10 +552,10 @@ static inline void iotdata_node_diagnostics_tick(const uint32_t now_ms) {
  *
  * Spliced instead, the array is `static const`, the count is a sizeof, and there is nothing left to
  * forget. The trailing comma is deliberate and is what makes two of these sit next to each other. */
-#define IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE, IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP
+#define IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE, IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP
 
 #if IOTDATA_NODE_DIAGNOSTICS_DUMP
-#define _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP,
+#define _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP,
 #else
 #define _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP /* absent from the list as well as the handler */
 #endif
@@ -577,14 +577,14 @@ static const uint8_t iotdata_node_diagnostics_control_actions[] = { IOTDATA_NODE
 static inline bool iotdata_node_diagnostics_control(const uint8_t subject, const uint8_t action, const uint8_t *const args, const uint8_t arglen) {
     /* ENABLE ahead of the ready test: a recorder that is off from boot was never started, and enabling
        it is what starts it */
-    if (subject == IOTDATA_NODE_TLV_DIAGNOSTICS && action == IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE) {
+    if (subject == IOTDATA_NODE_SUBJECT_RECORDER && action == IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE) {
         const bool on = (arglen >= 1) ? (args[0] != 0u) : true;
         iotdata_node_diagnostics_enable(on);
         _iotdata_node_diagnostics_say(!on ? "diag: disabled" : _iotdata_node_diagnostics_ready ? "diag: enabled" : "diag: enable failed -- the store would not open");
         return true;
     }
     if (_iotdata_node_diagnostics_ready)
-        if (subject == IOTDATA_NODE_TLV_DIAGNOSTICS)
+        if (subject == IOTDATA_NODE_SUBJECT_RECORDER)
             switch (action) {
             case IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR:
                 iotdata_node_diagnostics_clear();

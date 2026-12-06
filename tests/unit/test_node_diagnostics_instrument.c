@@ -227,13 +227,38 @@ static void test_request_for_something_unanswerable(void) {
     uint8_t kv[8];
     iotdata_kvr_t k;
     iotdata_kvr_init(&k, kv, sizeof(kv));
-    iotdata_kvr_add_flag(&k, 0x7Fu); /* a subject nothing has claimed */
+    /* 0x1F AND NOT 0x7F (2026-12-06): 0x7F is in the SUBSYSTEM half now, so as a REQUEST key it is a
+       verb with a missing action byte rather than an unanswerable question -- a different fact with
+       a different record. 0x1F is below 0x40, is no TLV type this build knows (the system types stop
+       at REQUEST 0x0A), and so is the thing this test is actually about. */
+    iotdata_kvr_add_flag(&k, 0x1Fu); /* a subject nothing has claimed */
     uint8_t frame[IOTDATA_MAX_PACKET_SIZE];
     const size_t flen = frame_of(frame, sizeof(frame), IOTDATA_NODE_TLV_REQUEST, kv, (uint8_t)k.len);
     CHECK(iotdata_node_on_frame(&n, frame, flen, 2000u, NULL), "the frame is acted on");
     CHECK(tx_calls == 0, "and nothing is sent, which is correct");
-    CHECK(count_nd(0x7Fu, IOTDATA_NODE_BB_ND_REQUEST, IOTDATA_NODE_BB_ND_UNKNOWN) == 1,
+    CHECK(count_nd(0x1Fu, IOTDATA_NODE_BB_ND_REQUEST, IOTDATA_NODE_BB_ND_UNKNOWN) == 1,
           "AND THE STORE SAYS SO -- `stat_unknown` has always counted this and never said WHICH subject, which is the difference between a typo and a manager from the future");
+}
+
+/* AND THE OTHER WAY A REQUEST KEY CAN BE UNANSWERABLE, which only exists since the verbs moved
+   here: a SUBSYSTEM names a verb, a verb is its value's first byte, and an empty value names
+   nothing. That is INVALID (it was malformed) and not UNKNOWN (we would have understood it), and
+   the two are worth telling apart in the log -- one is a manager with a bug, the other a manager
+   from the future. */
+static void test_request_for_a_subsystem_with_no_action(void) {
+    printf("\na REQUEST naming a subsystem with no action byte: recorded as INVALID, not UNKNOWN\n");
+    iotdata_node_diagnostics_clear();
+    tx_calls = 0;
+
+    uint8_t kv[8];
+    iotdata_kvr_t k;
+    iotdata_kvr_init(&k, kv, sizeof(kv));
+    iotdata_kvr_add_flag(&k, IOTDATA_NODE_SUBJECT_NODE); /* a real subsystem, and no verb in it */
+    uint8_t frame[IOTDATA_MAX_PACKET_SIZE];
+    const size_t flen = frame_of(frame, sizeof(frame), IOTDATA_NODE_TLV_REQUEST, kv, (uint8_t)k.len);
+    CHECK(iotdata_node_on_frame(&n, frame, flen, 2000u, NULL), "the frame is acted on");
+    CHECK(tx_calls == 0, "and nothing is sent: there was no question in it either");
+    CHECK(count_nd(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_INVALID) == 1, "and the store says which subsystem, and that it was malformed rather than unimplemented");
 }
 
 static void test_a_tlv_with_no_handler(void) {
@@ -597,6 +622,7 @@ int main(void) {
 
     test_request_answered();
     test_request_for_something_unanswerable();
+    test_request_for_a_subsystem_with_no_action();
     test_a_tlv_with_no_handler();
     test_build_that_cannot();
     test_settings_write();

@@ -44,6 +44,13 @@
 #ifndef IOTDATA_NODE_SETTINGS_RULES_MAX
 #define IOTDATA_NODE_SETTINGS_RULES_MAX 2
 #endif
+/* THE OPERATOR'S FILTER ROWS, which is the lower half of the index space and nothing else -- the
+   application's rows live in its own live table and are not policy. Sixteen matches the live table's
+   own default (FILTER_MAX) so an operator who fills this cannot overflow that; a build that raises
+   one should look at the other. */
+#ifndef IOTDATA_NODE_SETTINGS_FILTER_MAX
+#define IOTDATA_NODE_SETTINGS_FILTER_MAX 16
+#endif
 
 #define IOTDATA_NODE_SETTINGS_STATE_TAG     0x53455431u /* "SET1" */
 /* 3: the receive window became SECONDS. The layout did not move -- same offset, same width -- which
@@ -58,7 +65,7 @@
    and it is the one field that will never change shape. It belongs in a state block of its OWN,
    under its own tag and a version of 1, so that no future layout change here can ever cost that
    visit again. Not done in this step -- it is a separate change and a better-reviewed one. */
-#define IOTDATA_NODE_SETTINGS_STATE_VERSION 4u
+#define IOTDATA_NODE_SETTINGS_STATE_VERSION 5u /* 5: the filter policy joined the block (2026-12-06) */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -86,10 +93,28 @@ typedef struct {
    `report_count` is the OCCUPANCY of the array below -- how many subjects have an entry -- and is
    not the wire's TOTAL, which is a completeness marker for a split answer and merely happens to
    carry the same number. */
+/* ONE FILTER ROW, AS POLICY. Deliberately NOT `filter_entry_t`: that one is the live table, owned by
+   the application, and carries the automatic rows and the running block count as well. This is the
+   operator's half alone -- the part that must survive a reboot -- so it is the part that lives in
+   the persisted block. `action` is a `filter_action_t` value held as a byte, because this struct's
+   layout is a storage format and an enum's width is not a promise.
+   THIS HEADER DOES NOT INCLUDE iotdata_node_stations.h, and must not: settings sits below it. The
+   application reads these rows out and applies them to its own table -- facts out, caller decides,
+   the platform seam's own rule. */
+typedef struct {
+    uint8_t index;
+    uint8_t action;
+    uint16_t station;
+} iotdata_node_settings_filter_t;
+
+/* The persisted image. Kept plain and flat: iotdata_node_state_insert() takes a pointer to the live
+   struct, so this IS what lands in the datastore, and a layout change must bump the version. */
 typedef struct {
     uint16_t station;
     uint8_t report_count;
     iotdata_node_settings_report_t report[IOTDATA_NODE_SETTINGS_REPORT_MAX];
+    uint8_t filter_count;
+    iotdata_node_settings_filter_t filter[IOTDATA_NODE_SETTINGS_FILTER_MAX];
 } iotdata_node_settings_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -195,10 +220,24 @@ static inline bool iotdata_node_settings_window_is_valid(const uint16_t seconds)
  * multi-station is wired to the scheduler yet and the pins would have to move with it. */
 #define IOTDATA_NODE_SETTINGS_DIRTY_STATION (1u << 31)
 
+/* AND THE FILTER POLICY GETS ITS OWN BIT, for the station's reason: the low bits are SUBJECTS and go
+   to iotdata_node_schedule_rules_changed(), so touching bit 3 for SETTINGS key 0x03 would tell the
+   scheduler that SUBJECT 3's report rules had changed and reset CONTROL's clock on every filter
+   write. The filter policy is not a report rule and has no schedule; a consumer that wants to know
+   it moved tests this bit.
+   THE COST, STATED: a proprietary subject numbered 30 would collide with it, exactly as one
+   numbered 31 or above already folds onto the station bit. Nothing numbers one that high today. */
+#define IOTDATA_NODE_SETTINGS_DIRTY_FILTER  (1u << 30)
+
 __attribute__((unused)) static uint32_t _iotdata_node_settings_dirty;
 
 static inline void _iotdata_node_settings_touch(const uint8_t subject) {
     _iotdata_node_settings_dirty |= (subject < 31u) ? ((uint32_t)1u << subject) : IOTDATA_NODE_SETTINGS_DIRTY_STATION;
+}
+
+/* NOT A SUBJECT, so not through the function above: see DIRTY_FILTER. */
+static inline void _iotdata_node_settings_touch_filter(void) {
+    _iotdata_node_settings_dirty |= IOTDATA_NODE_SETTINGS_DIRTY_FILTER;
 }
 
 /* READ AND CLEAR, because a notification taken twice is a report sent twice. 0 means nothing moved. */
@@ -566,10 +605,11 @@ static inline uint8_t _iotdata_node_settings_total(const iotdata_node_settings_t
    explicit empty can mean "make it none". */
 static inline int iotdata_node_settings_encode(const iotdata_node_settings_t *const s, iotdata_kvr_t *const kv, const uint8_t *const sel, const uint8_t sellen) {
     if (s && kv) {
-        bool want_station = (sellen == 0), want_report = (sellen == 0);
+        bool want_station = (sellen == 0), want_report = (sellen == 0), want_filter = (sellen == 0);
         for (uint8_t i = 0; i < sellen; i++) {
             want_station = want_station || (sel[i] == IOTDATA_NODE_SETTINGS_STATION);
             want_report = want_report || (sel[i] == IOTDATA_NODE_SETTINGS_REPORT);
+            want_filter = want_filter || (sel[i] == IOTDATA_NODE_SETTINGS_FILTER);
         }
         if (want_station)
             iotdata_kvr_add_u16(kv, IOTDATA_NODE_SETTINGS_STATION, s->station);
@@ -594,6 +634,19 @@ static inline int iotdata_node_settings_encode(const iotdata_node_settings_t *co
                 }
             }
         }
+        /* THE OPERATOR'S ROWS ONLY, and there is no total: a FILTER record is one row and an entry
+           carries its own address, so a reader that lost one has lost a row it can ask for by index
+           rather than a fragment it cannot identify. The application's rows (index >= 0x80) are
+           never here -- they are STATUS's, where they are observation; reporting them as settings
+           would let a read-modify-write turn what a node LEARNED into policy it must now keep. */
+        if (want_filter)
+            for (uint8_t i = 0; i < s->filter_count; i++) {
+                uint8_t e[IOTDATA_NODE_SETTINGS_FILTER_ENTRY_SIZE];
+                e[0] = s->filter[i].index;
+                iotdata_node_settings_put_u16(e, 1, s->filter[i].station);
+                e[3] = s->filter[i].action;
+                iotdata_kvr_add(kv, IOTDATA_NODE_SETTINGS_FILTER, e, (uint8_t)sizeof(e));
+            }
         if (!kv->overflow)
             return (int)kv->len;
     }
@@ -642,6 +695,66 @@ static inline bool iotdata_node_settings_rules_set(iotdata_node_settings_t *cons
     }
     return false;
 }
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE FILTER POLICY: the operator's rows, addressed by index
+//
+// `_set` returns 1 when something moved, 0 when the row already said exactly this, and -1 when the
+// table is full and this is a row it does not already hold -- three answers because the caller
+// reports all three differently and "false" would conflate a refusal with a no-op.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+static inline int _iotdata_node_settings_filter_locate(const iotdata_node_settings_t *const s, const uint8_t index) {
+    for (uint8_t i = 0; i < s->filter_count; i++)
+        if (s->filter[i].index == index)
+            return (int)i;
+    return -1;
+}
+
+static inline int _iotdata_node_settings_filter_set(iotdata_node_settings_t *const s, const uint8_t index, const uint16_t station, const uint8_t action) {
+    int at = _iotdata_node_settings_filter_locate(s, index);
+    if (at >= 0 && s->filter[at].station == station && s->filter[at].action == action)
+        return 0; /* idempotent: say so, so an unchanged write does not flush the store */
+    if (at < 0) {
+        if (s->filter_count >= (uint8_t)IOTDATA_NODE_SETTINGS_FILTER_MAX)
+            return -1;
+        at = (int)s->filter_count++;
+    }
+    s->filter[at].index = index;
+    s->filter[at].station = station;
+    s->filter[at].action = action;
+    return 1;
+}
+
+/* REMOVE BY INDEX, closing the gap with the last row. The ORDER of these rows is not meaningful --
+   each carries its own address -- so swapping the tail in is free, and a reader that wanted them
+   sorted would sort them. */
+static inline bool _iotdata_node_settings_filter_drop(iotdata_node_settings_t *const s, const uint8_t index) {
+    const int at = _iotdata_node_settings_filter_locate(s, index);
+    if (at < 0)
+        return false;
+    s->filter[at] = s->filter[s->filter_count - 1u];
+    s->filter_count--;
+    return true;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* READ THEM OUT -- which is how an application gets the policy into its own live filter table. This
+   header does NOT reach into that table: it hands over facts and the caller applies them, because a
+   node header that knew about `filter_t` would be a platform header depending on one above it. */
+static inline uint8_t iotdata_node_settings_filter_count(const iotdata_node_settings_t *const s) {
+    assert(s);
+    return s->filter_count;
+}
+
+static inline const iotdata_node_settings_filter_t *iotdata_node_settings_filter_at(const iotdata_node_settings_t *const s, const uint8_t i) {
+    assert(s);
+    return (i < s->filter_count) ? &s->filter[i] : NULL;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
 static inline bool iotdata_node_settings_apply(iotdata_node_settings_t *const s, const uint8_t *const kv, const size_t kvlen) {
     assert(s);
@@ -720,6 +833,70 @@ static inline bool iotdata_node_settings_apply(iotdata_node_settings_t *const s,
                             IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, -1, subject, n, IOTDATA_NODE_BB_ND_OK);
                     }
                 }
+                break;
+            }
+            case IOTDATA_NODE_SETTINGS_FILTER: {
+                /* N x [index][station:u16][action], and an EMPTY value clears the operator's half.
+                   A record may carry ONE row or a GROUP of them -- Matt asked for both: *"just
+                   individual or in group delete/add as needed"* -- so the only framing rule is that
+                   the length divides by the entry size.
+                 *
+                 * THE SEMANTICS ARE PER ENTRY, NOT PER WRITE. This is what the index bought: a row
+                   is addressed, so one can be changed, removed or re-pointed at a different station
+                   without restating the rest of the policy. A whole-block assign could not express
+                   "swap this row's station" distinguishably from "write both rows" (I.14). */
+                if (vlen == 0u) {
+                    /* THE OPERATOR'S HALF ONLY. The application's rows are not in this block at all,
+                       so there is nothing here to clear them WITH -- which is the principle being
+                       real rather than an omission: the upper half is never written from here. */
+                    if (s->filter_count) {
+                        s->filter_count = 0;
+                        changed = true;
+                        _iotdata_node_settings_touch_filter();
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_APPLY, -1, IOTDATA_NODE_SETTINGS_FILTER, 0, IOTDATA_NODE_BB_ND_OK);
+                    } else
+                        IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, -1, IOTDATA_NODE_SETTINGS_FILTER, 0, IOTDATA_NODE_BB_ND_OK);
+                } else if ((vlen % IOTDATA_NODE_SETTINGS_FILTER_ENTRY_SIZE) != 0u)
+                    IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, -1, IOTDATA_NODE_SETTINGS_FILTER, vlen, IOTDATA_NODE_BB_ND_INVALID);
+                else
+                    for (uint8_t at = 0; at < vlen; at += (uint8_t)IOTDATA_NODE_SETTINGS_FILTER_ENTRY_SIZE) {
+                        const uint8_t index = val[at];
+                        const uint16_t station = iotdata_node_settings_get_u16(val, (size_t)at + 1u);
+                        const uint8_t action = val[at + 3u];
+                        if (index >= IOTDATA_NODE_SETTINGS_FILTER_INDEX_PROPRIETARY) {
+                            /* IGNORED, NOT REFUSED -- the ignore-unknown rule, applied to a half this
+                               side does not own. The report afterwards is what says it did not take. */
+                            IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, index, IOTDATA_NODE_SETTINGS_FILTER, station, IOTDATA_NODE_BB_ND_INVALID);
+                            continue;
+                        }
+                        if (action > IOTDATA_NODE_CONTROL_NODE_FILTERS_ALLOW) {
+                            IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, index, IOTDATA_NODE_SETTINGS_FILTER, action, IOTDATA_NODE_BB_ND_INVALID);
+                            continue;
+                        }
+                        if (action == IOTDATA_NODE_CONTROL_NODE_FILTERS_NONE) {
+                            /* NONE CLEARS THE ROW, and the vocabulary already had the word: NONE has
+                               always meant "no filter: remove any entry for it". So a per-entry
+                               delete needed no new action, only an address to apply it to. */
+                            if (_iotdata_node_settings_filter_drop(s, index)) {
+                                changed = true;
+                                _iotdata_node_settings_touch_filter();
+                                IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_APPLY, index, IOTDATA_NODE_SETTINGS_FILTER, 0, IOTDATA_NODE_BB_ND_OK);
+                            } else
+                                IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, index, IOTDATA_NODE_SETTINGS_FILTER, 0, IOTDATA_NODE_BB_ND_OK);
+                        } else if (!station || station > IOTDATA_STATION_MAX)
+                            IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, index, IOTDATA_NODE_SETTINGS_FILTER, station, IOTDATA_NODE_BB_ND_INVALID);
+                        else {
+                            const int r = _iotdata_node_settings_filter_set(s, index, station, action);
+                            if (r > 0) {
+                                changed = true;
+                                _iotdata_node_settings_touch_filter();
+                                IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_APPLY, index, IOTDATA_NODE_SETTINGS_FILTER, station, IOTDATA_NODE_BB_ND_OK);
+                            } else if (r == 0)
+                                IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_SAME, index, IOTDATA_NODE_SETTINGS_FILTER, station, IOTDATA_NODE_BB_ND_OK);
+                            else /* the operator's half is full, and this is a row it does not hold */
+                                IOTDATA_NODE_DIAG_SETTINGS(IOTDATA_NODE_BB_NDS_REFUSED, index, IOTDATA_NODE_SETTINGS_FILTER, station, IOTDATA_NODE_BB_ND_NOSPACE);
+                        }
+                    }
                 break;
             }
             default:

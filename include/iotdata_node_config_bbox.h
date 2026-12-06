@@ -75,12 +75,12 @@ static inline bool iotdata_node_config_bbox_changed(__attribute__((unused)) cons
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_BLACKBOX_ENABLED          0x0A0
-#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_RECORDS      0x0A1
-#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_SECONDS      0x0A2
-#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_BYTES        0x0A3
-#define IOTDATA_NODE_CFGID_BLACKBOX_FILE_DIRECTORY   0x0B0
-#define IOTDATA_NODE_CFGID_BLACKBOX_FILE_GENERATIONS 0x0B1
+#define IOTDATA_NODE_CFGID_BLACKBOX_ENABLED          0x48
+#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_RECORDS      0x49
+#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_SECONDS      0x4A
+#define IOTDATA_NODE_CFGID_BLACKBOX_MAX_BYTES        0x4B
+#define IOTDATA_NODE_CFGID_BLACKBOX_FILE_DIRECTORY   0x4C
+#define IOTDATA_NODE_CFGID_BLACKBOX_FILE_GENERATIONS 0x4D
 
 /* 0x0A0-0x0AF -- every recorder, whatever backend it writes to */
 #define IOTDATA_NODE_CONFIG_ENTRIES_BBOX(X) \

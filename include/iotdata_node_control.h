@@ -107,7 +107,6 @@ typedef enum {
     IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS,      /* a u8 from "scope", read as STATUS_SCOPE_* (which groups) */
     IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS, /* { u8 scope, u8 key ... } -- STATUS's groups, then fields within them */
     IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS,  /* { u8 scope, u16 id ... } -- CONFIG's all/written, then rows by id */
-    IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER,      /* a u8 from "scope", read as FILTER_SCOPE_* (which entries) */
     IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT,     /* { u8 scope, u24 id ... } -- CONTENT's scope, and optionally a set of objects */
     IOTDATA_NODE_CONTROL_ARG_KEYS,              /* { u8 key ... } -- the subject's own keys, by name; none means every key */
     IOTDATA_NODE_CONTROL_ARG_STATION,           /* { u16 station, u8 action } -- the action fixed by the command */
@@ -164,7 +163,7 @@ typedef struct {
        stays here. Set by _REQ / _CMD and read by iotdata_node_control_tlv(). */
     uint8_t tlv;
     uint8_t subject; /* a TLV type, or NODE / MESH -- and the kvr KEY of the built entry */
-    uint8_t action;  /* only meaningful when tlv == IOTDATA_NODE_TLV_CONTROL */
+    uint8_t action;  /* only meaningful when the subject is a SUBSYSTEM (>= 0x40) */
     iotdata_node_control_arg_t arg;
     uint8_t fixed; /* FIXED: the value. STATION: the action. SCOPE: an override, or FROM_REQUEST. */
 } iotdata_node_control_command_t;
@@ -192,11 +191,16 @@ static inline uint8_t iotdata_node_control_tlv(const iotdata_node_control_comman
 }
 
 /* WHAT A VALUE BEGINS WITH, now that the SUBJECT IS THE KEY and so is no longer in the value: a
-   REQUEST's begins with nothing at all and is its selection entire, a CONTROL's begins with the
-   action. Whatever the argument kind adds, it adds after this -- so an argument-less request is a
+   REPORT subject's begins with nothing at all and is its selection entire, a SUBSYSTEM's begins with
+   the action. Whatever the argument kind adds, it adds after this -- so an argument-less request is a
    ZERO-LENGTH value, which is exactly what the inventory on the other side of the wire sends back. */
+/* THE SUBJECT'S RANGE DECIDES, not the TLV, and that changed with the transport (2026-12-06). It
+   used to ask `tlv == REQUEST`, which worked only while every verb travelled as CONTROL; both now
+   travel as REQUEST, so the TLV no longer tells a question from a command and the SUBJECT does --
+   which is what making the range load-bearing was for. A CONTROL entry is an application key and
+   gets no action byte either: what its value begins with is the application's business. */
 static inline uint8_t _iotdata_node_control_prefix(const iotdata_node_control_command_t *const c, uint8_t *const out) {
-    if (c->tlv == (uint8_t)IOTDATA_NODE_TLV_REQUEST)
+    if (c->tlv != (uint8_t)IOTDATA_NODE_TLV_REQUEST || iotdata_node_subject_has_selection(c->subject))
         return 0;
     out[0] = c->action;
     return 1;
@@ -331,8 +335,21 @@ static inline const char *iotdata_node_control_result_name(const iotdata_node_co
 static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
 
 /* Shorthands, so the table reads as a table rather than as a wall of prefixes. */
+/* BOTH TRAVEL AS REQUEST SINCE 2026-12-06, and that is the second half of the migration: the first
+   moved the verbs' SUBJECTS onto subsystems at 0x40 and up, and left them travelling in the CONTROL
+   TLV, where the dispatch had always been. So CONTROL was still the verb channel and the claim that
+   the application owned it was not yet true. Matt: *"we fully migrate control over to request."*
+ *
+ * WHAT TELLS THEM APART IS NOW THE SUBJECT'S OWN RANGE, which is exactly what the range was made
+   load-bearing for: a key below 0x40 is a report subject and its value is a SELECTION, a key at 0x40
+   or above is a subsystem and its value is [action][args]. One TLV, one key space, and the receiver
+   needs no second type to know how to read a value.
+ *
+ * `_APP` IS THE APPLICATION'S, and it is the only thing in CONTROL now. Its key is the app's own
+   and the platform never looks inside its value. */
 #define _REQ(subject)         IOTDATA_NODE_TLV_REQUEST, (subject), 0
-#define _CMD(subject, action) IOTDATA_NODE_TLV_CONTROL, (subject), (action)
+#define _CMD(subject, action) IOTDATA_NODE_TLV_REQUEST, (subject), (action)
+#define _APP(key)             IOTDATA_NODE_TLV_CONTROL, (key), 0
 
     /* --- the system TLVs, one request each --------------------------------------------------
        RECEIVE is here now. Under the old scheme its derived key was 0x00, which REBOOT already
@@ -371,17 +388,19 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "boot", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_REBOOT), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
 
     /* --- diag -------------------------------------------------------------------------------- */
-    { "diag-bbox-enable", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
-    { "diag-bbox-disable", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
-    { "diag-bbox-clear", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "diag-bbox-dump", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "diag-cart-enable", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
-    { "diag-cart-disable", _CMD(IOTDATA_NODE_TLV_DIAGNOSTICS, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
+    { "diag-bbox-enable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
+    { "diag-bbox-disable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
+    { "diag-bbox-clear", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "diag-bbox-dump", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "diag-cart-enable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
+    { "diag-cart-disable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
     /* --- node management --------------------------------------------------------------------- */
-    { "node-stations-dump", _CMD(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_ACTION_NODE_STATIONS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "node-filters-update", _CMD(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_ACTION_NODE_FILTERS_UPDATE), IOTDATA_NODE_CONTROL_ARG_STATION_ACTION, 0 },
-    { "node-filters-clear", _CMD(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_ACTION_NODE_FILTERS_CLEAR), IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER, IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST },
-    { "node-filters-dump", _CMD(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_ACTION_NODE_FILTERS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "node-stations-dump", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_STATIONS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    /* `node-filters-update` and `node-filters-clear` WERE HERE and are retired (2026-12-06): the
+       filter policy is SETTINGS key FILTER, so it is written with `sett-set filter=...` and not with
+       a verb. The dump stays -- it asks a node to print its live table, including the automatic rows
+       no setting carries, which is a question and not a change. */
+    { "node-filters-dump", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_FILTERS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     /* node-ROLLBACK and not a bare `rollback`, for the reason the console table states: one verb per
        prefix, and a bare name needs a console verb of its own to be typeable at all. `boot` gets
        away with it only because a console BUILTIN shadows it. This way `node rollback` works, the
@@ -391,16 +410,16 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
        The store's words that have a wire equivalent. `insert` and `download` are NOT here and
        never will be in this shape: both are a byte stream, and the wire's answer to that is the
        CONTENT TLVs rather than a command with a very large argument. */
-    { "content-list", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_LIST), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "content-delete", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_DELETE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
-    { "content-inspect", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_INSPECT), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
-    { "content-validate", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_VALIDATE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
-    { "content-ota", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_OTA_STATUS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "content-ota-apply", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_OTA_APPLY), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
-    { "content-manifest", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET), IOTDATA_NODE_CONTROL_ARG_MANIFEST, 0 },
-    { "content-manifests", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "content-advertise", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE), IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE, 0 },
-    { "content-revoke", _CMD(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_ACTION_CONTENT_REVOKE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-list", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_LIST), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "content-delete", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-inspect", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-validate", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_VALIDATE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-ota", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_STATUS), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "content-ota-apply", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_APPLY), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-manifest", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET), IOTDATA_NODE_CONTROL_ARG_MANIFEST, 0 },
+    { "content-manifests", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    { "content-advertise", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE), IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE, 0 },
+    { "content-revoke", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_REVOKE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
     /* --- mesh management --------------------------------------------------------------------- */
     { "mesh-peers-update", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_UPDATE), IOTDATA_NODE_CONTROL_ARG_STATION_ACTION, 0 },
     { "mesh-peers-clear", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
@@ -465,21 +484,15 @@ static inline bool iotdata_node_control_build(iotdata_kvr_t *const kv, const iot
     case IOTDATA_NODE_CONTROL_ARG_FIXED:
         v[n++] = c->fixed;
         break;
-    case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS:
-    case IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER: {
-        const bool status = (c->arg == IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS);
-        const uint8_t from_request = status ? a->scope_status : a->scope_filter;
-        const uint8_t want = (c->fixed == IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST) ? from_request : c->fixed;
-        /*
-         * A zero scope is omittable for STATUS and not for FILTERS, and the difference is in what
-         * zero MEANS rather than in any declared width.
-         *
-         * An absent STATUS scope already means "the default groups", so sending an explicit zero
-         * would say the same thing a second time and cost a byte. But FILTERS_SCOPE_ALL is 0x00
-         * and is a real instruction -- "clear everything" -- so dropping it would turn a request
-         * into a silence, and a reader would have to guess which was meant.
-         */
-        if (want != 0 || !status)
+    case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS: {
+        const uint8_t want = (c->fixed == IOTDATA_NODE_CONTROL_SCOPE_FROM_REQUEST) ? a->scope_status : c->fixed;
+        /* A ZERO STATUS SCOPE IS OMITTABLE, because an absent one already means "the default
+           groups": sending an explicit zero says the same thing a second time and costs a byte.
+           THIS USED TO BE SHARED WITH FILTERS, which could NOT omit its zero -- FILTERS_SCOPE_ALL is
+           0x00 and means "every entry", so dropping the byte turned "clear all" into "no argument".
+           That whole asymmetry went with the filter verbs: a filter row is cleared by writing it,
+           and the scope vocabulary has no wire form left. */
+        if (want != 0u)
             v[n++] = want;
         break;
     }
@@ -505,14 +518,15 @@ static inline bool iotdata_node_control_build(iotdata_kvr_t *const kv, const iot
             v[n++] = a->scope_content;
         break;
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONFIG_IDS:
-        /* `[scope][id:u16]*', big-endian ids. THE SCOPE BYTE GOES WHENEVER AN ID FOLLOWS, zero or
-           not, for the reason CONTENT's and STATUS's do: an id's meaning is its position. */
+        /* `[scope][id:u8]*'. ONE BYTE PER ROW SINCE 2026-12-06, because a row id is a kvr KEY now
+           and not a twelve-bit unit of CONFIG's own -- so this is the same `[scope][key]*' shape
+           STATUS uses below, which is what the normalisation was for.
+           THE SCOPE BYTE GOES WHENEVER AN ID FOLLOWS, zero or not, for the reason CONTENT's and
+           STATUS's do: an id's meaning is its position. */
         if (a->configs_count > 0u) {
             v[n++] = a->scope_config;
-            for (uint8_t ci = 0; ci < a->configs_count && ci < (uint8_t)IOTDATA_NODE_CONTROL_CONFIGS_MAX; ci++) {
-                v[n++] = (uint8_t)(a->configs[ci] >> 8);
+            for (uint8_t ci = 0; ci < a->configs_count && ci < (uint8_t)IOTDATA_NODE_CONTROL_CONFIGS_MAX; ci++)
                 v[n++] = (uint8_t)a->configs[ci];
-            }
         } else if (a->scope_config != 0u)
             v[n++] = a->scope_config;
         break;
@@ -655,7 +669,17 @@ typedef struct {
  * old list of key flags, which could say a node took diagnostics commands but never which -- and it
  * needs no second format to describe the first.
  */
-static inline int iotdata_node_request_encode(iotdata_kvr_t *const kv, const uint8_t *const sel, const size_t sellen) {
+/* WHAT MAY BE SENT AS A REQUEST, which is both halves now that the verbs travel here (2026-12-06):
+ *
+ *   an ASKABLE SUBJECT   one empty-valued entry -- "you may ask me this"
+ *   a SUBSYSTEM VERB     one entry per verb, key = subject, value = the action
+ *
+ * The two are told apart by the key's own range, exactly as they are on the way in, so an inventory
+ * entry and the command it describes have the same shape -- which is the property that made the
+ * inventory worth having and is now true of commands as well as questions.
+ *
+ * `r` MAY BE NULL, for a caller that wants only the askable set. */
+static inline int iotdata_node_request_encode(iotdata_kvr_t *const kv, const iotdata_node_control_report_t *const r, const uint8_t *const sel, const size_t sellen) {
     if (kv == NULL)
         return -1;
     /* ONE EMPTY-VALUED ENTRY PER ASKABLE SUBJECT, and the selection is tested PER SUBJECT rather
@@ -663,14 +687,7 @@ static inline int iotdata_node_request_encode(iotdata_kvr_t *const kv, const uin
     for (uint8_t type = 0; type < IOTDATA_NODE_TLV_SYSTEM_COUNT; type++)
         if (iotdata_node_tlv_is_reportable(type) && iotdata_node_select_has_key(sel, sellen, type))
             iotdata_kvr_add_flag(kv, type);
-    return kv->overflow ? -1 : (int)kv->len;
-}
-
-static inline int iotdata_node_control_encode(iotdata_kvr_t *const kv, const iotdata_node_control_report_t *const r, const uint8_t *const sel, const size_t sellen) {
-    if (kv == NULL || r == NULL)
-        return -1;
-    /* THE SAME SHAPE A COMMAND TAKES, which is the point of the inventory: key = subject, value =
-       the action. One entry per verb, and a selection naming a subject keeps only that subject's. */
+    /* THE PLATFORM'S OWN VERBS, which every node has whatever else it implements. */
     if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_SUBJECT_NODE)) {
         static const uint8_t node_actions[] = { IOTDATA_NODE_ACTION_NODE_REBOOT, IOTDATA_NODE_ACTION_NODE_RESET };
         for (size_t i = 0; i < sizeof(node_actions) / sizeof(node_actions[0]); i++)
@@ -678,11 +695,29 @@ static inline int iotdata_node_control_encode(iotdata_kvr_t *const kv, const iot
     }
     /* whatever the device adds of its own, which it still declares as (subject, action) PAIRS: the
        pair is how a device NAMES a verb, and the split of it across key and value is the wire's. */
-    for (uint8_t i = 0; i < r->actions_count; i++) {
+    for (uint8_t i = 0; r != NULL && i < r->actions_count; i++) {
         const uint8_t *const pair = r->actions + (size_t)i * 2u;
         if (iotdata_node_select_has_key(sel, sellen, pair[0]))
             iotdata_kvr_add(kv, pair[0], pair + 1, 1);
     }
+    return kv->overflow ? -1 : (int)kv->len;
+}
+
+/* WHAT MAY BE SENT AS A CONTROL: the APPLICATION's own keys, one empty-valued entry each.
+ *
+ * THIS USED TO BE THE VERB INVENTORY and the verbs are REQUEST's now (2026-12-06), so what is left
+ * is the thing CONTROL became: a list of keys the application allocated, in a space the platform
+ * does not touch. An empty value is "you may send me this", exactly as an askable subject is, and
+ * the platform cannot say more than that -- it does not know what any of them take.
+ *
+ * A NODE WITH NO APPLICATION COMMANDS ANSWERS EMPTILY, which is an answer and the common case: of
+ * the five apps in this tree only the relay has one. */
+static inline int iotdata_node_control_encode(iotdata_kvr_t *const kv, const uint8_t *const keys, const uint8_t keys_count, const uint8_t *const sel, const size_t sellen) {
+    if (kv == NULL)
+        return -1;
+    for (uint8_t i = 0; keys != NULL && i < keys_count; i++)
+        if (iotdata_node_select_has_key(sel, sellen, keys[i]))
+            iotdata_kvr_add_flag(kv, keys[i]);
     return kv->overflow ? -1 : (int)kv->len;
 }
 
@@ -827,13 +862,6 @@ static inline bool _iotdata_node_control_argv_args(const iotdata_node_control_co
             return false;
         }
         args->scope_status = iotdata_node_control_scope_status(argv[first]);
-        return true;
-    case IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER:
-        if (n == 0)
-            return true;
-        if (n != 1 || !_iotdata_node_control_is_scope_filter(argv[first]))
-            return false;
-        args->scope_filter = iotdata_node_control_scope_filter(argv[first]);
         return true;
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_CONTENT:
         /* POSITIONAL: [<scope>] [<id> ...], and an id cannot be typed without the scope -- not a
@@ -1031,8 +1059,6 @@ static inline const char *iotdata_node_control_argv_help(const iotdata_node_cont
         return " <station>";
     case IOTDATA_NODE_CONTROL_ARG_STATION_ACTION:
         return " <station> [none|remove|block|allow]";
-    case IOTDATA_NODE_CONTROL_ARG_SCOPE_FILTER:
-        return " [all|manual|auto]";
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS:
         return " [node|mesh]";
     case IOTDATA_NODE_CONTROL_ARG_SCOPE_STATUS_KEYS:

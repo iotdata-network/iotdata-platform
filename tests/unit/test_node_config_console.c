@@ -100,7 +100,7 @@ int main(void) {
 
     printf("\ndetail: the bounds and the flags, so a refusal is predictable before it happens\n");
     conf("cpu_mhz", NULL);
-    CHECK(said("id=0x007") && said("type=u8") && said("range=10..160"), "id, type, range");
+    CHECK(said("id=0x07") && said("type=u8") && said("range=10..160"), "id, type, range");
     CHECK(said("reboot-required"), "and what the flag means, in words");
 
     printf("\nsetting: parsed against the ROW's type\n");
@@ -133,10 +133,10 @@ int main(void) {
     conf("debug_ms", "2000");
     CHECK(iotdata_node_config_u16(DEBUG_MS) == 2000, "settable here");
     { /* the same row, off the air */
+        /* the kvr record by hand: [key][vlen][value], no type on the wire */
         uint8_t w[4];
-        const uint16_t rec = iotdata_node_config_rec(IOTDATA_NODE_CFG_DEBUG_MS, IOTDATA_NODE_CONFIG_TYPE_U16);
-        w[0] = (uint8_t)(rec >> 8);
-        w[1] = (uint8_t)rec;
+        w[0] = (uint8_t)IOTDATA_NODE_CFG_DEBUG_MS;
+        w[1] = 2u; /* two bytes of value */
         w[2] = 0x0B;
         w[3] = 0xB8; /* 3000 */
         CHECK(!iotdata_node_config_apply(w, sizeof(w), &ds, NULL), "and refused from the radio");

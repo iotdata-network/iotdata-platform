@@ -81,10 +81,10 @@ static inline bool iotdata_node_config_content_changed(__attribute__((unused)) c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_CONTENT_ENABLED        0x0F0
-#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED    0x0F1
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY 0x110
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES 0x111
+#define IOTDATA_NODE_CFGID_CONTENT_ENABLED        0x68
+#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED    0x69
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY 0x6A
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES 0x6B
 
 /* 0x0F0-0x0FF -- every content store, whatever backend it writes to */
 #define IOTDATA_NODE_CONFIG_ENTRIES_CONTENT(X) \

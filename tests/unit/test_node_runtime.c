@@ -344,26 +344,61 @@ int main(void) {
     len = iotdata_node_build(&n, IOTDATA_NODE_TLV_STATUS, buf, sizeof(buf), SCOPE_SEL(IOTDATA_NODE_STATUS_SCOPE_MESH), NULL);
     CHECK(len == 0, "a sensor asked for the mesh group answers empty, not the node group");
 
-    /* CONTROL advertises what the app implements, and only that */
+    /* THE VERBS ARE ADVERTISED IN REQUEST SINCE 2026-12-06, where they are now sent -- so this asks
+       the type that answers for them. The inventory lists a verb in the same encoding a command
+       takes: KEY = subject, VALUE = the action, which is what makes the inventory and the command
+       the same shape. */
     iotdata_node_attach(&n, &both);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_REQUEST, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     bool adv = false, adv_plain = false;
     size_t cur = 0;
     uint8_t k, vl;
     const uint8_t *v;
-    /* the inventory lists verbs in the same encoding a command would take: KEY = subject, VALUE =
-       the action. It was one fixed key carrying the pair in its value until 2026-11-27. */
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
         if (k == IOTDATA_NODE_SUBJECT_MESH && vl == 1 && v[0] == IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR)
             adv = true;
-    CHECK(adv, "CONTROL advertises the app's action");
+    CHECK(adv, "REQUEST advertises the app's verb, under its own subsystem");
     iotdata_node_attach(&n, &plain);
-    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_REQUEST, buf, sizeof(buf), SCOPE_SEL(0), NULL);
     cur = 0;
     while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
         if (k == IOTDATA_NODE_SUBJECT_MESH)
             adv_plain = true;
-    CHECK(!adv_plain, "a node with no hook advertises no app actions");
+    CHECK(!adv_plain, "a node with no hook advertises no app verbs");
+
+    /* AND CONTROL ADVERTISES THE APPLICATION'S KEYS, which neither fixture has -- so both answer
+       EMPTILY, and that is the answer: "I implement no application commands". If a platform verb
+       were still being advertised here, this would not be empty. */
+    iotdata_node_attach(&n, &both);
+    CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL) == 0, "CONTROL is empty on a node with no application commands");
+
+    /* WITH APPLICATION KEYS ATTACHED they are advertised as BARE KEYS: an application key has no
+       action byte, because the key IS the command. */
+    static const uint8_t app_keys[] = { 0x00u, 0x11u, 0x9Fu };
+    iotdata_node_params_t withapp = both;
+    withapp.control_app_keys = app_keys;
+    withapp.control_app_keys_count = 3u;
+    iotdata_node_attach(&n, &withapp);
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), SCOPE_SEL(0), NULL);
+    cur = 0;
+    unsigned appkeys = 0;
+    bool appvalued = false;
+    while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl)) {
+        appkeys++;
+        if (vl != 0)
+            appvalued = true;
+    }
+    CHECK(appkeys == 3 && !appvalued, "one bare key per application command, with no action byte");
+    /* AND A SELECTION NARROWS IT, as it does every other subject's report. */
+    const uint8_t one = 0x11u;
+    len = iotdata_node_build(&n, IOTDATA_NODE_TLV_CONTROL, buf, sizeof(buf), &one, 1u, NULL);
+    cur = 0;
+    appkeys = 0;
+    while (iotdata_kvr_next(buf, (uint8_t)len, &cur, &k, &v, &vl))
+        if (k == 0x11u)
+            appkeys++;
+    CHECK(appkeys == 1 && len == 2, "and a selection narrows it to the key named");
+    iotdata_node_attach(&n, &both);
 
     /* VARIANT: a node that produces telemetry says which fields sit in which presence slot. ONE KEY
        PER FLAVOUR PER VARIANT, the key being [flavour:3][variant:4] -- so the variant is no longer
@@ -617,7 +652,10 @@ int main(void) {
     }
     CHECK(typed && records == 2, "a recorder: the type, then every record it had");
 
-    /* the hook receives an unknown key; a key it refuses is counted unknown */
+    /* THE VERBS ARRIVE AS REQUEST SINCE 2026-12-06, which is why these drive process_request: the
+       subjects moved to 0x40 and up in the first half of the migration and the transport moved in
+       the second. A subject's RANGE is what says whether its value is a selection or [action][args],
+       so one walk serves both and there is no second type to consult. */
     iotdata_node_init(&n, 0x0537, NULL, 0u);
     uint8_t kv[8];
     iotdata_kvr_t b;
@@ -630,7 +668,7 @@ int main(void) {
     iotdata_kvr_add(&b, IOTDATA_NODE_SUBJECT_MESH, &theirs, 1);
     bool reboot = false;
     iotdata_node_attach(&n, &both);
-    iotdata_node_process_control(&n, kv, b.len, 7000u, &reboot);
+    iotdata_node_process_request(&n, kv, b.len, 7000u, &reboot);
     CHECK(seen_key == IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR, "the hook got the action it claims");
     CHECK(n.stat_commands == 1, "a claimed action is a command");
     CHECK(n.stat_unknown == 1, "an UNCLAIMED action is unknown");
@@ -643,7 +681,7 @@ int main(void) {
     iotdata_kvr_init(&b2, kv2, sizeof(kv2));
     const uint8_t declined = IOTDATA_NODE_ACTION_MESH_PEERS_DUMP;
     iotdata_kvr_add(&b2, IOTDATA_NODE_SUBJECT_MESH, &declined, 1);
-    iotdata_node_process_control(&n, kv2, b2.len, 7000u, &reboot);
+    iotdata_node_process_request(&n, kv2, b2.len, 7000u, &reboot);
     CHECK(n.stat_refused == 1, "a claimed-and-declined action is refused");
     CHECK(n.stat_commands == 1, "and is NOT counted as serviced");
     CHECK(n.stat_unknown == 1, "nor as unknown -- that was the misreport");
@@ -657,7 +695,7 @@ int main(void) {
     iotdata_kvr_init(&b2, kv2, sizeof(kv2));
     const uint8_t roll = IOTDATA_NODE_ACTION_NODE_ROLLBACK;
     iotdata_kvr_add(&b2, IOTDATA_NODE_SUBJECT_NODE, &roll, 1);
-    iotdata_node_process_control(&n, kv2, b2.len, 7000u, &reboot);
+    iotdata_node_process_request(&n, kv2, b2.len, 7000u, &reboot);
     CHECK(n.stat_refused == was_refused + 1, "rollback with no fallback slot is refused");
     CHECK(n.stat_unknown == was_unknown, "and not called unimplemented");
 

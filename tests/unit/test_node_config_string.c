@@ -71,6 +71,9 @@ int main(void) {
 
     printf("the expansion: one slot per string row, sized by that row's max\n");
     CHECK(IOTDATA_NODE_CFG_STRING_COUNT == 3, "three strings among four rows");
+    /* THE CEILING IS `vlen`'S OWN, and this row sits deliberately ON it -- which is what makes it the
+       one that would catch an off-by-one in the per-row assert that enforces it at BUILD time. */
+    CHECK(IOTDATA_NODE_CONFIG_STRING_MAX == 255u, "a string's length is its record's vlen, so the byte is the ceiling");
     CHECK(sizeof(_iotdata_node_config_strings) == (255 + 1) + (31 + 1) + (63 + 1) + 1, "and the storage is EXACTLY their maxima, not a flat per-row figure");
     CHECK(iotdata_node_config_table[IOTDATA_NODE_CFG_IX_MQTT_SERVER].sidx == 0 && iotdata_node_config_table[IOTDATA_NODE_CFG_IX_MQTT_CLIENT].sidx == 1, "the slot index counts strings only, skipping the scalar between them");
 
@@ -139,7 +142,7 @@ int main(void) {
                 break;
             if (id == IOTDATA_NODE_CFG_MQTT_CLIENT) {
                 found = true;
-                CHECK(adv == 3u + 4u, "two header bytes, a length byte, then the bytes");
+                CHECK(adv == 2u + 4u, "a key, a length, then the bytes -- and no length byte of its own");
                 CHECK(v.s.len == 4 && memcmp(v.s.p, "gw-1", 4) == 0, "and it reads back");
             }
             at += adv;
@@ -154,6 +157,10 @@ int main(void) {
         CHECK(iotdata_node_config_load(&ds), "loaded");
         CHECK(strcmp(iotdata_node_config_string(MQTT_SERVER), "mqtt://192.168.0.61:1883") == 0, "what was written came back");
         CHECK(strcmp(iotdata_node_config_string(MQTT_CLIENT), "gw-1") == 0, "all of them");
+        /* AND IT CAME BACK INTO ITS SLOT rather than pointing at the image buffer. The load path
+           used to assign the record's borrowed, unterminated bytes, and only the old framing's
+           leading zero byte terminated them -- see the note on iotdata_node_config_decode_row. */
+        CHECK(iotdata_node_config_string(MQTT_SERVER) == _iotdata_node_config_string_slot[0], "read from the slot, not borrowed from the image that was just parsed");
     }
 
     printf("\nand the console shows and sets them\n");

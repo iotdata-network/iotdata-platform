@@ -80,11 +80,11 @@ static inline bool iotdata_node_config_stat_changed(__attribute__((unused)) cons
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_STAT_DISPLAY_INTERVAL_S        0x0C0
-#define IOTDATA_NODE_CFGID_STAT_PUBLISH_INTERVAL_S        0x0C1
-#define IOTDATA_NODE_CFGID_STAT_PUBLISH_MQTT_TOPIC_PREFIX 0x0C2
-#define IOTDATA_NODE_CFGID_STAT_DISPLAY_NETW_INTERVAL_S   0x0C3
-#define IOTDATA_NODE_CFGID_STAT_PUBLISH_NETW_INTERVAL_S   0x0C4
+#define IOTDATA_NODE_CFGID_STAT_DISPLAY_INTERVAL_S        0x50
+#define IOTDATA_NODE_CFGID_STAT_PUBLISH_INTERVAL_S        0x51
+#define IOTDATA_NODE_CFGID_STAT_PUBLISH_MQTT_TOPIC_PREFIX 0x52
+#define IOTDATA_NODE_CFGID_STAT_DISPLAY_NETW_INTERVAL_S   0x53
+#define IOTDATA_NODE_CFGID_STAT_PUBLISH_NETW_INTERVAL_S   0x54
 
 /* Anything with somewhere to write a line. */
 #define IOTDATA_NODE_CONFIG_ENTRIES_STAT_DISPLAY(X) \

@@ -134,9 +134,10 @@ int main(void) {
        that is what lets a firmware change drop a config without wiping the rest */
     uint8_t img[32];
     size_t at = 0;
-    const uint16_t gone = iotdata_node_config_rec(0x7FF, IOTDATA_NODE_CONFIG_TYPE_U16);
-    img[at++] = (uint8_t)(gone >> 8);
-    img[at++] = (uint8_t)gone;
+    /* the record is a kvr entry now: [key][vlen][type][value], and the key is one byte */
+    img[at++] = 0x7Fu;                            /* a row id this build does not have */
+    img[at++] = 3u;                               /* vlen: the type byte and two of value */
+    img[at++] = IOTDATA_NODE_CONFIG_TYPE_U16;
     img[at++] = 0x00;
     img[at++] = 0x05;
     at += iotdata_node_config_encode_row(IOTDATA_NODE_CFG_IX_TRIM_MV, img + at, sizeof(img) - at);
@@ -191,20 +192,29 @@ int main(void) {
 
     printf("\na record read without the table: all a gateway has of another node's rows\n");
     {
+        /* [key][vlen][value ...] -- a plain kvr, and the type is NOT on the wire */
         const uint8_t rec[] = {
-            0x7F, 0xE5, 0x00, 0x00, 0x01, 0xF4, /* 0x7FE u32 = 500: no such row in this build */
-            0x7F, 0xD2, 0xFB,                   /* 0x7FD i8 = -5 */
-            0x7F, 0xCA, 0x02, 'h',  'i',        /* 0x7FC string = "hi" */
+            0x7E, 0x04, 0x00, 0x00, 0x01, 0xF4, /* 0x7E, four bytes: no such row in this build */
+            0x7D, 0x01, 0xFB,                   /* 0x7D, one byte */
+            0x7C, 0x02, 'h',  'i',              /* 0x7C, two bytes */
         };
         uint16_t id = 0;
-        uint8_t type = 0;
+        const uint8_t *raw = NULL;
+        uint8_t vlen = 0;
         int i = 0;
         iotdata_node_config_value_t v;
-        CHECK(iotdata_node_config_record_peek(rec, sizeof(rec), &id, &type, &v) == 6 && id == 0x7FE && type == IOTDATA_NODE_CONFIG_TYPE_U32 && v.u == 500, "a row this build does not have is still read");
+        /* PEEK IS FRAMING ONLY, because without the table there is nothing else to be had: an id and
+           its bytes. That is exactly what a gateway holding another node's rows can report. */
+        CHECK(iotdata_node_config_record_peek(rec, sizeof(rec), &id, &raw, &vlen) == 6 && id == 0x7E && vlen == 4 && raw == rec + 2, "a row this build does not have still yields its id and its bytes");
         CHECK(iotdata_node_config_record_read(rec, sizeof(rec), &id, &i, &v) == 6 && i == -1, "where record_read skips it, by the same length");
-        CHECK(iotdata_node_config_record_peek(rec + 6, 3, &id, &type, &v) == 3 && v.i == -5, "signed, sign-extended");
-        CHECK(iotdata_node_config_record_peek(rec + 9, 5, &id, &type, &v) == 5 && v.s.len == 2 && memcmp(v.s.p, "hi", 2) == 0, "a string by its own length, borrowed");
-        CHECK(iotdata_node_config_record_peek(rec, 5, &id, &type, &v) == 0, "and a truncated record is not read at all");
+        CHECK(iotdata_node_config_record_peek(rec + 6, 3, &id, &raw, &vlen) == 3 && id == 0x7D && vlen == 1, "and the next record is found, because vlen said where it starts");
+        CHECK(iotdata_node_config_record_peek(rec + 9, 4, &id, &raw, &vlen) == 4 && vlen == 2 && memcmp(raw, "hi", 2) == 0, "a string's bytes by vlen -- it carries no length of its own any more");
+        CHECK(iotdata_node_config_record_peek(rec, 5, &id, &raw, &vlen) == 0, "and a truncated record is not read at all");
+        /* THE TABLE IS THE AUTHORITY ON TYPE, so decoding is a separate question from framing, and a
+           WIDTH that disagrees with the row's type is refused rather than guessed at. */
+        CHECK(iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_I8, rec + 8, 1, &v) && v.i == -5, "signed, sign-extended, read as the table says");
+        CHECK(!iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_U16, rec + 2, 4, &v), "a u16 arriving in four bytes is not a u16, and is not guessed at");
+        CHECK(!iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_BLOB, rec + 2, 4, &v), "nor is a type with no width");
     }
 
     datastore_close(&ds);

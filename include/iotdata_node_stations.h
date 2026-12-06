@@ -67,11 +67,35 @@ typedef enum {
     FILTER_SCOPE_AUTO = 2
 } filter_scope_t;
 
+/* THE INDEX IS THE ROW'S ADDRESS, and its TOP BIT IS THE SOURCE (2026-12-06).
+ *
+ *   0x00..0x7F   the OPERATOR's rows -- SETTINGS key FILTER, persisted and writable over the air
+ *   0x80..0xFF   the APPLICATION's rows, its own logic's to add and to drop
+ *
+ * `source` USED TO BE A FIELD OF ITS OWN and is derived now, because two places holding one fact is
+ * one too many: an entry could sit at an operator index and claim FILTER_AUTO, and nothing would
+ * have noticed. The split is principle (a) of the node protocol rather than a rule invented for
+ * filters -- the upper half of any space belongs to whoever builds the device -- and it lands here
+ * exactly right, since deciding to add an automatic entry is application logic by definition.
+ *
+ * AN APPLICATION PICKS ITS OWN INDEX in the upper half; there is no allocator because there is
+ * nothing to arbitrate. (Nothing in this tree produces one yet: before this change `FILTER_AUTO`
+ * appeared only in test fixtures, so the whole automatic half was a field with no writer.) */
+#define FILTER_INDEX_PROPRIETARY 0x80u
+
 typedef struct {
+    uint8_t index;
     uint16_t station;
     filter_action_t action;
-    filter_source_t source;
 } filter_entry_t;
+
+static inline filter_source_t filter_entry_source(const filter_entry_t *const e) {
+    return (e->index >= FILTER_INDEX_PROPRIETARY) ? FILTER_AUTO : FILTER_MANUAL;
+}
+
+static inline bool filter_index_is_proprietary(const uint8_t index) {
+    return index >= FILTER_INDEX_PROPRIETARY;
+}
 
 typedef struct {
     filter_entry_t e[FILTER_MAX];
@@ -88,6 +112,7 @@ static inline int filter_count(const filter_t *const f) {
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* BY STATION, which is what the hot path and every query ask: "is this station filtered?" */
 static inline int filter_locate(const filter_t *const f, const uint16_t station) {
     for (int i = 0; i < f->count; i++)
         if (f->e[i].station == station)
@@ -97,22 +122,33 @@ static inline int filter_locate(const filter_t *const f, const uint16_t station)
 
 // ------------------------------------------------------------------------------------------------------------------------
 
-static inline bool filter_insert(filter_t *const f, const uint16_t station, const filter_action_t action, const filter_source_t source) {
-    int slot = -1;
+/* BY INDEX, which is what a WRITE asks, because the index is the row's address. These are different
+   questions and both are real: two rows may never share an index, and the table is small enough
+   that neither lookup is worth an ordering constraint. */
+static inline int filter_locate_index(const filter_t *const f, const uint8_t index) {
     for (int i = 0; i < f->count; i++)
-        if (f->e[i].station == station) {
-            slot = i;
-            break;
-        }
+        if (f->e[i].index == index)
+            return i;
+    return -1;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+
+/* SET THE ROW AT `index`, replacing whatever was there. THE INDEX IS THE IDENTITY, not the station:
+   it used to be the station, which is why there was no way to say "this row now names a different
+   station" -- a manager could only restate the whole policy and hope (I.14). The source is no longer
+   a parameter because the index carries it; `filter_entry_source()` reads it back. */
+static inline bool filter_insert(filter_t *const f, const uint8_t index, const uint16_t station, const filter_action_t action) {
+    int slot = filter_locate_index(f, index);
     if (slot < 0) {
         if (f->count == (int)(sizeof(f->e) / sizeof(f->e[0])))
             return false;
         slot = f->count++;
     }
     filter_entry_t *const e = &f->e[slot];
+    e->index = index;
     e->station = station;
     e->action = action;
-    e->source = source;
     return true;
 }
 
@@ -130,11 +166,24 @@ static inline bool filter_remove(filter_t *const f, const uint16_t station) {
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* BY INDEX, which is what a write carrying action NONE means: clear the row at this address. */
+static inline bool filter_remove_index(filter_t *const f, const uint8_t index) {
+    const int i = filter_locate_index(f, index);
+    if (i < 0)
+        return false;
+    f->e[i] = f->e[f->count - 1];
+    f->count--;
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+
 static inline int filter_clear(filter_t *const f, const filter_scope_t scope) {
     int n = 0;
     for (int i = 0; i < f->count;) {
         const filter_entry_t *const e = &f->e[i];
-        if (scope == FILTER_SCOPE_ALL || (scope == FILTER_SCOPE_MANUAL && e->source == FILTER_MANUAL) || (scope == FILTER_SCOPE_AUTO && e->source == FILTER_AUTO)) {
+        const filter_source_t source = filter_entry_source(e);
+        if (scope == FILTER_SCOPE_ALL || (scope == FILTER_SCOPE_MANUAL && source == FILTER_MANUAL) || (scope == FILTER_SCOPE_AUTO && source == FILTER_AUTO)) {
             f->e[i] = f->e[f->count - 1];
             f->count--;
             n++;

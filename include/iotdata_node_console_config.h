@@ -75,9 +75,9 @@ static inline void _iotdata_node_config_show(const iotdata_node_console_emit_fn 
         if (row->help)
             emit("  %s\n", row->help);
         if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING)
-            emit("  id=0x%03X type=%s length=%u..%u (%u byte slot)\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), (unsigned)row->min.u, (unsigned)row->max.u, (unsigned)row->max.u + 1u);
+            emit("  id=0x%02X type=%s length=%u..%u (%u byte slot)\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), (unsigned)row->min.u, (unsigned)row->max.u, (unsigned)row->max.u + 1u);
         else
-            emit("  id=0x%03X type=%s range=%s..%s\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), _iotdata_node_config_fmt(row, &row->min, lo, sizeof(lo)), _iotdata_node_config_fmt(row, &row->max, hi, sizeof(hi)));
+            emit("  id=0x%02X type=%s range=%s..%s\n", (unsigned)row->id, _iotdata_node_config_type_name(row->type), _iotdata_node_config_fmt(row, &row->min, lo, sizeof(lo)), _iotdata_node_config_fmt(row, &row->max, hi, sizeof(hi)));
         emit("  %s%s%s%s%s\n", (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? "read-only " : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_LOCAL) ? "local-only " : "",
              (row->flags & IOTDATA_NODE_CONFIG_FLAG_STARTUP) ? "command-line-only " : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? "reboot-required " : "", row->flags == 0 ? "effective-immediately" : "");
         /* on its own line, and in words: a pin is about THIS INVOCATION, not about the row, and the
@@ -85,7 +85,7 @@ static inline void _iotdata_node_config_show(const iotdata_node_console_emit_fn 
         if (_iotdata_node_config_pinned[i])
             emit("  PINNED on the command line -- restart without that argument to change it\n");
     } else
-        emit("  %-32s = %-12s [0x%03X %s%s%s%s%s]\n", row->name, val, (unsigned)row->id, _iotdata_node_config_type_name(row->type), (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? " ro" : "",
+        emit("  %-32s = %-12s [0x%02X %s%s%s%s%s]\n", row->name, val, (unsigned)row->id, _iotdata_node_config_type_name(row->type), (row->flags & IOTDATA_NODE_CONFIG_FLAG_READONLY) ? " ro" : "",
              (row->flags & IOTDATA_NODE_CONFIG_FLAG_LOCAL) ? " local" : "", (row->flags & IOTDATA_NODE_CONFIG_FLAG_REBOOT) ? " reboot" : "", _iotdata_node_config_pinned[i] ? " pinned" : "");
 }
 

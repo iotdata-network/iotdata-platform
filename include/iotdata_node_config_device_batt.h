@@ -97,11 +97,11 @@ static bool iotdata_node_config_batt_charge_mv_max_ok(const iotdata_node_config_
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_BATT_TYPE          0x0E0
-#define IOTDATA_NODE_CFGID_BATT_CAPACITY_MAH  0x0E1
-#define IOTDATA_NODE_CFGID_BATT_CHARGE_MV_MIN 0x0E2
-#define IOTDATA_NODE_CFGID_BATT_CHARGE_MV_MAX 0x0E3
-#define IOTDATA_NODE_CFGID_BATT_OFFSET_MV     0x0E4
+#define IOTDATA_NODE_CFGID_BATT_TYPE          0x60
+#define IOTDATA_NODE_CFGID_BATT_CAPACITY_MAH  0x61
+#define IOTDATA_NODE_CFGID_BATT_CHARGE_MV_MIN 0x62
+#define IOTDATA_NODE_CFGID_BATT_CHARGE_MV_MAX 0x63
+#define IOTDATA_NODE_CFGID_BATT_OFFSET_MV     0x64
 
 #define IOTDATA_NODE_CONFIG_ENTRIES_BATT(X) \
     X(BATT_TYPE, IOTDATA_NODE_CFGID_BATT_TYPE, U8, 0, 2, IOTDATA_NODE_CONFIG_BATT_TYPE, IOTDATA_NODE_CONFIG_FLAG_NONE, iotdata_node_config_batt_type_ok, IOTDATA_NODE_CONFIG_BATT_NOTIFY, "cell type (0 = li-ion, 1 = lipo, 2 = lifepo4)") \

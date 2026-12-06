@@ -137,6 +137,27 @@ typedef bool (*iotdata_node_tx_fn)(const uint8_t *packet, size_t len);
    would learn it as an advertisement that expired a second after it was made. */
 typedef iotdata_node_control_result_t (*iotdata_node_control_fn)(uint16_t station, uint8_t subject, uint8_t action, const uint8_t *args, uint8_t arglen, uint32_t now_ms, const char **reason);
 
+/* THE CONTROL TLV'S OWN HOOK, and it takes a KEY and a VALUE rather than a subject and an action
+   (2026-12-06). CONTROL is the application's type entire: its 256 keys are the app's to allocate,
+   its values are the app's to shape, and this layer reads neither -- it walks the kvr, hands each
+   entry over, and counts what comes back. That is the whole difference from `control` below, which
+   serves the PLATFORM's verbs arriving as REQUEST and so is told a subject and an action.
+   TWO HOOKS AND NOT ONE, because the two types genuinely differ: a verb's value starts with an
+   action this layer must read to service REBOOT itself, and an app key's value starts with whatever
+   the app says. Conflating them is what made CONTROL look like the platform's for as long as it
+   did. */
+typedef iotdata_node_control_result_t (*iotdata_node_control_app_fn)(uint16_t station, uint8_t key, const uint8_t *val, uint8_t vlen, uint32_t now_ms, const char **reason);
+
+/* THE FILTER POLICY MOVED, so put it where it is used (2026-12-06). The rows live in SETTINGS and
+   the live table is the APPLICATION's -- `filter_t` is above this header, deliberately, and a node
+   header that reached into it would be a platform header depending on one of its own callers. So
+   the platform says "the policy changed, here it is" and the app does the applying: facts out,
+   caller decides, the platform seam's own rule.
+   CALLED AFTER THE WRITE HAS BEEN APPLIED AND COMMITTED, so the app reads a settled block, and
+   called whether or not the filter rows were the part that moved -- a hook that fired only on the
+   one key would need the mask threaded through every caller to save an app a 16-entry loop. */
+typedef void (*iotdata_node_filters_fn)(const iotdata_node_settings_t *settings);
+
 /* A CONTENT TLV addressed to this node -- an offer, today, since RANGES and CHUNKS do not exist
    yet. Takes the pass's clock for the reason above: an offer is stamped from it. */
 typedef void (*iotdata_node_content_fn)(const uint8_t *val, uint8_t vlen, uint32_t now_ms);
@@ -258,10 +279,17 @@ typedef struct {
        it implements, so the CONTROL report can advertise it -- this layer cannot know, and a
        hardcoded list here would go stale the first time the app changed. */
     iotdata_node_control_fn control;
+    /* Optional: the CONTROL TLV, whose keys are the application's own. A node that implements no
+       application commands leaves it NULL and every CONTROL key is counted unknown -- which is the
+       truth, not a failure: it was sent a command for an application that is not this one. */
+    iotdata_node_control_app_fn control_app;
     /* The protocol's own settings, and where they persist. Both or neither: a settings block that
        cannot be flushed would answer a write with a promise rather than a fact. */
     iotdata_node_settings_t *settings;
     iotdata_node_state_t *state;
+    /* Optional: told when the settings block has been written, so an app that keeps a live filter
+       table can rebuild it from the policy. A node with no filter table leaves it NULL. */
+    iotdata_node_filters_fn filters;
     /* The device's own configuration. BOTH OR NEITHER, for the settings pair's reason exactly: a
        table that can be read but not written would answer a write by ignoring it, and a table that
        can be written but not read could not answer with what is now true. A node with no config
@@ -288,8 +316,13 @@ typedef struct {
     iotdata_node_table_count_fn table_count;
     iotdata_node_table_row_fn table_row;
 
+    /* The (subject, action) verb pairs this device services, advertised in its REQUEST report. */
     const uint8_t *control_actions;
     uint8_t control_actions_count;
+    /* And the CONTROL keys its APPLICATION services, advertised in its CONTROL report. One list and
+       not pairs, because an application key has no action byte: the key IS the command. */
+    const uint8_t *control_app_keys;
+    uint8_t control_app_keys_count;
     /* Optional: a recorder. Most end devices have none, and then a diagnostics request is still
        ANSWERED -- see iotdata_node_build_diagnostics. */
     iotdata_node_diag_fn diag;
@@ -952,16 +985,17 @@ static inline int iotdata_node_build_config(const iotdata_node_t *const n, uint8
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* WHAT THIS NODE MAY BE ASKED FOR -- the half of the old CONTROL inventory that became its own type
-   (2026-11-27). It needs no report struct: the answer is the reportable type set, which is the
-   protocol's and not this device's, so there is nothing for an application to contribute. That
-   asymmetry IS the split -- REQUEST is fixed and CONTROL is the application's. */
+/* WHAT MAY BE SENT AS A REQUEST -- the askable subjects AND the verbs, since the verbs travel here
+   (2026-12-06). It took no report struct while the answer was only the reportable type set; the
+   verb pairs are the device's, so now it does. The asymmetry the old comment described has
+   inverted: REQUEST is the platform's, fixed set plus this device's verbs, and CONTROL is the
+   application's entire. */
 static inline int iotdata_node_build_request(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen) {
     assert(n);
     if (n->cfg) {
         iotdata_kvr_t kv;
         iotdata_kvr_init(&kv, buf, size);
-        return iotdata_node_request_encode(&kv, sel, sellen);
+        return iotdata_node_request_encode(&kv, &(const iotdata_node_control_report_t){ .actions = n->cfg->control_actions, .actions_count = n->cfg->control_actions_count }, sel, sellen);
     }
     return -1;
 }
@@ -973,8 +1007,8 @@ static inline int iotdata_node_build_control(const iotdata_node_t *const n, uint
     if (n->cfg) {
         iotdata_kvr_t kv;
         iotdata_kvr_init(&kv, buf, size);
-        /* an end device keeps no mesh tables */
-        return iotdata_node_control_encode(&kv, &(const iotdata_node_control_report_t){ .actions = n->cfg->control_actions, .actions_count = n->cfg->control_actions_count }, sel, sellen);
+        /* THE APPLICATION'S KEYS, and a node with none answers emptily -- which is an answer */
+        return iotdata_node_control_encode(&kv, n->cfg->control_app_keys, n->cfg->control_app_keys_count, sel, sellen);
     }
     return -1;
 }
@@ -1320,12 +1354,46 @@ static inline void iotdata_node_process_config(iotdata_node_t *const n, const ui
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+/* ONE SUBSYSTEM VERB: [action][args] under a subject at 0x40 or above. Its own function because
+   REQUEST carries it now (2026-12-06) and the relay and the gateway each have a layer that must do
+   exactly this; what used to be inline in the CONTROL walk is the body of it. */
+static inline void _iotdata_node_do_action(iotdata_node_t *const n, const uint8_t subject, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms, bool *const reboot_out) {
+    const uint8_t action = val[0];
+    const uint8_t *const args = (vlen > 1) ? val + 1 : NULL, arglen = (uint8_t)(vlen - 1);
+    if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_REBOOT) {
+        n->stat_commands++;
+        if (reboot_out)
+            *reboot_out = true;
+    } else if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_ROLLBACK) {
+        if (iotdata_node_firmware_rollback_possible())
+            (void)iotdata_node_firmware_rollback(); /* does not return when it works */
+        n->stat_refused++;
+        n->refusal = "no fallback image to roll back to";
+    } else {
+        /* not ours: offer it to the app before giving up. A mesh command reaching a node with
+        no mesh lands here and is correctly counted unknown. */
+        const char *reason = NULL;
+        switch (n->cfg->control ? n->cfg->control(n->station, subject, action, args, arglen, now_ms, &reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN) {
+        case IOTDATA_NODE_CONTROL_RESULT_DONE:
+            n->stat_commands++;
+            break;
+        case IOTDATA_NODE_CONTROL_RESULT_REFUSED:
+            n->stat_refused++;
+            n->refusal = reason ? reason : "refused, without saying why";
+            break;
+        default:
+            n->stat_unknown++; /* skipped, not fatal: an older node meeting a newer manager */
+            break;
+        }
+    }
+}
+
 
 /* A QUESTION ARRIVED. Its own function since the split (2026-11-27), because it is its own TLV --
    and the halves were always independent anyway: nothing in here looked at a command and nothing in
    the command loop looked at a request. They shared one loop only because they shared one type.
    THE KV BLOCK COMES OFF THE AIR, so an absent one is a driver with nothing to hand over. */
-static inline void iotdata_node_process_request(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen) {
+static inline void iotdata_node_process_request(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms, bool *const reboot_out) {
     assert(n);
     if (n->cfg && kv) {
         size_t cur = 0;
@@ -1342,9 +1410,27 @@ static inline void iotdata_node_process_request(iotdata_node_t *const n, const u
             NO LENGTH FLOOR, and that is the shape of it: an entry carries its subject in the key,
             so there is no value left that a request needs in order to be one. */
             const uint8_t subject = key;
-            /* counted a request only once it is one we can answer: NODE and MESH have nothing to
-            report, and a subject we do not implement is unknown rather than serviced */
-            if (iotdata_node_tlv_is_reportable(subject)) {
+            /* A SUBSYSTEM IS A VERB, AND IT ARRIVES HERE NOW (2026-12-06). The first half of this
+            migration numbered the verbs' subjects at 0x40 and up; this is the half that moved their
+            TRANSPORT, so REQUEST carries both the questions and the commands and CONTROL is the
+            application's entire. The subject's RANGE is what says which this is -- which is what
+            making that range load-bearing bought, and why there is no second type to consult and no
+            list to keep in step.
+            A VERB STILL NEEDS ITS ACTION BYTE, so that is the one length floor in here: a subsystem
+            key with an empty value names no verb and is unknown, where a REPORT subject with an
+            empty value is the unqualified request and perfectly well formed. */
+            if (iotdata_node_subject_has_action(subject)) {
+                if (vlen >= 1u) {
+                    IOTDATA_NODE_DIAG(subject, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)val[0], IOTDATA_NODE_BB_ND_OK);
+                    _iotdata_node_do_action(n, subject, val, vlen, now_ms, reboot_out);
+                } else {
+                    n->stat_unknown++;
+                    IOTDATA_NODE_DIAG(subject, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, 0, IOTDATA_NODE_BB_ND_INVALID);
+                }
+            }
+            /* counted a request only once it is one we can answer: a subject we do not implement is
+            unknown rather than serviced */
+            else if (iotdata_node_tlv_is_reportable(subject)) {
                 n->stat_requests++;
                 /* ASKED, recorded BEFORE the answer: the pair of records either side of this one is
                    what shows a request that was accepted and never answered. The station is
@@ -1362,49 +1448,40 @@ static inline void iotdata_node_process_request(iotdata_node_t *const n, const u
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline void iotdata_node_process_control(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms, bool *const reboot_out) {
+/* CONTROL IS THE APPLICATION'S, ENTIRELY, AND HAS NO SYSTEM KEYS AT ALL (2026-12-06).
+ *
+ * This walk used to BE the verb dispatch -- key as subject, value as [action][args] -- which is why
+ * the first half of the migration did not finish the job: the verbs' subjects moved to 0x40 and up
+ * and their TRANSPORT stayed here, so CONTROL was still the verb channel and the claim that the
+ * application owned it was not true. The verbs are in REQUEST now (see _do_action above, called
+ * from iotdata_node_process_request) and what is left here is a kvr whose keys are the app's own,
+ * all 256 of them, with no range rule, no action byte, and nothing this layer reads.
+ *
+ * A NODE WITH NO APP HOOK counts every key unknown, which is the truth: it was sent a command for
+ * an application that is not this one. */
+static inline void iotdata_node_process_control(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms, __attribute__((unused)) bool *const reboot_out) {
     assert(n);
     if (n->cfg && kv) {
         size_t cur = 0;
         uint8_t key, vlen;
         const uint8_t *val;
         while (iotdata_kvr_next(kv, kvlen, &cur, &key, &val, &vlen)) {
-            /* CONTROL: the key is the SUBJECT, the value is [action][args...]. The action is the one
-            byte a command cannot do without, so THAT is the length floor -- and the subject is
-            asked whether it bears verbs at all before its value's first byte is read as one, which
-            is what stands in for the axis check the fixed key used to carry. See THE SUBJECT IS THE
-            KEY in iotdata_node.h for how far that reaches. */
-            if (vlen >= 1 && iotdata_node_subject_has_action(key)) {
-                const uint8_t subject = key, action = val[0];
-                const uint8_t *const args = (vlen > 1) ? val + 1 : NULL, arglen = (uint8_t)(vlen - 1);
-                if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_REBOOT) {
-                    n->stat_commands++;
-                    if (reboot_out)
-                        *reboot_out = true;
-                } else if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_ROLLBACK) {
-                    if (iotdata_node_firmware_rollback_possible())
-                        (void)iotdata_node_firmware_rollback(); /* does not return when it works */
-                    n->stat_refused++;
-                    n->refusal = "no fallback image to roll back to";
-                } else {
-                    /* not ours: offer it to the app before giving up. A mesh command reaching a node with
-                    no mesh lands here and is correctly counted unknown. */
-                    const char *reason = NULL;
-                    switch (n->cfg->control ? n->cfg->control(n->station, subject, action, args, arglen, now_ms, &reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN) {
-                    case IOTDATA_NODE_CONTROL_RESULT_DONE:
-                        n->stat_commands++;
-                        break;
-                    case IOTDATA_NODE_CONTROL_RESULT_REFUSED:
-                        n->stat_refused++;
-                        n->refusal = reason ? reason : "refused, without saying why";
-                        break;
-                    default:
-                        n->stat_unknown++; /* skipped, not fatal: an older node meeting a newer manager */
-                        break;
-                    }
-                }
-            } else
-                n->stat_unknown++; /* no action byte, or a subject that bears no verbs: skipped, not fatal */
+            const char *reason = NULL;
+            switch (n->cfg->control_app ? n->cfg->control_app(n->station, key, val, vlen, now_ms, &reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN) {
+            case IOTDATA_NODE_CONTROL_RESULT_DONE:
+                n->stat_commands++;
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTROL, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)key, IOTDATA_NODE_BB_ND_OK);
+                break;
+            case IOTDATA_NODE_CONTROL_RESULT_REFUSED:
+                n->stat_refused++;
+                n->refusal = reason ? reason : "refused, without saying why";
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTROL, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)key, IOTDATA_NODE_BB_ND_INVALID);
+                break;
+            default:
+                n->stat_unknown++;
+                IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTROL, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)key, IOTDATA_NODE_BB_ND_UNKNOWN);
+                break;
+            }
         }
     }
 }
@@ -1418,6 +1495,11 @@ static inline void iotdata_node_process_settings(iotdata_node_t *const n, const 
         if (n->cfg->settings && iotdata_node_settings_apply(n->cfg->settings, kv, kvlen)) {
             (void)iotdata_node_settings_commit(n->cfg->settings, n->cfg->state);
             (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(n->cfg->settings));
+            /* AFTER THE COMMIT, so what the app reads is what survived. The station is adopted by
+               this layer because it owns the identity; the filter table is not this layer's, so it
+               is handed over instead. */
+            if (n->cfg->filters)
+                n->cfg->filters(n->cfg->settings);
         } else
             /* APPLY RETURNED FALSE, which is NOT a failure and is the trap §1.9 names: a frame
                every field of which was already the node's value, or was pinned, changes nothing
@@ -1485,7 +1567,7 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
                 IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_REQUEST) {
-                iotdata_node_process_request(n, t->raw, t->length);
+                iotdata_node_process_request(n, t->raw, t->length, now_ms, reboot_out);
                 acted = true;
             } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
                 iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);

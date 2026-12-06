@@ -275,9 +275,9 @@ static void _iapp_node_content_status(iotdata_node_status_content_t *const out) 
 static iotdata_node_control_result_t _iapp_node_control(__attribute__((unused)) const uint16_t station, const uint8_t subject, const uint8_t action, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms,
                                                         const char **const reason) {
     switch (subject) {
-    case IOTDATA_NODE_TLV_DIAGNOSTICS:
+    case IOTDATA_NODE_SUBJECT_RECORDER:
         return iotdata_node_control_result_of(iotdata_node_diagnostics_control(subject, action, val, vlen));
-    case IOTDATA_NODE_TLV_CONTENT:
+    case IOTDATA_NODE_SUBJECT_STORE:
         return iotdata_node_content_control(subject, action, val, vlen, now_ms, reason);
     default:
         return IOTDATA_NODE_CONTROL_RESULT_UNKNOWN; /* not ours: the node layer counts it unknown */
