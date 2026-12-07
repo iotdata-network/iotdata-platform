@@ -532,6 +532,87 @@ static void test_power_producer(void) {
     CHECK(true, "and neither call with a NULL board crashes");
 }
 
+// ------------------------------------------------------------------------------------------------------------------------
+
+/* THE SPELLING OF A STATION, which a round trip cannot test (I.13, finding 45).
+ *
+ * Every assertion above encodes a struct and decodes it back, and that is the right test for FIELD
+ * ORDER -- but it passes for ANY base the two halves agree on, including a wrong one. What the
+ * records carried until today was decimal: station 0xF1B appeared as `3867`, while the lab config,
+ * the protocol, every log line, every MQTT topic and every console report write `F1B`. It cost the
+ * DIAGNOSTICS system suite a false note on its first run -- the assertion grepped for the hex,
+ * found nothing, and reported that the frames recorded "may be other traffic on the bench" while
+ * the gateway's own frame sat in the evidence file.
+ *
+ * SO THESE ASSERT THE LINE, not the round trip, and 0xF1B is the station to assert it with: it has
+ * a letter in it, so the two spellings cannot be confused, and `3867` is what the bug looked like. */
+static void test_station_is_hex(void) {
+    printf("\na station in a record is HEX, because it is an identifier and not a quantity\n");
+    char line[BLACKBOX_LINE_MAX];
+    const uint8_t f[] = { 0x0F, 0x1B, 0x00, 0x01 };
+
+    /* FRX, AND THE SEQUENCE BESIDE IT IS THE CONTROL: both fields hold 0xF1B, and they must come
+       out spelled DIFFERENTLY -- `0xF1B,3867`. A sequence is counted and compared, a station is
+       named; if the base change had leaked one field to the right, this is what catches it. */
+    iotdata_node_bb_frame_rx_t rx = { .station = 0xF1B, .sequence = 0xF1B, .rssi_dbm = -41, .len = sizeof(f), .result = IOTDATA_NODE_BB_FR_DECODED, .rawlen = sizeof(f), .raw = { 0 } }, rxout;
+    memcpy(rx.raw, f, sizeof(f));
+    CHECK(roundtrip(&iotdata_node_blackbox_config_frame_rx, &rx, &rxout, line, sizeof(line)), "an FRX encodes and decodes");
+    CHECK(strncmp(line, "0xF1B,3867,", 11) == 0, "and the line opens `0xF1B,3867,`: the station in the project's spelling, the sequence beside it still decimal");
+    CHECK(rxout.station == 0xF1B && rxout.sequence == 0xF1B, "and both come back as the same number they went in as");
+    printf("     FRX: %s\n", line);
+
+    /* FTX, the same way round. */
+    iotdata_node_bb_frame_tx_t tx = { .station = 0xF1B, .sequence = 1, .len = sizeof(f), .result = IOTDATA_NODE_BB_FT_SENT, .reason = 0, .rawlen = sizeof(f), .raw = { 0 } }, txout;
+    memcpy(tx.raw, f, sizeof(f));
+    CHECK(roundtrip(&iotdata_node_blackbox_config_frame_tx, &tx, &txout, line, sizeof(line)), "an FTX encodes and decodes");
+    CHECK(strncmp(line, "0xF1B,1,", 8) == 0, "and names its own station in hex too");
+    CHECK(txout.station == 0xF1B, "and it survives");
+
+    /* ND, where the station is the FOURTH field and may be ABSENT -- so the hex spelling has to
+       leave the absent case alone: `,,` and not `,0x000,`, which would read as station 0. */
+    iotdata_node_bb_node_t nd = { .subject = IOTDATA_NODE_TLV_VERSION, .event = IOTDATA_NODE_BB_ND_REQUEST, .result = IOTDATA_NODE_BB_ND_OK, .trigger = 0, .station = 0xF1B, .len = 12 }, ndout;
+    CHECK(roundtrip(&iotdata_node_blackbox_config_node, &nd, &ndout, line, sizeof(line)), "an ND encodes and decodes");
+    CHECK(strstr(line, ",0xF1B,") != NULL && strstr(line, ",3867,") == NULL, "and who asked is named in hex, nowhere in decimal");
+    CHECK(ndout.station == 0xF1B, "and survives");
+    printf("     ND:  %s\n", line);
+    nd.station = IOTDATA_NODE_BB_ND_NO_STATION;
+    CHECK(roundtrip(&iotdata_node_blackbox_config_node, &nd, &ndout, line, sizeof(line)), "an unprompted ND encodes and decodes");
+    CHECK(strstr(line, ",,") != NULL && strstr(line, "0x") == NULL, "NOBODY ASKED is still an EMPTY field and not `0x000`, which a reader would take for station 0");
+    CHECK(ndout.station == IOTDATA_NODE_BB_ND_NO_STATION, "and comes back absent");
+
+    /* A STATION OF ZERO IS A REAL STATION, and the one case where hex and decimal look alike -- so
+       it is the one worth pinning: `0x000` says which base it is in, where a bare `0` would not. */
+    iotdata_node_bb_frame_rx_t zero = { .station = 0, .sequence = 0, .rssi_dbm = IOTDATA_NODE_BB_FR_NO_RSSI, .len = 0, .result = IOTDATA_NODE_BB_FR_HEARD, .rawlen = 0, .raw = { 0 } };
+    CHECK(roundtrip(&iotdata_node_blackbox_config_frame_rx, &zero, &rxout, line, sizeof(line)) && strncmp(line, "0x000,0,", 8) == 0, "station 0 is `0x000`, which says what base it is in where a bare `0` could not");
+
+    /* EVERY RECORD ALREADY IN A STORE HOLDS A DECIMAL STATION, and a store spans a firmware
+       upgrade -- the relay on the bench is carrying thousands of them right now. THIS is why the
+       spelling got a `0x` that no log line has: the decoder reads base 0, so it reads both, and
+       the change is not retroactive. Without it, `3867` would come back as 0x3867 -- a station
+       that cannot exist, from a record that was never wrong. */
+    iotdata_node_bb_frame_rx_t legacy;
+    memset(&legacy, 0, sizeof(legacy));
+    CHECK(iotdata_node_blackbox_config_frame_rx.decode(&iotdata_node_blackbox_config_frame_rx, "3867,42971,-41,22,5,0f1b0001", 28, &legacy) == 0, "a record written BEFORE this change still decodes");
+    CHECK(legacy.station == 0xF1B, "and its decimal station reads as 0xF1B rather than as 0x3867 -- a store that spans the upgrade stays correct");
+    CHECK(legacy.sequence == 42971 && legacy.rssi_dbm == -41, "with the decimal fields beside it unchanged");
+    iotdata_node_bb_node_t ndleg;
+    memset(&ndleg, 0, sizeof(ndleg));
+    CHECK(iotdata_node_blackbox_config_node.decode(&iotdata_node_blackbox_config_node, "10,1,0,3867,12,", 15, &ndleg) == 0 && ndleg.station == 0xF1B, "and so does a legacy ND");
+
+    /* AND THE SPELLING IS THE ONE THE CONTROL TOOL ACCEPTS, which is the third reason for the
+       prefix and the only one a test can prove: a station copied out of a dump and pasted into a
+       command has to reach the node it was read from. `_iotdata_node_control_is_station`'s own
+       comment is about the opposite case -- `57d` typed back from a log parsed as decimal 57 and
+       addressed somebody else without a word of complaint. */
+    CHECK(roundtrip(&iotdata_node_blackbox_config_frame_rx, &rx, &rxout, line, sizeof(line)), "an FRX encodes");
+    char word[16] = { 0 };
+    const char *const comma = strchr(line, ',');
+    CHECK(comma != NULL && (size_t)(comma - line) < sizeof(word), "its first field is a word");
+    memcpy(word, line, (size_t)(comma - line));
+    CHECK(_iotdata_node_control_is_station(word), "the station as the record spells it is ACCEPTED by the control tool's parser, verbatim");
+    CHECK(iotdata_node_control_station(word) == 0xF1B, "and parses to the station it was recorded for, so a copy-paste out of a dump reaches that node");
+}
+
 int main(void) {
     printf("test_node_diagnostics_records: the power, frame and node record types\n");
     test_power_event();
@@ -540,6 +621,7 @@ int main(void) {
     test_frame_rx();
     test_frame_tx();
     test_node_records();
+    test_station_is_hex();
     test_line_budget();
     test_filter_excludes_frames();
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILURES");

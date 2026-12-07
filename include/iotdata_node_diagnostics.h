@@ -742,6 +742,50 @@ static inline void iotdata_node_bb__field_str(const char *const in, const int id
     } while (0)
 
 /*
+ * A STATION, AND IT IS THE ONE FIELD IN A RECORD THAT IS NOT A NUMBER (I.13, finding 45).
+ *
+ * A station id is an IDENTIFIER. Nothing adds two of them, nothing compares one for magnitude, and
+ * every other representation in this project spells it in three hex digits -- `%03" PRIX16` in
+ * every log line, the MQTT topics, the lab config, the protocol, every console report. A record
+ * that writes 0xF1B as `3867` is the only place that disagrees, and it cost the DIAGNOSTICS system
+ * suite a false note on its first run: the assertion grepped for the hex, found nothing, and
+ * reported that the recorded frames "may be other traffic on the bench" while the gateway's own
+ * frame sat in the evidence file. A human reading a dump has the same problem and no test to catch
+ * it.
+ *
+ * WHY THE `0x` IS THERE, when no log line has one: because a record is read by things that have no
+ * schema. Bare `F1B` would need every reader to be told which columns are hex -- and `001` reads
+ * identically in both bases, so getting it wrong is silent. The prefix makes the column
+ * self-describing instead, with three consequences that are the whole reason for the choice:
+ *   - `strtol(f, NULL, 0)` below reads the new spelling AND every record already in a store from
+ *     before this change, so a store that spans a firmware upgrade stays correct rather than
+ *     turning 3867 into 0x3867. Nothing has to be cleared, and no reader has to know the date.
+ *   - csv2json's `Number("0xF1B")` is 3867 with no edit at all; the edit it did get only keeps the
+ *     spelling in the JSON a person reads.
+ *   - it is exactly the form `iotdata_node_control_station()` accepts, so a station copied out of a
+ *     dump and pasted into a command reaches the node it was read from. That function's own
+ *     comment is about the opposite case: `57d` typed back from a log parsed as decimal 57 and
+ *     addressed somebody else without a word.
+ * Octal is not a hazard: the prefix always precedes the digits, and no encoder here ever emitted a
+ * leading zero.
+ *
+ * SEQUENCE, LEN AND THE REST STAY DECIMAL, and the line between them is not style: a sequence is
+ * counted and compared, a length is measured, a result is an index into a names table. A station
+ * is named. Only the named thing changes base.
+ */
+#define _IOTDATA_NODE_BB_STATION_FMT "0x%03X" /* and the argument is cast to (unsigned) */
+#define _IOTDATA_NODE_BB_STATION(buf, val, absent) \
+    do { \
+        (buf)[0] = '\0'; \
+        if ((val) != (absent)) \
+            (void)snprintf((buf), sizeof(buf), _IOTDATA_NODE_BB_STATION_FMT, (unsigned)(val)); \
+    } while (0)
+static inline long iotdata_node_bb__field_station(const char *const in, const int idx, const long absent) {
+    const char *const f = iotdata_node_bb__field(in, idx);
+    return iotdata_node_bb__field_absent(f) ? absent : strtol(f, NULL, 0); /* 0, not 16: see above */
+}
+
+/*
  * THE RECORD CLOCK: "seq:up_ms", and ONE clock on every platform.
  *
  * `seq` is a counter in the reset-surviving domain, so records keep their order across a watchdog,

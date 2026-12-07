@@ -44,8 +44,10 @@
 #define IOTDATA_NODE_DIAGNOSTICS_FRAME_RAW_MAX 48u
 #endif
 
-/* The fixed fields ahead of the hex, as text: "4095,65535,-128,240,9," and the same again for TX.
-   Measured rather than estimated, because the assert below is only worth having if it is right. */
+/* The fixed fields ahead of the hex, as text: "0xFFF,65535,-32767,255,255," at their widest, and
+   narrower again for TX. Measured rather than estimated, because the assert below is only worth
+   having if it is right -- 27 of the 28, the station having gained a `0x` and lost a digit when it
+   became hex (I.13), which nets out at +1. */
 #define _IOTDATA_NODE_BB_FRAME_FIELDS_MAX 28u
 
 _Static_assert(IOTDATA_NODE_DIAGNOSTICS_FRAME_RAW_MAX * 2u + _IOTDATA_NODE_BB_FRAME_FIELDS_MAX <= IOTDATA_NODE_BB_PAYLOAD_MAX, "IOTDATA_NODE_DIAGNOSTICS_FRAME_RAW_MAX bytes of hex plus the fields beside them do not fit one record line: "
@@ -75,7 +77,7 @@ typedef enum {
 
 // @blackbox tag=FRX
 typedef struct {
-    uint16_t station;  /* as the FRAME says, which is not necessarily a station that exists */
+    uint16_t station;  /* as the FRAME says, not necessarily one that exists. HEX: I.13     */
     uint16_t sequence; /* likewise                                                          */
     int16_t rssi_dbm;  /* signed, and IOTDATA_NODE_BB_FR_NO_RSSI when the radio gave none    */
     uint8_t len;       /* the WHOLE frame, even when the hex below is truncated             */
@@ -86,7 +88,7 @@ typedef struct {
 
 // @blackbox tag=FTX
 typedef struct {
-    uint16_t station; /* us: the station the frame was built as                            */
+    uint16_t station; /* us: the station the frame was built as. HEX in the record: I.13   */
     uint16_t sequence;
     uint8_t len;
     uint8_t result; /* iotdata_node_bb_ft_result_t                                          */
@@ -189,13 +191,13 @@ static int iotdata_node_bb__enc_frame_rx(__attribute__((unused)) const blackbox_
     char rssi[8], hex[IOTDATA_NODE_DIAGNOSTICS_FRAME_RAW_MAX * 2u + 1u];
     _IOTDATA_NODE_BB_NUM(rssi, r->rssi_dbm, IOTDATA_NODE_BB_FR_NO_RSSI);
     (void)iotdata_node_bb__hex(r->raw, r->rawlen, hex, sizeof(hex));
-    return snprintf(out, n, "%u,%u,%s,%u,%u,%s", (unsigned)r->station, (unsigned)r->sequence, rssi, (unsigned)r->len, (unsigned)r->result, hex);
+    return snprintf(out, n, _IOTDATA_NODE_BB_STATION_FMT ",%u,%s,%u,%u,%s", (unsigned)r->station, (unsigned)r->sequence, rssi, (unsigned)r->len, (unsigned)r->result, hex);
 }
 static int iotdata_node_bb__dec_frame_rx(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
     iotdata_node_bb_frame_rx_t *r = (iotdata_node_bb_frame_rx_t *)data;
     if (iotdata_node_bb__field_absent(iotdata_node_bb__field(in, 4)))
         return -1; /* station, sequence, len and result are never absent; the rssi and the hex may be */
-    r->station = (uint16_t)iotdata_node_bb__field_num(in, 0, 0);
+    r->station = (uint16_t)iotdata_node_bb__field_station(in, 0, 0);
     r->sequence = (uint16_t)iotdata_node_bb__field_num(in, 1, 0);
     r->rssi_dbm = (int16_t)iotdata_node_bb__field_num(in, 2, IOTDATA_NODE_BB_FR_NO_RSSI);
     r->len = (uint8_t)iotdata_node_bb__field_num(in, 3, 0);
@@ -209,13 +211,13 @@ static int iotdata_node_bb__enc_frame_tx(__attribute__((unused)) const blackbox_
     const iotdata_node_bb_frame_tx_t *r = (const iotdata_node_bb_frame_tx_t *)data;
     char hex[IOTDATA_NODE_DIAGNOSTICS_FRAME_RAW_MAX * 2u + 1u];
     (void)iotdata_node_bb__hex(r->raw, r->rawlen, hex, sizeof(hex));
-    return snprintf(out, n, "%u,%u,%u,%u,%u,%s", (unsigned)r->station, (unsigned)r->sequence, (unsigned)r->len, (unsigned)r->result, (unsigned)r->reason, hex);
+    return snprintf(out, n, _IOTDATA_NODE_BB_STATION_FMT ",%u,%u,%u,%u,%s", (unsigned)r->station, (unsigned)r->sequence, (unsigned)r->len, (unsigned)r->result, (unsigned)r->reason, hex);
 }
 static int iotdata_node_bb__dec_frame_tx(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
     iotdata_node_bb_frame_tx_t *r = (iotdata_node_bb_frame_tx_t *)data;
     if (iotdata_node_bb__field_absent(iotdata_node_bb__field(in, 3)))
         return -1;
-    r->station = (uint16_t)iotdata_node_bb__field_num(in, 0, 0);
+    r->station = (uint16_t)iotdata_node_bb__field_station(in, 0, 0);
     r->sequence = (uint16_t)iotdata_node_bb__field_num(in, 1, 0);
     r->len = (uint8_t)iotdata_node_bb__field_num(in, 2, 0);
     r->result = (uint8_t)iotdata_node_bb__field_num(in, 3, IOTDATA_NODE_BB_FT_SENT);

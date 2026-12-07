@@ -117,7 +117,7 @@ typedef struct {
     uint8_t event;    /* iotdata_node_bb_nd_event_t                                            */
     uint8_t result;   /* iotdata_node_bb_nd_result_t                                           */
     uint8_t trigger;  /* IOTDATA_NODE_TRIGGER_* for a REPORT: WHY it fired. 0 = not applicable */
-    uint16_t station; /* who asked, or IOTDATA_NODE_BB_ND_NO_STATION                           */
+    uint16_t station; /* who asked, or IOTDATA_NODE_BB_ND_NO_STATION. HEX in the record: I.13  */
     uint16_t len;     /* bytes built or sent, 0 where the event has no size                     */
 } iotdata_node_bb_node_t;
 
@@ -236,8 +236,8 @@ static inline void iotdata_node_diagnostics_node_text(__attribute__((unused)) co
 static int iotdata_node_bb__enc_node(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_node_t *r = (const iotdata_node_bb_node_t *)data;
     char st[8], tg[6];
-    _IOTDATA_NODE_BB_NUM(st, r->station, IOTDATA_NODE_BB_ND_NO_STATION); /* absent: nobody asked  */
-    _IOTDATA_NODE_BB_NUM(tg, r->trigger, 0);                             /* absent: no rule fired */
+    _IOTDATA_NODE_BB_STATION(st, r->station, IOTDATA_NODE_BB_ND_NO_STATION); /* absent: nobody asked  */
+    _IOTDATA_NODE_BB_NUM(tg, r->trigger, 0);                                 /* absent: no rule fired */
     return snprintf(out, n, "%u,%u,%u,%s,%u,%s", (unsigned)r->subject, (unsigned)r->event, (unsigned)r->result, st, (unsigned)r->len, tg);
 }
 static int iotdata_node_bb__dec_node(__attribute__((unused)) const blackbox_struct_config_t *sc, const char *in, __attribute__((unused)) size_t n, void *data) {
@@ -247,7 +247,7 @@ static int iotdata_node_bb__dec_node(__attribute__((unused)) const blackbox_stru
     r->subject = (uint8_t)iotdata_node_bb__field_num(in, 0, 0);
     r->event = (uint8_t)iotdata_node_bb__field_num(in, 1, IOTDATA_NODE_BB_ND_STARTUP);
     r->result = (uint8_t)iotdata_node_bb__field_num(in, 2, IOTDATA_NODE_BB_ND_OK);
-    r->station = (uint16_t)iotdata_node_bb__field_num(in, 3, IOTDATA_NODE_BB_ND_NO_STATION);
+    r->station = (uint16_t)iotdata_node_bb__field_station(in, 3, IOTDATA_NODE_BB_ND_NO_STATION);
     r->len = (uint16_t)iotdata_node_bb__field_num(in, 4, 0);
     r->trigger = (uint8_t)iotdata_node_bb__field_num(in, 5, 0);
     return 0;
