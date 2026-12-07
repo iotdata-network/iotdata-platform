@@ -158,7 +158,7 @@ static void test_platform_begin_refuses(void) {
  *    air. Finding 46, found by group 3's silent boot above and fixed in the facade. */
 static void test_the_store_remembers_the_boot(void) {
     printf("\n4. and the store remembers the boot after the console has gone\n");
-    size_t cursor = 0;
+    size_t cursor = 0; /* blackbox_pull direct on the handle: no walk bound needed */
     char rec[IOTDATA_NODE_DIAG_RECORD_MAX];
     int lifecycle = 0, version_text = 0, startup = 0, version_text_bad = 0;
     while (blackbox_pull(iotdata_node_diagnostics_handle(), &cursor, rec, sizeof(rec)) > 0) {

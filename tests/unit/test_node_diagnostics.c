@@ -94,9 +94,10 @@ int main(void) {
     printf("what it recorded\n");
     iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_START, 0);
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     char rec[160];
     int records = 0;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         records++;
 #if IOTDATA_NODE_DIAGNOSTICS
     CHECK(records == 2, "the boot it was started with, and the event after it");
@@ -254,7 +255,7 @@ int main(void) {
     printf("clearing it\n");
     iotdata_node_diagnostics_clear();
     cursor = 0;
-    CHECK(iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) == 0, "the store is empty");
+    CHECK(iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) == 0, "the store is empty");
 
 #if IOTDATA_NODE_DIAGNOSTICS
     printf("a store that never opened\n");
@@ -280,7 +281,7 @@ int main(void) {
     _iotdata_node_diagnostics_ready = false;
     said_reset();
     cursor = 0;
-    CHECK(iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) == 0, "nothing is read from a store that is shut");
+    CHECK(iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) == 0, "nothing is read from a store that is shut");
     CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, NULL, 0), "no command is claimed, so a node answers 'not implemented here' rather than silently succeeding");
     iotdata_node_diagnostics_stat();
     CHECK(said_contains("unavailable"), "and an operator is told why");

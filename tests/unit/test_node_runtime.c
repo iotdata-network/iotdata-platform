@@ -182,11 +182,19 @@ static iotdata_node_control_result_t ctl_cb(uint16_t s, uint8_t subject, uint8_t
 }
 /* (subject, action) pairs, which is the shape the inventory and the wire both use */
 static const uint8_t keys[] = { IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR };
-static size_t diag_cb(size_t *cursor, char *out, size_t outsize) { /* two records, then done */
-    if (*cursor >= 2)
+/* TWO RECORDS, THEN DONE -- and it maintains the walk's BUDGET the way the real hook does (I.11):
+   snapshot on a begin, spend one per record, refuse when spent. A stub that ignored the budget
+   would let a builder forget to carry or rewind it and still pass every assertion here. */
+static size_t diag_cb(size_t *cursor, uint32_t *budget, char *out, size_t outsize) {
+    if (*cursor == 0u)
+        *budget = 2u;
+    if (*budget == 0u || *cursor >= 2)
         return 0;
     const int n = snprintf(out, outsize, "rec%u", (unsigned)(*cursor)++);
-    return (n < 0) ? 0 : (size_t)n;
+    if (n < 0)
+        return 0;
+    (*budget)--;
+    return (size_t)n;
 }
 /* what a sensor declares: the rest of VERSION is detected, so there is nothing else to stub */
 static iotdata_node_version_caps_t caps;

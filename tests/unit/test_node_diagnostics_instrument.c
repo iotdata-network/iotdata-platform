@@ -85,10 +85,11 @@ static const char *payload_of(const char *line) {
 typedef bool (*match_fn)(const char *payload);
 static int store_count(const char *const tag, const match_fn want) {
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     char rec[BLACKBOX_LINE_MAX];
     const size_t taglen = strlen(tag);
     int n = 0;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, tag, taglen) && rec[taglen] == ',') {
             const char *const p = payload_of(rec);
             if (p && (!want || want(p)))
@@ -207,9 +208,10 @@ static void test_request_answered(void) {
     want_event = IOTDATA_NODE_BB_ND_TRANSMIT;
     want_result = IOTDATA_NODE_BB_ND_OK;
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     char rec[BLACKBOX_LINE_MAX];
     bool checked = false;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "ND,", 3) && nd_matches(payload_of(rec))) {
             iotdata_node_bb_node_t r;
             CHECK(nd_of(payload_of(rec), &r) && r.len > 8u, "the TRANSMIT record carries the FRAME's length, so the log says how much air it cost");
@@ -298,8 +300,9 @@ static void test_settings_write(void) {
     {
         want_nds_event = (uint8_t)IOTDATA_NODE_BB_NDS_APPLY;
         size_t cursor = 0;
+        uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
         char rec[BLACKBOX_LINE_MAX];
-        while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+        while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
             if (!strncmp(rec, "NDS,", 4) && nds_matches(payload_of(rec))) {
                 iotdata_node_bb_node_settings_t r;
                 CHECK(nds_of(payload_of(rec), &r) && r.value == 0x0111, "with the VALUE it took, so a reader can see what this node's station became without asking it");
@@ -325,8 +328,9 @@ static void test_settings_write(void) {
     CHECK(store_count("NDS", nds_matches) == 1, "AND THE REFUSAL IS RECORDED, which is the only way a working pin is visible from outside");
     {
         size_t cursor = 0;
+        uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
         char rec[BLACKBOX_LINE_MAX];
-        while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+        while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
             if (!strncmp(rec, "NDS,", 4) && nds_matches(payload_of(rec))) {
                 iotdata_node_bb_node_settings_t r;
                 CHECK(nds_of(payload_of(rec), &r) && r.result == IOTDATA_NODE_BB_ND_PINNED, "as PINNED and not as INVALID: refused on purpose is not refused as malformed");
@@ -341,8 +345,9 @@ static void test_commit(void) {
     CHECK(count_nds(IOTDATA_NODE_BB_NDS_COMMIT) == 1, "and the attempt is still recorded -- an APPLY with no COMMIT after it is a value the node will forget, which is the pair a reader looks for");
     want_nds_event = (uint8_t)IOTDATA_NODE_BB_NDS_COMMIT;
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     char rec[BLACKBOX_LINE_MAX];
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "NDS,", 4) && nds_matches(payload_of(rec))) {
             iotdata_node_bb_node_settings_t r;
             CHECK(nds_of(payload_of(rec), &r) && r.result == IOTDATA_NODE_BB_ND_NOTREADY, "and it says the store was not there, rather than reading as a successful write");
@@ -372,9 +377,10 @@ static void test_console(void) {
 
     CHECK(store_count("NDC", NULL) == 2, "both the command and the typo are recorded");
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     char rec[BLACKBOX_LINE_MAX];
     int ran = 0, unknown = 0;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "NDC,", 4)) {
             iotdata_node_bb_node_console_t c;
             if (ndc_of(payload_of(rec), &c)) {
@@ -607,6 +613,196 @@ static void test_dump_cannot_outrun_itself(void) {
     CHECK(written > 0u, "and it does cost records: a dump that recorded nothing about itself would be the surprising answer here, not a safe one");
 }
 
+// ------------------------------------------------------------------------------------------------------------------------
+
+/* A DUMP MUST NOT CHASE A WRITE HEAD IT IS ITSELF MOVING (I.11).
+ *
+ * A pull is a WALK, not a drain: the records stay and the cursor advances until it catches the
+ * write head. And a dump WRITES -- an ND BUILD and an ND TRANSMIT per frame, plus an FTX at a
+ * radio seam -- so whether a dump ENDS is arithmetic: records read per frame against records
+ * written per frame. Measured on relay f1b 2026-12-07, with I.21 fixed so every frame was
+ * correctly sized and nothing else could be blamed: one `report diagnostics` against a 946-record
+ * backlog took `reports` 458 -> 880 and the store 2055 -> 2931 in forty-five seconds. **The dump
+ * lost ground two to one and did not stop until the node was rebooted.** A node in that state
+ * answers nothing else, so from outside it is indistinguishable from a dead one.
+ *
+ * WHY THE EXISTING TERMINATION ASSERTION DID NOT CATCH IT, which is the part worth keeping: the
+ * test above drives the builder DIRECTLY, and the builder writes nothing -- the ND pair comes from
+ * iotdata_node_report_paged, one layer up. So on the host the walk had no write load at all and
+ * `pages < 20` passed with room to spare. The bug lives in the ratio, so the test has to supply
+ * the other side of it: this one inserts records BETWEEN pages, faster than a page can read them.
+ *
+ * TWO ASSERTIONS, AND THE SECOND IS THE ONE THAT CANNOT PASS BY ACCIDENT. That it terminates is
+ * necessary; that it carries NOT ONE of the records written after it began is what "a dump reports
+ * what was there when it was asked" actually means, and nothing but a snapshot produces it. */
+static void test_dump_is_bounded_by_what_was_there(void) {
+    printf("\nthe dump is bounded by what was in the store when it was ASKED, not by catching a head it moves itself\n");
+    node_begin();
+    CHECK(iotdata_node_diagnostics_begin(0, true), "the recorder starts");
+    iotdata_node_diagnostics_clear();
+
+    /* THE RECORDS THAT EXIST WHEN IT IS ASKED: stations 1..12, so each is identifiable by serial
+       and the ones written later are unmistakably not these. */
+    /* PER_PAGE IS DELIBERATELY ABOVE WHAT A PAGE READS (a 200-byte frame carries about five of
+       these), so the margin is NEGATIVE and an unbounded walk cannot terminate at all -- which is
+       what makes `pages < GUARD` below a real assertion rather than a formality. */
+    enum {
+        BEFORE = 12u,
+        PER_PAGE = 8u,
+        GUARD = 40
+    };
+    for (uint16_t i = 1; i <= BEFORE; i++)
+        (void)iotdata_node_diagnostics_node(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_REPORT, i, 100u, IOTDATA_NODE_BB_ND_OK, 0u);
+    const uint32_t snapshot = iotdata_node_diagnostics_budget();
+    CHECK(snapshot == BEFORE, "the store holds exactly what this test put in it, and the budget is that number");
+
+    uint8_t buf[200];
+    iotdata_node_partial_t part = { 0 };
+    iotdata_node_partial_begin(&part, 7u);
+
+    int pages = 0, carried = 0, from_before = 0, from_after = 0;
+    uint16_t next_late = 100u; /* the late records' serials start well clear of 1..12 */
+    do {
+        if (pages > 0)
+            iotdata_node_partial_sent(&part);
+        const int len = iotdata_node_build_diagnostics(&n, buf, sizeof(buf), &part);
+        if (len <= 0)
+            break;
+        pages++;
+        size_t cur = 0;
+        uint8_t key = 0;
+        const uint8_t *val = NULL;
+        uint8_t vlen = 0;
+        while (iotdata_kvr_next(buf, (size_t)len, &cur, &key, &val, &vlen))
+            if (key == IOTDATA_NODE_DIAGNOSTICS_DATA) {
+                carried++;
+                iotdata_node_bb_node_t r;
+                char line[BLACKBOX_LINE_MAX];
+                const size_t cp = (vlen < sizeof(line) - 1u) ? vlen : sizeof(line) - 1u;
+                memcpy(line, val, cp);
+                line[cp] = 0;
+                const char *const pay = payload_of(line);
+                if (pay && nd_of(pay, &r)) {
+                    if (r.station >= 1u && r.station <= BEFORE)
+                        from_before++;
+                    else if (r.station >= 100u)
+                        from_after++;
+                }
+            }
+        /* WHAT A DUMP COSTS, supplied here because the host builder does not pay it: four records
+           written for every page read, which is the negative margin a busy site has and the bench
+           measured. The old walk could not end under this for ANY store size. */
+        for (uint16_t k = 0; k < PER_PAGE; k++)
+            (void)iotdata_node_diagnostics_node(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_BUILD, next_late++, 40u, IOTDATA_NODE_BB_ND_OK, 0u);
+    } while (part.more && pages < GUARD);
+
+    CHECK(!part.more, "IT ENDS, while being written to faster than it can read -- the old walk could not, for any store size");
+    CHECK(pages < GUARD, "in a handful of frames and not against the guard");
+    CHECK(part.cursor == 0u && part.bound == 0u, "and both halves of the resume point are cleared together, so the next request is a new walk rather than half of this one");
+    CHECK(carried == (int)snapshot, "it carried EXACTLY the snapshot: every record that was there, once");
+    CHECK(from_before == (int)BEFORE, "all twelve of the records that existed when it was asked");
+    CHECK(from_after == 0, "AND NOT ONE OF THE RECORDS WRITTEN AFTER IT BEGAN -- which is what 'a dump reports what was there when it was asked' means, and nothing but a snapshot produces it");
+    printf("     %d page(s), %d record(s) carried, %d written underneath it\n", pages, carried, (int)(next_late - 100u));
+
+    /* AND THE RECORDS IT DECLINED ARE NOT LOST, because a pull removes nothing: the next walk
+       starts from the oldest and finds them. This is the half that makes the bound safe rather
+       than merely terminating. */
+    const uint32_t second = iotdata_node_diagnostics_budget();
+    CHECK(second > snapshot, "the store still holds the late records, so a later dump reads them");
+    part = (iotdata_node_partial_t){ 0 };
+    iotdata_node_partial_begin(&part, 8u);
+    const int len2 = iotdata_node_build_diagnostics(&n, buf, sizeof(buf), &part);
+    int late_now = 0;
+    size_t cur2 = 0;
+    uint8_t k2 = 0, vl2 = 0;
+    const uint8_t *v2 = NULL;
+    while (len2 > 0 && iotdata_kvr_next(buf, (size_t)len2, &cur2, &k2, &v2, &vl2))
+        if (k2 == IOTDATA_NODE_DIAGNOSTICS_DATA) {
+            iotdata_node_bb_node_t r;
+            char line[BLACKBOX_LINE_MAX];
+            const size_t cp = (vl2 < sizeof(line) - 1u) ? vl2 : sizeof(line) - 1u;
+            memcpy(line, v2, cp);
+            line[cp] = 0;
+            const char *const pay = payload_of(line);
+            if (pay && nd_of(pay, &r) && r.station >= 100u)
+                late_now++;
+        }
+    CHECK(len2 > 0 && part.more, "a second dump begins and pages, the store being bigger than before");
+    CHECK(late_now == 0, "and it starts at the OLDEST record, not where the first dump stopped: a walk is not a drain, and that is unchanged");
+}
+
+/* THE RECORD A FRAME COULD NOT HOLD IS PUT BACK, and the platform's builder did not do it.
+ *
+ * All three layers build this report -- the platform runtime, relay_node.h, iotdata_gateway_node.h,
+ * which is I.10 -- and the relay's and the gateway's copies both keep a `prev` and rewind the
+ * cursor when a record will not fit the frame. The platform's did not: it broke out of the loop
+ * with the cursor already advanced past the record it had read and could not pack, under a comment
+ * saying that record "waits for the next request". It did not wait; it was LOST, one per frame
+ * boundary, silently. Found by reading the three side by side while bounding the walk.
+ *
+ * THE ARITHMETIC IS THE ASSERTION: twelve records in, and twelve must come out across however many
+ * frames it takes. Pre-fix this file's own paging test passed while losing one per boundary,
+ * because it only ever asserted that page two carried DIFFERENT records from page one. */
+static void test_a_record_that_does_not_fit_is_put_back(void) {
+    printf("\na record a frame could not hold is PUT BACK, not stepped over\n");
+    node_begin();
+    CHECK(iotdata_node_diagnostics_begin(0, true), "the recorder starts");
+    iotdata_node_diagnostics_clear();
+
+    enum {
+        N = 12u,
+        GUARD = 40
+    };
+    for (uint16_t i = 1; i <= N; i++)
+        (void)iotdata_node_diagnostics_node(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_REPORT, i, 100u, IOTDATA_NODE_BB_ND_OK, 0u);
+    CHECK(iotdata_node_diagnostics_budget() == N, "twelve records, and nothing else");
+
+    /* A FRAME SMALL ENOUGH TO PAGE SEVERAL TIMES, so there are several boundaries to lose a record
+       at: the more boundaries, the louder the defect. */
+    uint8_t buf[72];
+    iotdata_node_partial_t part = { 0 };
+    iotdata_node_partial_begin(&part, 9u);
+    bool seen[N + 1];
+    memset(seen, 0, sizeof(seen));
+    int pages = 0, carried = 0, dupes = 0;
+    do {
+        if (pages > 0)
+            iotdata_node_partial_sent(&part);
+        const int len = iotdata_node_build_diagnostics(&n, buf, sizeof(buf), &part);
+        if (len <= 0)
+            break;
+        pages++;
+        size_t cur = 0;
+        uint8_t key = 0, vlen = 0;
+        const uint8_t *val = NULL;
+        while (iotdata_kvr_next(buf, (size_t)len, &cur, &key, &val, &vlen))
+            if (key == IOTDATA_NODE_DIAGNOSTICS_DATA) {
+                carried++;
+                iotdata_node_bb_node_t r;
+                char line[BLACKBOX_LINE_MAX];
+                const size_t cp = (vlen < sizeof(line) - 1u) ? vlen : sizeof(line) - 1u;
+                memcpy(line, val, cp);
+                line[cp] = 0;
+                const char *const pay = payload_of(line);
+                if (pay && nd_of(pay, &r) && r.station >= 1u && r.station <= N) {
+                    if (seen[r.station])
+                        dupes++;
+                    seen[r.station] = true;
+                }
+            }
+    } while (part.more && pages < GUARD);
+
+    int missing = 0;
+    for (uint16_t i = 1; i <= N; i++)
+        if (!seen[i])
+            missing++;
+    CHECK(pages > 2, "the dump took several frames, so there were several boundaries to lose a record at");
+    CHECK(carried == (int)N, "EVERY RECORD CAME OUT: twelve in, twelve across the frames");
+    CHECK(missing == 0, "and none went missing at a frame boundary -- pre-fix the platform's builder stepped PAST the record it could not pack, one per boundary");
+    CHECK(dupes == 0, "and none came out twice, which is the other way a rewind goes wrong");
+    printf("     %d page(s), %d of %d record(s), %d missing, %d repeated\n", pages, carried, (int)N, missing, dupes);
+}
+
 int main(void) {
     printf("test_node_diagnostics_instrument: does driving the node actually record anything\n");
 
@@ -630,6 +826,8 @@ int main(void) {
     test_commit();
     test_console();
     test_dump_over_the_air();
+    test_dump_is_bounded_by_what_was_there();
+    test_a_record_that_does_not_fit_is_put_back();
     test_dump_cannot_outrun_itself();
 
     printf("\n%s\n", fails == 0 ? "all ok" : "FAILURES");

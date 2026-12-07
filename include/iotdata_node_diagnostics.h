@@ -264,6 +264,7 @@ static struct {
     bool active;
     size_t cursor;
     int count;
+    uint32_t budget; /* records this dump may still read: see iotdata_node_diagnostics_budget */
 } _iotdata_node_diagnostics_dump;
 
 /* NOT const, because iotdata_node_diagnostics_begin_conf writes it before init. The handle keeps a
@@ -448,10 +449,69 @@ static inline void iotdata_node_diagnostics_clear(void) {
     }
 }
 
-static inline size_t iotdata_node_diagnostics_pull(size_t *const cursor, char *const out, const size_t outsize) {
-    if (_iotdata_node_diagnostics_ready)
-        if (blackbox_pull(&_iotdata_node_diagnostics_handle, cursor, out, outsize) > 0)
+/*
+ * HOW MANY RECORDS A WALK STARTED NOW MAY READ -- and this one function is the whole of I.11.
+ *
+ * A PULL IS A WALK, NOT A DRAIN: the records stay and the cursor advances until it catches the
+ * write head. So whether a dump ENDS is arithmetic -- records read per frame against records
+ * WRITTEN per frame -- and a dump writes: every frame of it records an ND BUILD and an ND
+ * TRANSMIT, and the relay's radio seam adds an FTX. Measured on this bench 2026-12-07, with I.21
+ * fixed so the frames were correctly sized and nothing else could be blamed: one
+ * `report diagnostics` against a 946-record backlog took `reports` 458 -> 880 and the store
+ * 2055 -> 2931 in forty-five seconds, i.e. **the dump lost ground twice as fast as it gained it**
+ * and did not stop until the node was rebooted. A node in that state answers nothing else, so
+ * from outside it is indistinguishable from a dead one.
+ *
+ * THE FIX IS TO BOUND A WALK BY WHAT WAS THERE WHEN IT WAS ASKED. Snapshot the record count at the
+ * start; read at most that many. The records a dump causes are appended AFTER the snapshot, so
+ * they are not in it, and the walk terminates in ceil(N/per-frame) frames for any N -- which is
+ * the property the old code did not have for ANY N once the margin went negative. They are not
+ * lost either: a pull removes nothing, so the next dump reads them from the oldest, as it always
+ * did.
+ *
+ * AND THE RECORDER ALREADY EXPOSED IT. The entry said this needed "the recorder to expose its
+ * write head (or a record budget) to the builder ... a cross-repo API addition rather than an
+ * edit" -- not so: `blackbox_status().count` IS the record budget, maintained by all three
+ * backends (appended, evicted, erased-on-wrap, recovered-at-boot). blackbox is unchanged by this
+ * fix. Worth stating because the premise was the reason this entry looked expensive.
+ *
+ * THE FLUSH IS PART OF THE SNAPSHOT, not a courtesy. On FILE and ESP_FLASH the staged pool is not
+ * readable until it is drained, and on ESP_FLASH a drain can ERASE the oldest sector as the log
+ * wraps -- which lowers `count`. Snapshot first and the budget could exceed what is readable;
+ * flush first and it is exact.
+ *
+ * WHY IT IS A FREE FUNCTION AND NOT A NUMBER EACH BUILDER WORKS OUT. Three layers build this
+ * report -- the platform runtime, `relay_node.h`, `iotdata_gateway_node.h` -- which is I.10, and
+ * the budget is POLICY. A layer supplies its cursor and its frame; it does not get to decide what
+ * bounds a walk. Same shape as iotdata_node_reset_check (I.19).
+ */
+static inline uint32_t iotdata_node_diagnostics_budget(void) {
+    if (_iotdata_node_diagnostics_ready) {
+        (void)blackbox_flush(&_iotdata_node_diagnostics_handle); /* staged records are part of the snapshot */
+        blackbox_status_t st;
+        if (blackbox_status(&_iotdata_node_diagnostics_handle, &st))
+            return st.count;
+    }
+    return 0u;
+}
+
+static inline size_t iotdata_node_diagnostics_pull(size_t *const cursor, uint32_t *const budget, char *const out, const size_t outsize) {
+    if (_iotdata_node_diagnostics_ready && cursor != NULL && budget != NULL) {
+        if (*cursor == 0u) /* a walk begins: snapshot what is there to read */
+            *budget = iotdata_node_diagnostics_budget();
+        if (*budget == 0u)
+            return 0u; /* spent: STOP, however much has arrived since */
+        if (blackbox_pull(&_iotdata_node_diagnostics_handle, cursor, out, outsize) > 0) {
+            (*budget)--;
             return strlen(out);
+        }
+        /* THE STORE ENDED BEFORE THE SNAPSHOT DID, so records were EVICTED from under this walk --
+           the other half of I.11, and the reason a cursor can point into the middle of a record
+           that no longer exists. Ending the walk is the honest answer: a resync would silently
+           skip whatever the eviction took, and a dump quietly missing its oldest records is worse
+           than a dump that stops. */
+        *budget = 0u;
+    }
     return 0;
 }
 
@@ -481,11 +541,14 @@ static inline void iotdata_node_diagnostics_stat(void) {
 
 static inline void iotdata_node_diagnostics_dump_start(void) {
     if (_iotdata_node_diagnostics_ready) {
-        iotdata_node_diagnostics_flush();
         _iotdata_node_diagnostics_dump.cursor = 0;
         _iotdata_node_diagnostics_dump.count = 0;
+        /* BOUNDED BY WHAT IS THERE NOW (I.11). A console dump writes too -- an NDC for the verb
+           that started it, and whatever the node does while it drains -- so without this the walk
+           chases its own tail on a busy node exactly as the over-air one did. It flushes. */
+        _iotdata_node_diagnostics_dump.budget = iotdata_node_diagnostics_budget();
         _iotdata_node_diagnostics_dump.active = true;
-        _iotdata_node_diagnostics_say("diag: dump begin");
+        _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag: dump begin (%lu record(s))", (unsigned long)_iotdata_node_diagnostics_dump.budget));
     } else
         _iotdata_node_diagnostics_say("diag: unavailable (recorder did not start)");
 }
@@ -493,11 +556,18 @@ static inline void iotdata_node_diagnostics_dump_start(void) {
 static inline bool iotdata_node_diagnostics_pump(void) {
     if (_iotdata_node_diagnostics_ready && _iotdata_node_diagnostics_dump.active) {
         for (int i = 0; i < IOTDATA_NODE_DIAGNOSTICS_DUMP_CHUNK; i++) {
-            if (blackbox_pull(&_iotdata_node_diagnostics_handle, &_iotdata_node_diagnostics_dump.cursor, _iotdata_node_diagnostics_rec, sizeof(_iotdata_node_diagnostics_rec)) <= 0) {
-                _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag: dump end (%d record(s))", _iotdata_node_diagnostics_dump.count));
+            /* THE SNAPSHOT IS SPENT, however much has arrived since: that is the termination this
+               walk did not have. `short` tells the two endings apart -- a store that ran out early
+               means records were EVICTED from under the walk, and a reader has to be able to see
+               that rather than read a dump that is quietly missing its oldest records. */
+            const bool spent = (_iotdata_node_diagnostics_dump.budget == 0u);
+            if (spent || blackbox_pull(&_iotdata_node_diagnostics_handle, &_iotdata_node_diagnostics_dump.cursor, _iotdata_node_diagnostics_rec, sizeof(_iotdata_node_diagnostics_rec)) <= 0) {
+                _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag: dump end (%d record(s)%s)", _iotdata_node_diagnostics_dump.count,
+                                                              spent ? "" : ", short: the store lost records while it was read"));
                 _iotdata_node_diagnostics_dump.active = false;
                 return false;
             }
+            _iotdata_node_diagnostics_dump.budget--;
             _iotdata_node_diagnostics_say(_iotdata_node_diagnostics_rec);
             _iotdata_node_diagnostics_dump.count++;
         }
@@ -658,7 +728,7 @@ static inline void iotdata_node_diagnostics_enable(__attribute__((unused)) const
 }
 static inline void iotdata_node_diagnostics_clear(void) {
 }
-static inline size_t iotdata_node_diagnostics_pull(__attribute__((unused)) size_t *const cursor, __attribute__((unused)) char *const out, __attribute__((unused)) const size_t outsize) {
+static inline size_t iotdata_node_diagnostics_pull(__attribute__((unused)) size_t *const cursor, __attribute__((unused)) uint32_t *const budget, __attribute__((unused)) char *const out, __attribute__((unused)) const size_t outsize) {
     return 0;
 }
 static inline void _iotdata_node_diagnostics_tick(__attribute__((unused)) const uint32_t now_ms) {

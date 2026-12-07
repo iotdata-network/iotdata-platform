@@ -201,7 +201,11 @@ typedef bool (*iotdata_node_table_row_fn)(uint8_t entry, uint8_t index, uint8_t 
 /* One diagnostic record per call, from `cursor` (start it at 0), returning its length and 0 when
    there are no more -- the same shape the relay's node layer uses, so a device that gains a
    recorder plugs it in the same way wherever it runs. */
-typedef size_t (*iotdata_node_diag_fn)(size_t *cursor, char *out, size_t outsize);
+/* A RECORD AT A TIME OUT OF A STORE SOMETHING IS WRITING. `cursor` is where to resume, 0 to
+ * begin; `budget` is how many records this walk may still read and the HOOK maintains it -- it
+ * snapshots on a begin and decrements per record, so no layer decides what bounds a walk (I.11).
+ * A caller that rewinds `cursor` must rewind `budget` with it. Returns 0 at the end of the walk. */
+typedef size_t (*iotdata_node_diag_fn)(size_t *cursor, uint32_t *budget, char *out, size_t outsize);
 
 /* The device's own CONFIG. Reached through callbacks rather than by naming iotdata_node_config_table,
    because the table is compiled into the APPLICATION and this header is included before the X-macro
@@ -1064,17 +1068,43 @@ static inline int iotdata_node_build_diagnostics(const iotdata_node_t *const n, 
                few KB of pool or a few hundred KB of flash, so the narrowing is safe -- but it is a
                narrowing, which is why it is written out rather than implied. */
             size_t cursor = p ? (size_t)p->cursor : 0u, reclen;
+            /* BOUNDED BY WHAT WAS THERE WHEN THE WALK BEGAN (I.11). A dump WRITES -- an ND BUILD
+               and an ND TRANSMIT per frame, plus an FTX at a radio seam -- so a walk bounded only
+               by the end of the store chases a write head it is itself moving, and on hardware it
+               lost ground two to one and never stopped.
+               THE BUDGET RIDES THE HOOK, not a call from here, and that is the platform seam
+               rather than a preference: this header includes nothing and must not reach up into
+               the recorder (which is why IOTDATA_NODE_DIAG is a macro with a no-op fallback). So
+               the hook snapshots the budget itself when `cursor == 0` and spends it down, and this
+               builder carries the two numbers it already owns -- and rewinds BOTH, because a
+               record put back must not stay paid for. A layer cannot forget the budget, because it
+               cannot call the hook without one. */
+            uint32_t budget = p ? p->bound : 0u;
+            size_t prev = cursor;
+            uint32_t prev_budget = budget;
             iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAG_BLACKBOX);
-            while ((reclen = n->cfg->diag(&cursor, rec, sizeof(rec))) > 0) {
+            while ((reclen = n->cfg->diag(&cursor, &budget, rec, sizeof(rec))) > 0) {
                 if (reclen > 255u || kv.len + 2u + reclen > size) {
-                    more = true; /* what does not fit waits for the next request */
+                    /* PUT IT BACK. This builder did not, and the record it had read and could not
+                       pack was LOST -- one per frame boundary, silently, while the comment said it
+                       "waits for the next request". The relay's and the gateway's copies of this
+                       same loop both rewind, and only this one did not: I.10's cost, found by
+                       reading the three side by side. The budget rewinds with it, or the walk
+                       would have spent a record it never sent. */
+                    cursor = prev;
+                    budget = prev_budget;
+                    more = true;
                     break;
                 }
                 iotdata_kvr_add(&kv, IOTDATA_NODE_DIAGNOSTICS_DATA, rec, (uint8_t)reclen);
                 packed++;
+                prev = cursor;
+                prev_budget = budget;
             }
-            if (p)
-                p->cursor = more ? (uint32_t)cursor : 0u; /* 0: the store is drained, a later request starts again */
+            if (p) {
+                p->cursor = more ? (uint32_t)cursor : 0u; /* 0: the walk is done, a later request starts again */
+                p->bound = more ? budget : 0u;
+            }
         }
         if (p) {
             p->chunk = packed;

@@ -31,7 +31,19 @@ typedef struct {
     uint32_t cursor; /* the builder's private resume point; 0 to start. NOT on the wire, so it is
                         as wide as the widest thing a builder resumes by -- a variant id, a table
                         row, a byte offset into a recorder. */
-    bool more;       /* the builder found records it could not fit */
+    /* AND HOW MUCH IS LEFT TO READ, for a builder whose source is being WRITTEN while it is read.
+     * DIAGNOSTICS is the only one today and it is the reason this field exists (I.11): a dump
+     * records an ND BUILD and an ND TRANSMIT per frame, so a walk bounded only by "the end of the
+     * store" chases a write head that the walk itself is moving -- measured on hardware losing
+     * ground two to one, and never terminating. So the builder snapshots what was there when the
+     * walk began (iotdata_node_diagnostics_budget) and spends it down.
+     *
+     * IT LIVES BESIDE `cursor` BECAUSE THE TWO MOVE TOGETHER, INCLUDING BACKWARDS. When a record
+     * is read and will not fit the frame, a builder puts it back -- and a budget kept anywhere
+     * else would have been spent on a record that was never sent. One rewind, two fields, one
+     * place. A builder that reads a source nothing is writing leaves this 0 and never looks. */
+    uint32_t bound;
+    bool more; /* the builder found records it could not fit */
     /* THE WIRE BYTES, AND THEY LIVE HERE FOR A REASON THAT COST A REAL BUG (2026-12-03).
      *
      * iotdata_encode_tlv() RETAINS THE CALLER'S POINTER -- `enc->tlv[idx].data = data` -- and reads
@@ -164,6 +176,7 @@ static inline void iotdata_node_partial_sent(iotdata_node_partial_t *const p) {
         else {
             p->index = 0;
             p->cursor = 0;
+            p->bound = 0; /* the two halves of the resume point are cleared TOGETHER, here as everywhere */
         }
     }
 }

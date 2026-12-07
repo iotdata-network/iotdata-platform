@@ -306,7 +306,7 @@ static void test_line_budget(void) {
     /* AND THEY COME BACK, through the reader an operator actually uses: `diag dump` is this call in
        a loop. A record that encodes and is stored and cannot be pulled is still a record nobody
        will ever read. */
-    size_t cursor = 0;
+    size_t cursor = 0; /* blackbox_pull direct, on a handle this test owns: no walk bound needed */
     char rec[BLACKBOX_LINE_MAX];
     int pulled = 0;
     bool saw_frx = false, saw_nd = false, saw_pwd = false;
@@ -421,10 +421,11 @@ static void test_power_producer(void) {
     iotdata_node_diagnostics_power_board(&board);
     char rec[BLACKBOX_LINE_MAX];
     size_t cursor = 0;
+    uint32_t budget = 0; /* the walk's own bound: see iotdata_node_diag_fn */
     int sources = 0, details = 0;
     iotdata_node_bb_power_source_t store = { 0 }, supply = { 0 };
     bool have_store = false, have_supply = false;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0) {
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0) {
         const char *const p = strchr(strchr(rec, ',') ? strchr(rec, ',') + 1 : rec, ',');
         if (!p)
             continue;
@@ -460,7 +461,7 @@ static void test_power_producer(void) {
     sources = 0;
     details = 0;
     bool rooted = false;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0) {
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0) {
         if (!strncmp(rec, "PWS,", 4)) {
             sources++;
             const char *const p = strchr(strchr(rec, ',') + 1, ',');
@@ -479,7 +480,7 @@ static void test_power_producer(void) {
     iotdata_node_diagnostics_power_reading(&board, 3410, 9, false, &degc, 7, 12);
     cursor = 0;
     bool checked = false;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "PWE,", 4)) {
             const char *const p = strchr(strchr(rec, ',') + 1, ',');
             iotdata_node_bb_power_event_t r;
@@ -499,7 +500,7 @@ static void test_power_producer(void) {
     iotdata_node_diagnostics_clear();
     iotdata_node_diagnostics_power_reading(&board, 4050, 88, true, NULL, 7, 90);
     cursor = 0;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "PWE,", 4)) {
             const char *const p = strchr(strchr(rec, ',') + 1, ',');
             iotdata_node_bb_power_event_t r;
@@ -514,7 +515,7 @@ static void test_power_producer(void) {
     iotdata_node_diagnostics_power_floor(2904);
     cursor = 0;
     checked = false;
-    while (iotdata_node_diagnostics_pull(&cursor, rec, sizeof(rec)) > 0)
+    while (iotdata_node_diagnostics_pull(&cursor, &budget, rec, sizeof(rec)) > 0)
         if (!strncmp(rec, "PWE,", 4)) {
             const char *const p = strchr(strchr(rec, ',') + 1, ',');
             iotdata_node_bb_power_event_t r;
