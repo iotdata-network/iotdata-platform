@@ -486,6 +486,85 @@ typedef struct {
 } iotdata_node_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// THE NODE'S OWN ACCOUNT OF ITSELF -- I.28
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/*
+ * THE EIGHT COUNTERS, GATHERED SO THAT SOMETHING CAN READ THEM. Every one of them was already
+ * maintained and not one was readable: `grep` for any of their names returned a declaration and an
+ * increment and nothing else, on every application but the relay -- which keeps a PARALLEL set of
+ * its own and prints that (`relay_node.h`, `app_console.h`), which is why `reports_failed` was
+ * readable on the bench while I.21 was being chased and `refused` could be added there in a line.
+ * That is I.10's shape -- a platform fact that is not in force until somebody writes it a second
+ * time in the relay -- and this is the half that makes the second writing unnecessary.
+ *
+ * `stat_windows` is the one with no counterpart anywhere, and it is the one a duty-cycled node most
+ * wants: how many receive windows it has actually opened, as against the cadence it advertises.
+ *
+ * A COUNTER IS A DENOMINATOR; A LOG LINE IS EVIDENCE. `test_16`'s refusal item greps the serial log
+ * for a line the application happens to print, because the counter that knows the answer could not
+ * be reached. Only one of those two survives a log level change, and only one of them lets a test
+ * say "exactly one command was refused" instead of "nothing reached the air" (I.26).
+ *
+ * NO LOGGING HERE, AND NO FORMATTING DECISIONS: the accessor returns facts and the *_str below
+ * renders them into a caller's buffer, per the platform seam -- a node header returns facts and a
+ * caller picks the level. The console glue that puts this on a `node stat` line lives in
+ * iotdata_node_console_runtime.h, which may see both this header and the console's.
+ */
+typedef struct {
+    uint32_t rx;             /* frames accepted off the air, before anything looked inside one */
+    uint32_t requests;       /* REQUESTs understood and answered                               */
+    uint32_t reports;        /* reports this node originated and handed to a transport         */
+    uint32_t commands;       /* CONTROL commands this node owned and carried out               */
+    uint32_t refused;        /* ... and declined on a nameable condition (I.26)                */
+    uint32_t unknown;        /* skipped, not fatal: an older node meeting a newer manager      */
+    uint32_t windows;        /* receive windows actually OPENED -- the duty-cycle truth        */
+    uint16_t reports_failed; /* built or encoded and never went: the radio's refusal, not ours */
+    const char *refusal;     /* the LAST refusal's words, or NULL. Points at a literal         */
+} iotdata_node_counters_t;
+
+/* `n` is asserted and `out` is guarded, per the context pointer contract: a NULL node is not a
+   choosable state, a NULL destination is a caller's mistake worth surviving. */
+static inline void iotdata_node_counters(const iotdata_node_t *const n, iotdata_node_counters_t *const out) {
+    assert(n != NULL);
+    if (out == NULL)
+        return;
+    out->rx = n->stat_rx;
+    out->requests = n->stat_requests;
+    out->reports = n->stat_reports;
+    out->commands = n->stat_commands;
+    out->refused = n->stat_refused;
+    out->unknown = n->stat_unknown;
+    out->windows = n->stat_windows;
+    out->reports_failed = n->stat_reports_failed;
+    out->refusal = n->refusal;
+}
+
+/*
+ * ONE LINE, IN THE SPELLING THE RELAY ALREADY PRINTS, so that a person reading a sensor and a
+ * person reading a relay are reading the same words and a test can grep one pattern for both.
+ * Returns the length written, or -1 on a bad argument.
+ *
+ * THE LAST REFUSAL'S WORDS COME LAST and only when there are any, because they are the one field
+ * here that is prose rather than a number: a grep for `refused=` must not have to care whether a
+ * reason followed it.
+ */
+static inline int iotdata_node_counters_str(const iotdata_node_counters_t *const c, char *const buf, const size_t size) {
+    if (c == NULL || buf == NULL || size == 0u)
+        return -1;
+    int at = snprintf(buf, size, "rx=%lu requests=%lu reports=%lu reports_failed=%u commands=%lu refused=%lu unknown=%lu windows=%lu", (unsigned long)c->rx, (unsigned long)c->requests, (unsigned long)c->reports, (unsigned)c->reports_failed,
+                      (unsigned long)c->commands, (unsigned long)c->refused, (unsigned long)c->unknown, (unsigned long)c->windows);
+    if (at < 0)
+        return -1;
+    if (c->refusal != NULL && (size_t)at < size) {
+        const int more = snprintf(buf + at, size - (size_t)at, " last_refusal=\"%s\"", c->refusal);
+        if (more > 0)
+            at += more;
+    }
+    return at;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
 /* REQUIRED, ON EVERY BOOT, before anything else touches the node. Separate from bind() because the
    two are not equally optional -- `state` may be NULL and an unpersisted node still works, whereas

@@ -47,6 +47,11 @@ typedef struct {
     uint32_t lifetime_s; /* cumulative across boots -- needs somewhere to persist a counter */
     uint32_t active_s;   /* awake, as against asleep: the interesting one on a duty-cycled sensor */
     uint32_t heap_free_bytes, heap_min_bytes;
+    /* COMMANDS THIS NODE OWNED AND DECLINED (I.26). It goes out even when zero, which is why it is
+       in the list of numbers rather than the list of readings: "I have refused nothing" is an
+       answer an operator can act on, where a zeroed supply would read as a flat battery. The flag
+       is for an application that does not track refusals at all. */
+    uint32_t refused;
     uint16_t restarts;
     uint16_t supply_mv;
     int8_t temperature_c;
@@ -56,6 +61,7 @@ typedef struct {
     uint8_t persist;           /* IOTDATA_NODE_STATUS_PERSIST_* -- iotdata_node_state_persist_status() */
     bool has_stations, has_filters;
     bool has_lifetime, has_active, has_heap, has_restarts, has_supply, has_temperature, has_image, has_persist;
+    bool has_refused;
 #ifdef IOTDATA_NODE_STATUS_MESH_H
     iotdata_node_status_mesh_t mesh;
 #endif
@@ -187,6 +193,8 @@ static inline void _iotdata_node_status_encode_node(iotdata_kvr_t *const kv, con
         IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, u8, IOTDATA_NODE_STATUS_IMAGE, s->image);
     if (s->has_persist)
         IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, u8, IOTDATA_NODE_STATUS_PERSIST, s->persist);
+    if (s->has_refused)
+        IOTDATA_NODE_KVR_ADD_SELECTED(kv, sel, sellen, u32, IOTDATA_NODE_STATUS_REFUSED, s->refused);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -234,6 +242,11 @@ static inline size_t iotdata_node_status_node_str(const iotdata_node_status_t *c
         IOTDATA_NODE_STR_APPEND(out, size, at, " image=%u/%s", (unsigned)IOTDATA_NODE_STATUS_IMAGE_SLOT_OF(s->image), iotdata_node_tlv_status_image_state_str(IOTDATA_NODE_STATUS_IMAGE_STATE_OF(s->image)));
     if (s->has_persist && s->persist != IOTDATA_NODE_STATUS_PERSIST_OK)
         IOTDATA_NODE_STR_APPEND(out, size, at, " persist=%s", iotdata_node_tlv_status_persist_str(s->persist));
+    /* PRINTED ONLY WHEN IT HAPPENED, which is the opposite of the encode above and deliberately so:
+       the wire carries a denominator a reader needs either way, a one-line human summary carries
+       what is worth a person's attention. A zero here would be noise on every healthy node. */
+    if (s->has_refused && s->refused > 0u)
+        IOTDATA_NODE_STR_APPEND(out, size, at, " refused=%u", (unsigned)s->refused);
     return at;
 }
 

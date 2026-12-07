@@ -122,6 +122,21 @@ static bool has_key(const uint8_t *const raw, const uint8_t len, const uint8_t w
     return false;
 }
 
+/* has_key's twin, for when the VALUE is the claim and not merely the key's presence. Same walk,
+   because this file has one way of reading a kvr and a second one would be a second truth. */
+static const uint8_t *key_value(const uint8_t *const raw, const uint8_t len, const uint8_t want, uint8_t *const vlen_out) {
+    size_t cur = 0;
+    uint8_t key, vlen;
+    const uint8_t *val;
+    while (iotdata_kvr_next(raw, len, &cur, &key, &val, &vlen))
+        if (key == want) {
+            if (vlen_out)
+                *vlen_out = vlen;
+            return val;
+        }
+    return NULL;
+}
+
 static void test_one_shape(void) {
     printf("three devices, one shape\n");
     uint8_t buf[256];
@@ -728,6 +743,57 @@ static void test_sign_sweep(void) {
 #endif
 }
 
+/*
+ * REFUSED IS SENT EVEN WHEN ZERO, which is the opposite of every other optional field here and is
+ * the whole point of I.26: a test that wants to say "exactly one command was refused" needs a
+ * DENOMINATOR, and a key that disappears when the count is zero cannot be one. Supply and heap are
+ * omitted when absent because a zero there is a lie (a flat battery, an exhausted heap); a zero
+ * here is the useful answer "I have refused nothing".
+ */
+static void test_refused_is_a_denominator(void) {
+    printf("\n11. refused goes out even when it is zero, because a denominator that vanishes is not one\n");
+    iotdata_node_status_t s = { .uptime_s = 1, .reason = IOTDATA_NODE_REASON_POWER_ON };
+
+    /* (a) an application that does not track refusals at all says nothing, via the flag. */
+    uint8_t buf[192];
+    iotdata_kvr_t kv;
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) >= 0, "a node with no refusal tracking still encodes");
+    CHECK(!has_key(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_REFUSED), "and carries no refused key: the FLAG is for an app that does not count, not for a count of zero");
+
+    /* (b) one that does, and has refused nothing, says ZERO -- the case that matters. */
+    s.has_refused = true;
+    s.refused = 0;
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) >= 0, "and a node that counts them encodes too");
+    uint8_t vlen = 0;
+    const uint8_t *v = key_value(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_REFUSED, &vlen);
+    CHECK(v != NULL, "A ZERO REFUSED COUNT IS ON THE WIRE -- this is the assertion I.26 exists for");
+    if (v)
+        CHECK(iotdata_kvr_u32(v, vlen, 1u) == 0u, "and reads back as zero rather than as absent (the default is 1, so an absent value cannot pass this)");
+
+    /* (c) and a real count survives the round trip at full width. */
+    s.refused = 70000u; /* past u16, so a narrowed key would be caught here and not in the field */
+    iotdata_kvr_init(&kv, buf, sizeof(buf));
+    CHECK(iotdata_node_status_encode(&s, &kv, IOTDATA_NODE_STATUS_SCOPE_NODE, NULL, 0) >= 0, "a large count encodes");
+    v = key_value(buf, (uint8_t)kv.len, IOTDATA_NODE_STATUS_REFUSED, &vlen);
+    CHECK(v && iotdata_kvr_u32(v, vlen, 0) == 70000u, "and comes back 70000, so the key is u32 like its counter and not a truncating u16");
+
+    /* (d) the key has a NAME, which is the trap the keydef table warns about in prose: PERSIST was
+       defined without one and existed on the wire that nothing could render. */
+    const char *const nm = iotdata_node_tlv_key_name(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_STATUS_REFUSED);
+    CHECK(nm != NULL && strcmp(nm, "refused") == 0, "and the key has a keydef row, so a reader can name it");
+
+    /* (e) the one-line human render is the OTHER way round on purpose: a zero there is noise. */
+    char line[IOTDATA_NODE_STATUS_STR_MAX];
+    s.refused = 0;
+    iotdata_node_status_str(&s, line, sizeof(line));
+    CHECK(strstr(line, "refused=") == NULL, "the human line omits a zero, because a healthy node should not carry the word");
+    s.refused = 3;
+    iotdata_node_status_str(&s, line, sizeof(line));
+    CHECK(strstr(line, "refused=3") != NULL, "and names it the moment it happened");
+}
+
 int main(void) {
     setbuf(stdout, NULL); /* so a crash in a NULL case still shows which assertion reached it */
     printf("iotdata_node_status: one report, however different the node\n\n");
@@ -743,6 +809,7 @@ int main(void) {
     test_bounds();
     test_null();
     test_sign_sweep();
+    test_refused_is_a_denominator();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

@@ -144,6 +144,7 @@ static bool _iapp_on_batt_changed(const iotdata_node_config_row_t *row, __attrib
 /* AFTER the table above: the `conf` verb reads the EXPANDED config table, which is why this
    include is here and not with the other console headers. See the file itself. */
 #include "iotdata_node_console_config.h"
+#include "iotdata_node_console_runtime.h" /* the node layer's own counters on `node stat` -- I.28 */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -526,11 +527,11 @@ static int _iapp_console_subject_build(const uint8_t subject, uint8_t *const buf
 
 static void _iapp_console_build(const iotdata_node_console_t *const app, const size_t app_count) {
     static const iotdata_node_console_t platform[] = {
-        IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND,
-        IOTDATA_NODE_CONFIG_CONSOLE_COMMAND,
-        IOTDATA_NODE_REPORT_CONSOLE_COMMAND,
-        IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS,
+        IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND, IOTDATA_NODE_CONFIG_CONSOLE_COMMAND, IOTDATA_NODE_REPORT_CONSOLE_COMMAND, IOTDATA_NODE_RUNTIME_CONSOLE_COMMAND, IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS,
     };
+    /* ATTACHED HERE AND NOT AT INIT, because here is where the node is already known: this is the
+       template, so every application built on it gets `node stat` without writing a line. */
+    iotdata_node_console_runtime_attach(&_iapp_operating.node);
     _iapp_console_count = 0;
     for (size_t i = 0; i < sizeof platform / sizeof platform[0] && _iapp_console_count < IAPP_CONSOLE_MAX; i++)
         _iapp_console[_iapp_console_count++] = platform[i];
@@ -604,6 +605,14 @@ static void _iapp_node_status(__attribute__((unused)) const uint16_t station, io
     out->heap_min_bytes = (uint32_t)esp_get_minimum_free_heap_size();
     out->has_restarts = true;
     out->restarts = (uint16_t)s->restarts;
+    /* COMMANDS THIS NODE DECLINED (I.26), read from the node layer's own counter rather than kept a
+       second time here -- the counter is the one that already knows, and a parallel count is the
+       thing I.28 exists to stop. Sent even at zero: an operator needs the DENOMINATOR, and a test
+       that wants to say "exactly one was refused" cannot say it against a key that disappears. */
+    iotdata_node_counters_t c;
+    iotdata_node_counters(&iapp_state.operating->node, &c);
+    out->has_refused = true;
+    out->refused = c.refused;
     if (s->battery_present && s->battery_mv > 0) {
         out->has_supply = true;
         out->supply_mv = (uint16_t)s->battery_mv;

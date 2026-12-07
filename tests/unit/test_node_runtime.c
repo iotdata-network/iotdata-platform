@@ -1097,6 +1097,67 @@ int main(void) {
 #undef RESET_VAL
     }
 
+    /* ------------------------------------------------------------------------------------------
+     * THE COUNTERS ARE READABLE AT ALL -- I.28. Every one of these was maintained and unreadable:
+     * a grep for any of their names returned a declaration and an increment and nothing else, on
+     * every application but the relay, which kept a parallel set. The assertion is therefore not
+     * "the arithmetic is right" (the runtime's own increments are covered where they happen) but
+     * "a caller OUTSIDE the struct can obtain them", which is the whole of the complaint.
+     * ------------------------------------------------------------------------------------------ */
+    {
+        printf("\nthe node's own account of itself is obtainable (I.28)\n");
+        iotdata_node_t cn;
+        iotdata_node_init(&cn, 0x028, NULL, 0u);
+        iotdata_node_attach(&cn, &both);
+
+        iotdata_node_counters_t c;
+        memset(&c, 0xA5, sizeof(c)); /* poisoned, so a field the accessor forgets is loud */
+        iotdata_node_counters(&cn, &c);
+        CHECK(c.rx == 0 && c.requests == 0 && c.reports == 0 && c.commands == 0 && c.refused == 0 && c.unknown == 0 && c.windows == 0 && c.reports_failed == 0,
+              "a fresh node reports eight zeros, and the poison is gone from every one of them -- a field the accessor does not copy fails here");
+        CHECK(c.refusal == NULL, "and no last refusal, which is absence and not an empty string");
+
+        /* EVERY FIELD SEPARATELY, because a copy that assigns the same member twice passes any
+           test that sets them all to one value. Primes, so a swapped pair cannot cancel out. */
+        cn.stat_rx = 2;
+        cn.stat_requests = 3;
+        cn.stat_reports = 5;
+        cn.stat_commands = 7;
+        cn.stat_refused = 11;
+        cn.stat_unknown = 13;
+        cn.stat_windows = 17;
+        cn.stat_reports_failed = 19;
+        cn.refusal = "the window was shut";
+        iotdata_node_counters(&cn, &c);
+        CHECK(c.rx == 2 && c.requests == 3 && c.reports == 5 && c.commands == 7, "rx, requests, reports and commands each come back as themselves");
+        CHECK(c.refused == 11 && c.unknown == 13 && c.windows == 17 && c.reports_failed == 19, "and so do refused, unknown, windows and reports_failed -- distinct primes, so a crossed pair shows");
+
+        /* THE LINE IS THE RELAY'S LINE. A test greps one pattern for a sensor and a relay, which
+           is the only reason to have copied the spelling rather than improved it. */
+        char line[256];
+        const int at = iotdata_node_counters_str(&c, line, sizeof(line));
+        CHECK(at > 0 && (size_t)at == strlen(line), "the formatter returns the length it wrote");
+        CHECK(strstr(line, "rx=2") && strstr(line, "requests=3") && strstr(line, "reports=5") && strstr(line, "reports_failed=19") && strstr(line, "commands=7") && strstr(line, "refused=11") && strstr(line, "unknown=13") &&
+                  strstr(line, "windows=17"),
+              "and names all eight in the relay's own spelling, so one grep reads both");
+        CHECK(strstr(line, "last_refusal=\"the window was shut\"") != NULL, "with the last refusal's words LAST, so a grep for refused= need not care whether a reason followed");
+
+        /* ... and nothing but the words when there are none. */
+        c.refusal = NULL;
+        CHECK(iotdata_node_counters_str(&c, line, sizeof(line)) > 0 && strstr(line, "last_refusal") == NULL, "and no last_refusal= at all when there has been none, rather than an empty one");
+
+        /* A BUFFER TOO SMALL TRUNCATES AND DOES NOT OVERRUN, which is snprintf's contract and is
+           asserted because this formatter is called from a console with a stack buffer. */
+        char tiny[8];
+        memset(tiny, 'Z', sizeof(tiny));
+        CHECK(iotdata_node_counters_str(&c, tiny, sizeof(tiny)) != 0 && tiny[sizeof(tiny) - 1] == '\0', "a buffer too small still comes back NUL-terminated");
+        CHECK(iotdata_node_counters_str(&c, NULL, 16) == -1 && iotdata_node_counters_str(NULL, line, sizeof(line)) == -1 && iotdata_node_counters_str(&c, line, 0) == -1, "and a bad argument is -1 rather than a guess");
+        /* The accessor's own guard: a NULL destination returns rather than writing through it. The
+           NODE is asserted and not guarded, per the context pointer contract, so it is not tested. */
+        iotdata_node_counters(&cn, NULL);
+        CHECK(true, "a NULL destination is survived, because a caller's mistake is not a node state");
+    }
+
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }
