@@ -255,6 +255,73 @@ static inline uint32_t iotdata_node_down_hash(const uint8_t *const buf, const si
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// THE REMEDY, AND WHO IS MEANT TO USE IT
+//
+// Every table in this header keys on the hash above, so an originator that re-sends identical bytes
+// is not re-sending a COMMAND -- it is re-sending a FRAME that each table has already seen, and
+// each will throw it. That is correct and it is the whole design. It also means a DELIBERATE retry
+// has to say so, and what it says it with is IOTDATA_NODE_TLV_DISCRIMINATOR: opaque bytes whose
+// only job is to move the hash. The header has said so since it was written; this is the first
+// thing in the tree that mints one.
+//
+// WHAT THE OPERATOR GETS WRONG WITHOUT IT depends on topology, which is the worst of the options:
+// a repeat to a node we reach DIRECTLY is refused for IOTDATA_NODE_DOWN_ACTED_WINDOW_MS (thirty
+// seconds, so a slow retry works and a quick one does not), and a repeat to a node reachable only
+// THROUGH a relay is refused by that relay's hold table for IOTDATA_NODE_DOWN_TTL_MS_DEFAULT -- a
+// DAY. Same click, same frame, two behaviours, neither announced.
+//
+// FOUR BYTES, AND THE WIDTH IS THE DECISION. The value must differ between two attempts made inside
+// the longest window that would reject one, and the longest is the broadcast TTL at a week. Two
+// bytes of milliseconds wrap every 65.5 seconds, so two retries a minute apart could collide and
+// the second would vanish for a day with nothing anywhere to say why. Four wrap at 49.7 days,
+// which clears a week with room to spare.
+//
+// STRICTLY INCREASING, NOT JUST THE TICK, because the tick is not fine enough on its own: two
+// retries from a script land in the same millisecond, and two frames with the same discriminator
+// are one frame again -- the exact bug this exists to prevent, reintroduced by the fix. So the
+// value is the tick where the tick has moved and the last value plus one where it has not. Across
+// the 49.7-day wrap it runs ahead of the tick for a while, which costs nothing: the only property
+// required of it is NEVER REPEATING inside a week, and monotonic-with-a-step has that everywhere.
+//
+// NOBODY DECODES IT. It is not a timestamp, not an id, not a sequence number, and no receiver may
+// read it as any of those -- it is entropy that happens to be cheap here. A node's TLV walk
+// recognises the TYPE only so it can ignore the value without counting it UNKNOWN, which is the
+// difference between "a manager sent me something I do not implement" (worth a counter, worth a
+// diagnostic record) and "a manager told me this is a fresh attempt" (worth neither).
+//
+// NEVER ADDED AUTOMATICALLY. An originator that discriminated every frame would defeat every table
+// here: a flood would not terminate, because no relay could recognise its own copy coming back,
+// and a sleeping node would be handed four copies of one command. It is the operator saying "that
+// did not land, genuinely try again" -- so it is a flag an operator sets, and it belongs nowhere
+// near this table, which is behaving exactly as designed.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#define IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN 4u
+
+static uint32_t _iotdata_node_down_discriminator_last = 0u;
+
+/* Writes IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN bytes of hash-changer, big-endian, and returns how
+   many -- or 0 if there is no room, which a caller must treat as "send it undiscriminated" rather
+   than as a failure: a command that goes out as a repeat is still better than one that does not go
+   out at all. */
+static inline size_t iotdata_node_down_discriminator(uint8_t *const out, const size_t size, const uint32_t now_ms) {
+    if (out == NULL || size < (size_t)IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN)
+        return 0u;
+    uint32_t v = now_ms;
+    if (v <= _iotdata_node_down_discriminator_last) /* same millisecond, or the tick wrapped */
+        v = _iotdata_node_down_discriminator_last + 1u;
+    _iotdata_node_down_discriminator_last = v;
+    out[0] = (uint8_t)(v >> 24);
+    out[1] = (uint8_t)(v >> 16);
+    out[2] = (uint8_t)(v >> 8);
+    out[3] = (uint8_t)v;
+    return (size_t)IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
 // WHAT WE HAVE ALREADY ACTED ON
 //
 // A down frame addressed to US arrives once per PATH: every gateway that holds it sends it, and

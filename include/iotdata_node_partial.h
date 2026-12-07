@@ -137,8 +137,7 @@ static inline bool iotdata_node_partial_of(const iotdata_decoder_t *const dec, c
  *
  * TWO SPELLINGS BECAUSE THERE ARE TWO PLACES A PARTIAL IS BORN: a declaration takes the macro, and
  * a struct member somebody already has a pointer to takes the function. */
-#define IOTDATA_NODE_PARTIAL_INIT \
-    { 0 }
+#define IOTDATA_NODE_PARTIAL_INIT { 0 }
 
 static inline void iotdata_node_partial_init(iotdata_node_partial_t *const p) {
     if (p)

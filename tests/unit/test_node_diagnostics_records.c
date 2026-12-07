@@ -384,10 +384,18 @@ static void test_power_producer(void) {
     (void)pool;
 
     const iotdata_node_bb_power_board_t board = {
-        .present = true,          .chem = IOTDATA_NODE_BB_PW_CHEM_LIION, .cells = 1,
-        .min_mv = 3000,           .max_mv = 4200,                        .capacity_mah = 2600,
-        .ratio_x100 = 200,        .offset_mv = -12,                      .pct_low = 20,
-        .pct_critical = 10,       .supply_nominal_mv = 3300,             .measured = "gpio0/100nf",
+        .present = true,
+        .chem = IOTDATA_NODE_BB_PW_CHEM_LIION,
+        .cells = 1,
+        .min_mv = 3000,
+        .max_mv = 4200,
+        .capacity_mah = 2600,
+        .ratio_x100 = 200,
+        .offset_mv = -12,
+        .pct_low = 20,
+        .pct_critical = 10,
+        .supply_nominal_mv = 3300,
+        .measured = "gpio0/100nf",
         .supply_floor = "lvl7",
     };
 

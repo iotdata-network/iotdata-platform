@@ -135,8 +135,8 @@ int main(void) {
     uint8_t img[32];
     size_t at = 0;
     /* the record is a kvr entry now: [key][vlen][type][value], and the key is one byte */
-    img[at++] = 0x7Fu;                            /* a row id this build does not have */
-    img[at++] = 3u;                               /* vlen: the type byte and two of value */
+    img[at++] = 0x7Fu; /* a row id this build does not have */
+    img[at++] = 3u;    /* vlen: the type byte and two of value */
     img[at++] = IOTDATA_NODE_CONFIG_TYPE_U16;
     img[at++] = 0x00;
     img[at++] = 0x05;
@@ -214,7 +214,112 @@ int main(void) {
            WIDTH that disagrees with the row's type is refused rather than guessed at. */
         CHECK(iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_I8, rec + 8, 1, &v) && v.i == -5, "signed, sign-extended, read as the table says");
         CHECK(!iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_U16, rec + 2, 4, &v), "a u16 arriving in four bytes is not a u16, and is not guessed at");
-        CHECK(!iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_BLOB, rec + 2, 4, &v), "nor is a type with no width");
+        /* A BLOB HAS NO WIDTH AND THAT IS NOW THE POINT, not a reason to refuse it: its length is
+           its own, exactly as a string's is, so any length the record's vlen can state decodes.
+           This assertion read the other way until 2026-12-07 -- BLOB was defined and refused for
+           want of a caller, and the SETTINGS lift is the caller (I.17). */
+        CHECK(iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_BLOB, rec + 2, 4, &v) && v.s.len == 4 && (const uint8_t *)v.s.p == rec + 2, "a blob decodes at whatever length it arrived in, borrowing the frame's own bytes");
+        CHECK(iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_BLOB, rec + 2, 0, &v) && v.s.len == 0, "including empty, which is how a list says it has no rows");
+        CHECK(!iotdata_node_config_value_decode(IOTDATA_NODE_CONFIG_TYPE_BLOB, rec + 2, (size_t)IOTDATA_NODE_CONFIG_STRING_MAX + 1u, &v), "and above what a vlen can state, it is refused");
+        /* AND ITS TEXT FORM IS HEX, which round-trips and is honest -- where a nicer grammar is the
+           business of whichever row knows what the records mean. Reading is complete; WRITING from
+           text is not implemented yet, and says so rather than half-doing it. */
+        {
+            const iotdata_node_config_row_t blob_row = { .type = IOTDATA_NODE_CONFIG_TYPE_BLOB };
+            const iotdata_node_config_value_t bv = { .s = { (const char *)"\x03\x05\x37", 3u } };
+            char hb[16];
+            CHECK(strcmp(_iotdata_node_config_fmt(&blob_row, &bv, hb, sizeof(hb)), "030537") == 0, "a blob renders as hex");
+            CHECK(strcmp(_iotdata_node_config_fmt(&blob_row, &bv, hb, 5), "03..") == 0, "and a clamped one is MARKED, because a cut hex dump is a different value");
+            /* SETTING ONE FROM TEXT IS TESTED IN test_node_config_string.c, which is the suite that
+               has a real BLOB row -- and therefore a real arena, since the arena is sized by the
+               rows the build actually declares. This build has no sized rows at all, so there is
+               nowhere to decode into, and that is the correct answer rather than a limitation. */
+            iotdata_node_config_value_t pv;
+            CHECK(!_iotdata_node_config_parse_into(&blob_row, "030537", &pv, NULL), "with no transaction there is nowhere to decode into, and that is refused rather than mishandled");
+        }
+    }
+
+    /* --- THE WRITTEN SCOPE, which had no unit test and no caller until 2026-12-07 -------------
+       AND WHAT IT ACTUALLY MEANS IS NOT WHAT ITS NAME SUGGESTS, which is why writing this test was
+       worth more than the checks in it. `written` is CLEARED AT THE START OF EVERY `apply` and set
+       per record in that one frame, so the scope answers:
+
+           "which rows did the most recent OVER-THE-AIR write name?"
+
+       and NOT "which rows differ from their defaults", nor "which rows has anybody ever changed".
+       Three things follow, and each is asserted below:
+         - a LOCAL write (console, or C through update_begin/stage/commit) never appears here at all;
+         - the answer does not survive a reboot, being a plain static array;
+         - and the next write REPLACES it rather than adding to it.
+       WHICH IS WHY NOTHING CALLS IT (doc/node.md 1.5 noted the absence without the reason): the
+       only party the answer can inform is the manager that just sent the write, and that manager
+       already knows what it sent. See I.25 -- the scope an operator actually wants is "what has
+       been chosen here", which needs a flag in the IMAGE and is a decision, not a patch. */
+    printf("\nthe WRITTEN scope: the rows the last over-the-air write named\n");
+    {
+        uint8_t w[IOTDATA_NODE_CONFIG_IMAGE_MAX];
+        iotdata_node_config_defaults();
+
+        /* A LOCAL WRITE IS NOT IN IT, which is the first surprise and a real limitation: a row set
+           at the console is as written as any, and this scope cannot see it. */
+        iotdata_node_config_update_t wu;
+        iotdata_node_config_update_begin(&wu, false);
+        (void)iotdata_node_config_update_stage(&wu, IOTDATA_NODE_CFG_TX_PERIOD_S, &(iotdata_node_config_value_t){ .u = 120 });
+        bool rb = false;
+        CHECK(iotdata_node_config_update_commit(&wu, &ds, &rb), "a local write commits");
+        CHECK(iotdata_node_config_u16(TX_PERIOD_S) == 120, "and took");
+        CHECK(iotdata_node_config_encode_written(w, sizeof(w)) == 0, "and is NOT in the written scope: only an over-the-air apply records one");
+
+        /* AN OVER-THE-AIR WRITE IS. Hand-built, because that is the only path that records. */
+        uint8_t rec[8];
+        rec[0] = (uint8_t)IOTDATA_NODE_CFG_TX_PERIOD_S;
+        rec[1] = 2u;
+        rec[2] = 0u;
+        rec[3] = 90u; /* 90, big-endian in two bytes */
+        CHECK(iotdata_node_config_apply(rec, 4u, &ds, &rb), "an over-the-air write is accepted");
+        const int n = iotdata_node_config_encode_written(w, sizeof(w));
+        CHECK(n > 0, "and IS in the written scope");
+
+        /* IDENTIFIED BY DECODING, not by eyeballing w[0]: a record is [key][vlen][value] and an
+           assertion on the first byte passes for any encoding that starts with the same number. */
+        uint16_t id = 0;
+        int idx = -1;
+        iotdata_node_config_value_t v;
+        const size_t used = iotdata_node_config_record_read(w, (size_t)n, &id, &idx, &v);
+        CHECK(used > 0 && id == (uint16_t)IOTDATA_NODE_CFG_TX_PERIOD_S, "naming the row the write named");
+        CHECK(v.u == 90, "and carrying what it now holds");
+        /* AND THE ANSWER IS THAT ROW ALONE. This is the assertion that fails if the scope silently
+           degrades into `all`, which is the only way it can break with nothing looking wrong. */
+        CHECK(used == (size_t)n, "and it alone: a scope that returns everything is not a scope");
+
+        /* THE NEXT WRITE REPLACES THE ANSWER, it does not accumulate -- so the scope is a record of
+           one event and never a history. A write naming a DIFFERENT row must leave the first out. */
+        rec[0] = (uint8_t)IOTDATA_NODE_CFG_LORA_CHANNEL;
+        rec[1] = 1u;
+        rec[2] = 20u;
+        CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "a second write, naming another row");
+        const int n2 = iotdata_node_config_encode_written(w, sizeof(w));
+        uint16_t id2 = 0;
+        int idx2 = -1;
+        const size_t used2 = iotdata_node_config_record_read(w, (size_t)n2, &id2, &idx2, &v);
+        CHECK(used2 > 0 && id2 == (uint16_t)IOTDATA_NODE_CFG_LORA_CHANNEL, "the answer is the SECOND write's row");
+        CHECK(used2 == (size_t)n2, "and only it: the previous write is gone, because this is one event and not a history");
+
+        /* AN UNKNOWN ID IS NOT RECORDED, which matters because `apply` skips it rather than failing:
+           a row this build does not have must not appear in an answer about this build's rows. */
+        rec[0] = 0x7Fu; /* nothing has this */
+        rec[1] = 1u;
+        rec[2] = 1u;
+        CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "a write naming only an unknown row is accepted (it is skipped, not fatal)");
+        CHECK(iotdata_node_config_encode_written(w, sizeof(w)) == 0, "and records NOTHING: an id this build lacks is not one of its written rows");
+
+        /* AND IT NEVER OVERRUNS: a buffer too small for the record yields nothing rather than half
+           of one, because half a record is indistinguishable from a whole one to a reader. */
+        rec[0] = (uint8_t)IOTDATA_NODE_CFG_LORA_CHANNEL;
+        rec[1] = 1u;
+        rec[2] = 21u;
+        CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "one more write, to have something to encode");
+        CHECK(iotdata_node_config_encode_written(w, 2) == 0, "a buffer that cannot hold the record yields nothing, not a fragment");
     }
 
     datastore_close(&ds);

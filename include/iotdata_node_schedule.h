@@ -133,8 +133,8 @@ static inline const iotdata_node_settings_t *_iotdata_node_sched_settings(const 
 /* THE DIAGNOSTICS SEAM -- no-opped here, defined by iotdata_node_diagnostics_node.h when an app
    includes that BEFORE this header. See it for why this is a macro and not a function pointer. */
 #ifndef IOTDATA_NODE_DIAG_SCHEDULE
-#define IOTDATA_NODE_DIAG_SCHEDULE(...)  ((void)0)
-#define _IOTDATA_NODE_DIAG_DEFAULTED 1
+#define IOTDATA_NODE_DIAG_SCHEDULE(...) ((void)0)
+#define _IOTDATA_NODE_DIAG_DEFAULTED    1
 #endif
 
 /* WHOSE EMITTER. See iotdata_node_schedule_report_fn.

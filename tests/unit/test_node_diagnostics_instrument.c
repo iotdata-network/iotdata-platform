@@ -583,7 +583,8 @@ static void test_dump_cannot_outrun_itself(void) {
     blackbox_status_t after = { 0 };
     (void)blackbox_status(iotdata_node_diagnostics_handle(), &after);
     printf("     %u records in, %d frames out, %u records left in the store\n", (unsigned)before.count, frames, (unsigned)after.count);
-    CHECK(frames < ceiling, "THE DUMP ENDS. If this fails, one request produces frames for ever: every page records its own BUILD and TRANSMIT into the store it is reading, and a page that carries fewer records than sending it costs never catches up");
+    CHECK(frames < ceiling,
+          "THE DUMP ENDS. If this fails, one request produces frames for ever: every page records its own BUILD and TRANSMIT into the store it is reading, and a page that carries fewer records than sending it costs never catches up");
     CHECK(!part.more, "and it ends by running out of records, not by hitting the test's ceiling");
     CHECK(frames > 1, "having actually paged -- 40 records do not fit one frame");
 

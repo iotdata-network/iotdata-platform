@@ -31,7 +31,8 @@
 //     #include "iotdata_node_config.h"            // expand
 //     #include "iotdata_node_config_cart.h"       // and now iotdata_node_config_cart_apply()
 //
-// 0x0D0-0x0DF, and never reused.
+// 0x58-0x5F, and never reused. (Said 0x0D0-0x0DF until 2026-12-07 and never did: the eight
+// IOTDATA_NODE_CFGID_CART_* below are 0x58..0x5F, which is what a manager has always had to address.)
 //
 // UNITS ARE IN THE NAME, and they differ on purpose: the two schedule numbers are MINUTES because
 // nobody reasons about a maintenance interval in seconds, and the three window numbers are SECONDS

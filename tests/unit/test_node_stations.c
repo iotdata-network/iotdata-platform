@@ -83,7 +83,8 @@ static void test_kind(void) {
     CHECK(strcmp(station_kind_name((station_kind_t)42), "?") == 0, "as is a kind this table was never taught, which is why ? must not also mean a missing case");
     /* FOUR WIDTHS THE SAME, because these line up in a column in `node stat` and in a dump: the
        three real ones are four characters and must stay so. */
-    CHECK(strlen(station_kind_name(STATION_KIND_GATEWAY)) == 4 && strlen(station_kind_name(STATION_KIND_RELAY)) == 4 && strlen(station_kind_name(STATION_KIND_SENSOR)) == 4, "every named kind is four characters wide, which is what makes a table a table");
+    CHECK(strlen(station_kind_name(STATION_KIND_GATEWAY)) == 4 && strlen(station_kind_name(STATION_KIND_RELAY)) == 4 && strlen(station_kind_name(STATION_KIND_SENSOR)) == 4,
+          "every named kind is four characters wide, which is what makes a table a table");
 }
 
 static void test_full_table_evicts_oldest(void) {

@@ -49,12 +49,12 @@ static int fails = 0;
    `rec` first; the receiving node reads the key against its own table to know the width. */
 static size_t rec_u8(uint8_t *const b, const uint8_t id, const uint8_t v) {
     b[0] = id;
-    b[1] = 1u; /* one byte of value */
+    b[1] = 1u;
     b[2] = v;
     return 3u;
 }
 
-static bool set_one(datastore_t *const ds, const uint16_t id, const uint64_t u) {
+static bool set_one(datastore_t *const ds, const uint32_t id, const uint64_t u) { /* uint32_t: a row id is an ADDRESS, even where a block has not taken one yet */
     iotdata_node_config_update_t up;
     iotdata_node_config_update_begin(&up, false);
     (void)iotdata_node_config_update_stage(&up, id, &(iotdata_node_config_value_t){ .u = u });
@@ -88,10 +88,20 @@ int main(void) {
     CHECK(IOTDATA_NODE_CFG_MESH_ACK_DIRECT == 0x29 && IOTDATA_NODE_CFG_MESH_ACK_DIRECT_SLOT == 0x2A, "the direct ack with it, being a gateway's");
     CHECK(IOTDATA_NODE_CFG_MESH_ACK_MAX_RETRIES == 0x2B, "then the relay ack block, last of the four");
     CHECK(IOTDATA_NODE_CFG_MESH_ACK_PARK_MS == 0x33, "and mesh ends at 0x33, 28 rows from 0x18");
-    /* THE WHOLE POINT OF THE REPACK, in one line: every offered row is in the lower half, so a
-       device's own rows at 0x80 and up cannot land on one. */
-    for (int r = 0; r < (int)IOTDATA_NODE_CFG_COUNT; r++)
-        CHECK(iotdata_node_config_table[r].id < IOTDATA_NODE_CONFIG_ID_PROPRIETARY, "an offered block row stays out of the device's half");
+    /* THE POINT OF THE REPACK, AND NOW OF THE ADDRESSING, in one loop. The repack put every offered
+       row in the lower half so a device's own rows at 0x80 and up could not land on one. Addressing
+       makes that guarantee STRONGER rather than replacing it: a platform row carries a class, an
+       application row carries none, and a key only has to be unique within whichever of those two
+       spaces it is in. So every row is one or the other, and an un-addressed row still has to stay
+       out of the device's half -- which is what keeps the un-converted blocks safe while they wait. */
+    for (int r = 0; r < (int)IOTDATA_NODE_CFG_COUNT; r++) {
+        const uint32_t id = iotdata_node_config_table[r].id;
+        if (iotdata_node_config_addr_is_platform(id))
+            CHECK(iotdata_node_config_addr_class(id) >= 0x40u && iotdata_node_config_addr_class(id) <= 0x7Fu && iotdata_node_config_addr_form(id) != IOTDATA_NODE_SETTINGS_FORM_CLASS,
+                  "an addressed row names a platform class and a real form");
+        else
+            CHECK(id < IOTDATA_NODE_CONFIG_ID_PROPRIETARY, "and an un-addressed offered row stays out of the device's half");
+    }
 
     printf("\ndefaults are the values the code used as #defines\n");
     iotdata_node_config_defaults();

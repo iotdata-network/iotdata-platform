@@ -224,8 +224,7 @@ static void power_describe(const bool battery_present) {
 static void power_sample(const battery_reading_t *const r, const float *const ambient_c, const uint32_t cycles, const int16_t was_mv, const uint8_t now_pct) {
     const iotdata_node_bb_power_board_t b = iapp_power_board(true, NULL, 0, NULL, 0);
     const int8_t degc = ambient_c ? (int8_t)lrintf(*ambient_c) : 0;
-    iotdata_node_diagnostics_power_reading(&b, r->voltage_mv, now_pct, r->charging, ambient_c ? &degc : NULL, cycles,
-                                           (was_mv > 0) ? battery_percent_of(was_mv, battery_profile(), false, false) : (uint8_t)IOTDATA_NODE_BB_PW_NO_PCT);
+    iotdata_node_diagnostics_power_reading(&b, r->voltage_mv, now_pct, r->charging, ambient_c ? &degc : NULL, cycles, (was_mv > 0) ? battery_percent_of(was_mv, battery_profile(), false, false) : (uint8_t)IOTDATA_NODE_BB_PW_NO_PCT);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -287,6 +286,38 @@ static iotdata_node_control_result_t _iapp_node_control(__attribute__((unused)) 
 static const uint8_t _iapp_control_actions[] = { IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS IOTDATA_NODE_CONTENT_CONTROL_ACTION_PAIRS };
 #define IAPP_CONTROL_ACTIONS_COUNT ((uint8_t)(sizeof(_iapp_control_actions) / 2u))
 
+/* -------------------------------------------------------------------------------------------------
+ * THE APPLICATION'S CONTROL KEYS, AND WHY THEY ARRIVE BY TWO DIFFERENT ROUTES.
+ *
+ * The HANDLER comes through the descriptor, like every other app hook: the trampoline below reads
+ * `app_spec` at CALL time, by which point the app's own definition exists.
+ *
+ * The INVENTORY cannot. `iapp_running_t::node_config` is a `const` member written by a static
+ * initialiser, and `control_app_keys` is a POINTER inside it -- so its value has to be known where
+ * that initialiser is written, which is here, long before the app's descriptor is defined at the
+ * bottom of the file. The same constraint APP_CONFIG_ENTRIES already solves the same way: the app
+ * defines a macro BEFORE including this template, and the template expands it.
+ *
+ * SO AN APP WITH COMMANDS SAYS SO TWICE -- the keys as a macro, the handler in the descriptor --
+ * and `make check` in the control tool is what keeps a vocabulary from drifting from a dispatch
+ * branch. An app with neither says nothing and gets NULL/0, which iotdata_node_control_encode
+ * reads as "this application implements none", and that is a complete and correct answer: it is
+ * what every node built on this template reported before 2026-12-07.
+ * ------------------------------------------------------------------------------------------------- */
+
+#ifdef APP_CONTROL_APP_KEYS
+static const uint8_t _iapp_control_app_keys[] = { APP_CONTROL_APP_KEYS };
+#define IAPP_CONTROL_APP_KEYS_PTR   _iapp_control_app_keys
+#define IAPP_CONTROL_APP_KEYS_COUNT ((uint8_t)(sizeof(_iapp_control_app_keys) / sizeof(_iapp_control_app_keys[0])))
+#else
+#define IAPP_CONTROL_APP_KEYS_PTR   NULL
+#define IAPP_CONTROL_APP_KEYS_COUNT 0u
+#endif
+
+/* DECLARED HERE, DEFINED BELOW. The const cfg initialiser a few lines down needs this symbol, and
+   the body needs `app_spec`, `app_state` and `_iapp_operating`, none of which exist yet. */
+static iotdata_node_control_result_t _iapp_control_app(const uint16_t station, const uint8_t key, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms, const char **const reason);
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // APP STATE
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -337,6 +368,9 @@ static iapp_running_t _iapp_running = {
         .status_content = _iapp_node_content_status,
         .control_actions = _iapp_control_actions,
         .control_actions_count = IAPP_CONTROL_ACTIONS_COUNT,
+        .control_app = _iapp_control_app,
+        .control_app_keys = IAPP_CONTROL_APP_KEYS_PTR,
+        .control_app_keys_count = IAPP_CONTROL_APP_KEYS_COUNT,
         .diag = IOTDATA_NODE_DIAGNOSTICS_PULL,
         .receive_every_s = IOTDATA_NODE_RECEIVE_EVERY_S,
         .receive_window_s = IOTDATA_NODE_RECEIVE_WINDOW_S,
@@ -389,6 +423,31 @@ typedef iapp_event_t (*app_func_exec_packet_t)(app_state_t *const as, iotdata_no
 typedef iapp_event_t (*app_func_exec_final_t)(app_state_t *const as, iotdata_node_t *const node, const uint32_t start_ms);
 typedef void (*app_func_fail_t)(app_state_t *const as, iotdata_node_t *const node);
 
+/* THE APPLICATION'S OWN CONTROL COMMANDS -- the CONTROL TLV, which is the application's entire to
+   allocate in since the platform's verbs moved to REQUEST (2026-12-06). 256 keys, no range rule and
+   no action byte: the KEY is the command and the value is whatever that command takes.
+ *
+ * `station` IS NOT PASSED ON, unlike the platform's own control hook: an application command is
+ * addressed to this node and a handler that varied by station would be answering for somebody
+ * else. The node's own station is available from `node` if a handler ever wants it. */
+typedef iotdata_node_control_result_t (*app_func_control_app_t)(app_state_t *const as, iotdata_node_t *const node, const uint8_t key, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms, const char **const reason);
+
+/* AN EXTRA PACKET ROUND, AFTER THE RECEIVE WINDOW AND BEFORE THE RADIO GOES DOWN. Optional: NULL
+   means this app has nothing that a downlink can ask it to send right now.
+ *
+ * WHY IT HAS TO BE A SECOND ROUND AT ALL, which is the whole reason this hook exists: the cycle
+ * builds and transmits its packet BEFORE it opens the window (see the loop below), because the
+ * window is what costs power and a reading should not wait on it. So a command asking for a reading
+ * NOW arrives strictly after this cycle's reading has already gone. Honouring it means building
+ * another packet -- and doing so while the radio is still started, which is why this is called
+ * here rather than left to the next cycle.
+ *
+ * THE PENDING STATE IS THE APP'S, not the template's. The template does not know what a trigger
+ * means or what it carries -- only that one may have arrived -- so the hook is asked every window
+ * and returns false when there is nothing to do. That is the same shape as `reboot`, which
+ * iotdata_node_on_frame sets inside the window for the cycle to act on after it closes. */
+typedef bool (*app_func_exec_trigger_t)(app_state_t *const as, iotdata_node_t *const node, uint8_t *const buf, const size_t len, size_t *const out);
+
 typedef struct {
     const char *name;
     uint8_t variant;
@@ -404,11 +463,23 @@ typedef struct {
     app_func_init_final_t func_init_final;
     app_func_sleep_t func_sleep;
     app_func_exec_packet_t func_exec_packet;
+    /* ASKED AFTER EVERY RECEIVE WINDOW, so a command heard in one can put a packet on the air
+       before the radio stops. NULL for an app with no such command. */
+    app_func_exec_trigger_t func_exec_trigger;
+    app_func_control_app_t func_control_app;
     app_func_exec_final_t func_exec_final;
     app_func_fail_t func_fail;
 } app_descr_t;
 
 extern const app_descr_t *app_spec;
+
+/* THE APPLICATION'S CONTROL HANDLER, reached at CALL time through the descriptor -- which is what
+   lets an app define it after this template is included. A node whose app has none answers UNKNOWN,
+   which is what the node layer counts and reports, and is the correct answer: the key belongs to an
+   application that is not this one. */
+static iotdata_node_control_result_t _iapp_control_app(__attribute__((unused)) const uint16_t station, const uint8_t key, const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms, const char **const reason) {
+    return (app_spec != NULL && app_spec->func_control_app != NULL) ? app_spec->func_control_app(&app_state, &_iapp_operating.node, key, val, vlen, now_ms, reason) : IOTDATA_NODE_CONTROL_RESULT_UNKNOWN;
+}
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -994,8 +1065,31 @@ static bool iapp_exec(iapp_state_t *const as) {
             }
             if (announce)
                 iapp_startup_reports(as, lora_started); /* after the data packet, before listening */
-            if (lora_started && receive)
+            if (lora_started && receive) {
                 iapp_node_receive(as);
+                /* A COMMAND HEARD IN THAT WINDOW MAY WANT A PACKET NOW, and this is the only place
+                   it can have one: the cycle's own reading went out above, BEFORE the window, and
+                   the radio stops two lines below. The app owns what a trigger means and whether
+                   one is pending; the template only asks. */
+                if (ad->func_exec_trigger != NULL) {
+                    size_t triggered = 0;
+                    if (ad->func_exec_trigger(&app_state, node, as->running->packet_buffer, sizeof(as->running->packet_buffer), &triggered) && triggered > 0) {
+                        if (lora_write_complete(as->running->packet_buffer, triggered, /*wait_complete=*/true) == ESP_OK) {
+                            ESP_LOGI(__tag_iapp, "packet: transmit success on request (%zu bytes)", triggered);
+                            iotdata_node_sequence_used(&as->operating->node);
+                            as->operating->tx_count++;
+                        } else {
+                            /* COUNTED AS AN ERROR LIKE ANY OTHER TRANSMIT, and recorded, because an
+                               operator who asked for a reading and got nothing needs the node's own
+                               account of why -- this is the one transmit on the node that somebody
+                               is waiting for. */
+                            ESP_LOGE(__tag_iapp, "packet: transmit failed on request (%zu bytes)", triggered);
+                            as->operating->tx_errors++;
+                            iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_ERROR, iotdata_node_diagnostics_reason(as->operating->tx_errors));
+                        }
+                    }
+                }
+            }
             if (lora_started)
                 lora_stop();
         }

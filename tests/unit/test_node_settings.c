@@ -742,6 +742,88 @@ static void test_persistence(void) {
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* THE STATION ACROSS A VERSION BUMP, which is the one thing in this block that a firmware upgrade
+   may not cost. Everything else here is re-derivable in seconds over the air; the station is this
+   node's ADDRESS, so losing it means the channel an operator would use to restore it is the thing
+   that broke. That is a visit, and this test is what stops the next layout change from booking one.
+   The mechanism it exercises is iotdata_node_state's upgrade function (tested on its own terms in
+   test_node_state.c); here it is driven through the REAL attach path, with the real tag, the real
+   version and the real struct, because that is the arrangement that ships. */
+static void test_station_survives_a_version_bump(void) {
+    printf("\na version bump of the settings block costs the schedule, never the station\n");
+
+    /* An older build's block: a different size, a different everything -- EXCEPT that the station is
+       the first two bytes, which is the whole of what this mechanism assumes and what the static
+       assertion at the top of iotdata_node_settings.h is there to keep true. The filler is 0xAA so
+       that an upgrade which wrongly took the whole block cannot pass by looking like zeroes. */
+    typedef struct {
+        uint16_t station;
+        uint8_t whatever[48];
+    } settings_older_t;
+    const uint16_t OLDER = (uint16_t)(IOTDATA_NODE_SETTINGS_STATE_VERSION - 1u);
+
+    datastore_t ds;
+    assert(datastore_open(&ds, "/tmp/iotdata-node-settings-test"));
+
+    /* A node commissioned as 0x537 by a build whose settings block was a different shape. */
+    (void)datastore_erase(&ds, "state");
+    settings_older_t older;
+    memset(&older, 0xAA, sizeof(older));
+    older.station = STATION;
+    static iotdata_node_state_t was;
+    iotdata_node_state_init(&was, &ds, "state");
+    CHECK(iotdata_node_state_insert(&was, IOTDATA_NODE_SETTINGS_STATE_TAG, OLDER, &older, sizeof(older), NULL), "an older settings block, under the same tag");
+    (void)iotdata_node_state_load(&was);
+    older.station = STATION;
+    memset(older.whatever, 0xAA, sizeof(older.whatever));
+    CHECK(iotdata_node_state_flush(&was), "written by the build that commissioned it");
+
+    /* ...and now this build, whose block has moved. */
+    static iotdata_node_settings_t upgraded;
+    iotdata_node_settings_defaults(&upgraded, 0x001u); /* a station nobody assigned: the default */
+    static iotdata_node_state_t now;
+    iotdata_node_state_init(&now, &ds, "state");
+    CHECK(iotdata_node_settings_attach(&upgraded, &now), "the new block attaches");
+    CHECK(iotdata_node_state_load(&now), "and the load reports that something came back");
+    CHECK(iotdata_node_settings_station(&upgraded) == STATION, "THE STATION SURVIVED -- the node still answers to the identity it was commissioned with");
+    CHECK(now.stat_upgraded == 1u && now.stat_restored == 0u, "as an upgrade and not as a restore: the bytes were not reinterpreted, one field was carried");
+    CHECK(now.dirty, "and the image is due a rewrite in this build's shape");
+    /* AND NOTHING ELSE CAME ACROSS, which is the half that a passing station would hide: the filler
+       was 0xAA, so a schedule or a filter row carrying any of it would be plainly visible here. */
+    CHECK(iotdata_node_settings_filter_count(&upgraded) == 0u, "the filter policy defaulted rather than being read out of a layout that no longer exists");
+    CHECK(iotdata_node_settings_rule_count(&upgraded, IOTDATA_NODE_TLV_STATUS) == iotdata_node_settings_rule_count(&_iotdata_node_settings_default, IOTDATA_NODE_TLV_STATUS),
+          "and so did the reporting schedule -- re-derivable, so not worth guessing at");
+
+    /* A STATION THAT COULD NEVER HAVE BEEN ASSIGNED IS NOT TAKEN. These are bytes off a flash part
+       read through an assumption about a build that is gone; a node wearing somebody else's name is
+       worse off than a node that needs re-commissioning, because it would answer to it. */
+    const uint16_t implausible[] = { 0u, (uint16_t)(IOTDATA_STATION_ASSIGNABLE_MAX + 1u) };
+    for (size_t i = 0; i < sizeof(implausible) / sizeof(implausible[0]); i++) {
+        (void)datastore_erase(&ds, "state");
+        memset(&older, 0xAA, sizeof(older));
+        older.station = implausible[i];
+        static iotdata_node_state_t bad;
+        iotdata_node_state_init(&bad, &ds, "state");
+        (void)iotdata_node_state_insert(&bad, IOTDATA_NODE_SETTINGS_STATE_TAG, OLDER, &older, sizeof(older), NULL);
+        (void)iotdata_node_state_load(&bad);
+        older.station = implausible[i];
+        CHECK(iotdata_node_state_flush(&bad), "an older block holding a station no installer could have set");
+
+        static iotdata_node_settings_t refused;
+        iotdata_node_settings_defaults(&refused, 0x001u);
+        static iotdata_node_state_t after;
+        iotdata_node_state_init(&after, &ds, "state");
+        (void)iotdata_node_settings_attach(&refused, &after);
+        (void)iotdata_node_state_load(&after);
+        CHECK(iotdata_node_settings_station(&refused) == 0x001u, "it is not taken: the default stands and the node says it needs commissioning");
+        CHECK(after.stat_upgraded == 0u && after.stat_defaulted == 1u, "and it is counted as a defaulted block, not as a successful upgrade");
+    }
+
+    datastore_close(&ds);
+}
+
+/* ------------------------------------------------------------------------------------------- */
+
 static void test_boundaries(void) {
     printf("\nthe limits of the little string helpers everything above is built out of\n");
 
@@ -907,6 +989,7 @@ int main(void) {
     test_keys();
     test_filter_policy();
     test_persistence();
+    test_station_survives_a_version_bump();
     test_boundaries();
     /* LAST OF THE BEHAVIOURAL GROUPS, and deliberately: pinning is file-static with no unpin, so a
        group that pins leaves it pinned for every group after it in this binary. The group's own

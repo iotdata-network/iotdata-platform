@@ -197,6 +197,162 @@ static void test_version_change(void) {
     datastore_close(&ds);
 }
 
+/* THE ALTERNATIVE TO DEFAULTING, and the reason it exists: defaulting is correct when everything in
+   a block can be re-derived and catastrophic when one field in it is a node's ADDRESS. So a block
+   may register a function that carries the few fields worth carrying out of an older version.
+   Every branch of the policy is a way to lose something, so every branch is here. */
+
+#define TAG_U 0x55555555UL
+
+typedef struct {
+    uint16_t address; /* PINNED at offset 0: the whole mechanism rests on this and nothing else */
+    uint32_t counter;
+} block_old_t; /* version 1 */
+typedef struct {
+    uint16_t address;
+    uint32_t counter;
+    uint8_t grew[6]; /* version 2 is a different SIZE as well as a different version */
+} block_new_t;
+
+static int g_calls;
+static uint16_t g_saw_version, g_saw_size;
+
+static bool upgrade_address(void *const data, const uint16_t size, const void *const old, const uint16_t old_size, const uint16_t old_version) {
+    g_calls++;
+    g_saw_version = old_version;
+    g_saw_size = old_size;
+    if (data == NULL || old == NULL || size < sizeof(block_new_t) || old_size < sizeof(uint16_t))
+        return false;
+    uint16_t address = 0;
+    memcpy(&address, old, sizeof(address));
+    if (address == 0u)
+        return false; /* nothing here worth taking: the block stands at its defaults */
+    ((block_new_t *)data)->address = address;
+    return true;
+}
+
+static void write_old_block(datastore_t *const ds, const uint16_t address, const uint16_t version) {
+    block_old_t old = { .address = address, .counter = 4242u };
+    iotdata_node_state_t s;
+    iotdata_node_state_init(&s, ds, "state");
+    CHECK(iotdata_node_state_insert(&s, TAG_U, version, &old, sizeof(old), NULL), "insert the old block");
+    (void)iotdata_node_state_load(&s);
+    old.address = address;
+    old.counter = 4242u;
+    CHECK(iotdata_node_state_flush(&s), "written by the older firmware");
+}
+
+static void test_version_upgrade(void) {
+    printf("\nan older version with an upgrade function: the one field that cannot be re-derived comes across\n");
+    datastore_t ds;
+    store_reset(&ds);
+    (void)datastore_erase(&ds, "state");
+
+    static const block_new_t NEW_DEFAULTS = { .address = 0x001u, .counter = 0u, .grew = { 0 } };
+    const uint16_t OLD_V = (uint16_t)1u, NEW_V = (uint16_t)2u;
+
+    /* (1) OLDER, AND THE FUNCTION IS CALLED. */
+    write_old_block(&ds, 0x537u, OLD_V);
+    g_calls = 0;
+    block_new_t a = { 0 };
+    iotdata_node_state_t s;
+    iotdata_node_state_init(&s, &ds, "state");
+    CHECK(iotdata_node_state_insert_upgrade(&s, TAG_U, NEW_V, &a, sizeof(a), &NEW_DEFAULTS, upgrade_address), "insert with an upgrade path");
+    CHECK(iotdata_node_state_load(&s), "load reports that something came back");
+    CHECK(g_calls == 1, "the upgrade function ran exactly once");
+    CHECK(g_saw_version == OLD_V && g_saw_size == (uint16_t)sizeof(block_old_t), "and was told which version and how many bytes it was reading");
+    CHECK(a.address == 0x537u, "THE FIELD CAME ACROSS -- which is the only reason any of this exists");
+    CHECK(a.counter == 0u && a.grew[0] == 0u, "and everything else took this build's defaults, not the old block's bytes");
+    CHECK(s.block[0].upgraded && !s.block[0].restored, "the block is UPGRADED, which is not the same claim as RESTORED");
+    CHECK(s.stat_upgraded == 1u && s.stat_restored == 0u && s.stat_defaulted == 0u, "and the counters say exactly that -- an upgraded block is not also a defaulted one");
+    CHECK(s.dirty, "the store is dirty: the image still holds the old record and the tick must replace it");
+
+    /* (2) IDEMPOTENT, because it runs again on every boot until that rewrite happens. */
+    g_calls = 0;
+    block_new_t b = { 0 };
+    iotdata_node_state_t s2;
+    iotdata_node_state_init(&s2, &ds, "state");
+    (void)iotdata_node_state_insert_upgrade(&s2, TAG_U, NEW_V, &b, sizeof(b), &NEW_DEFAULTS, upgrade_address);
+    (void)iotdata_node_state_load(&s2);
+    CHECK(g_calls == 1 && b.address == 0x537u, "a second boot before the rewrite upgrades again, to the same value");
+
+    /* (3) AND ONCE REWRITTEN IT IS AN ORDINARY RESTORE, with the upgrade path untouched. */
+    CHECK(iotdata_node_state_flush(&s2), "the tick rewrites the image in this build's shape");
+    g_calls = 0;
+    block_new_t c = { 0 };
+    iotdata_node_state_t s3;
+    iotdata_node_state_init(&s3, &ds, "state");
+    (void)iotdata_node_state_insert_upgrade(&s3, TAG_U, NEW_V, &c, sizeof(c), &NEW_DEFAULTS, upgrade_address);
+    CHECK(iotdata_node_state_load(&s3), "and the next boot restores");
+    CHECK(g_calls == 0, "without calling the upgrade function at all");
+    CHECK(c.address == 0x537u && s3.stat_restored == 1u && s3.stat_upgraded == 0u, "a plain restore, counted as one");
+}
+
+static void test_version_upgrade_refusals(void) {
+    printf("\nand the three cases an upgrade function must NOT be trusted with\n");
+    datastore_t ds;
+    store_reset(&ds);
+
+    static const block_new_t NEW_DEFAULTS = { .address = 0x001u, .counter = 0u, .grew = { 0 } };
+
+    /* (1) THE FUNCTION ITSELF SAYS NO. Bytes off a flash part, read through an assumption about a
+       build that is no longer here: an address of zero was never commissioned, so there is nothing
+       to carry and the default must stand. A refusal is not a failure -- but it is not an upgrade
+       either, and the counters must not claim one. */
+    (void)datastore_erase(&ds, "state");
+    write_old_block(&ds, 0u, 1u);
+    g_calls = 0;
+    block_new_t a = { 0 };
+    iotdata_node_state_t s;
+    iotdata_node_state_init(&s, &ds, "state");
+    (void)iotdata_node_state_insert_upgrade(&s, TAG_U, 2u, &a, sizeof(a), &NEW_DEFAULTS, upgrade_address);
+    CHECK(!iotdata_node_state_load(&s), "nothing came back");
+    CHECK(g_calls == 1, "the function was asked");
+    CHECK(a.address == 0x001u, "and declined, so the block stands at its defaults");
+    CHECK(s.stat_upgraded == 0u && s.stat_defaulted == 1u, "counted as defaulted and not as upgraded");
+    CHECK(!s.dirty, "and nothing to rewrite");
+
+    /* (2) A NEWER STORED VERSION IS NEVER OFFERED. Those bytes were written by a build this one
+       knows nothing about, so there is no layout to read them through -- a downgrade defaults,
+       exactly as it did before any of this existed. */
+    (void)datastore_erase(&ds, "state");
+    write_old_block(&ds, 0x537u, 9u);
+    g_calls = 0;
+    block_new_t b = { 0 };
+    iotdata_node_state_t s2;
+    iotdata_node_state_init(&s2, &ds, "state");
+    (void)iotdata_node_state_insert_upgrade(&s2, TAG_U, 2u, &b, sizeof(b), &NEW_DEFAULTS, upgrade_address);
+    (void)iotdata_node_state_load(&s2);
+    CHECK(g_calls == 0, "a NEWER stored version is not offered to the upgrade function");
+    CHECK(b.address == 0x001u && s2.stat_defaulted == 1u, "it defaults, as a downgrade always did");
+
+    /* (3) AN EQUAL VERSION WITH A DIFFERENT SIZE IS A BUILD MISTAKE, not a migration. The version
+       says the meaning did not change, so the size says somebody moved the struct and forgot to
+       bump -- and reading that through either layout is a guess. */
+    (void)datastore_erase(&ds, "state");
+    write_old_block(&ds, 0x537u, 2u); /* same version as the new block, but block_old_t's size */
+    g_calls = 0;
+    block_new_t c = { 0 };
+    iotdata_node_state_t s3;
+    iotdata_node_state_init(&s3, &ds, "state");
+    (void)iotdata_node_state_insert_upgrade(&s3, TAG_U, 2u, &c, sizeof(c), &NEW_DEFAULTS, upgrade_address);
+    (void)iotdata_node_state_load(&s3);
+    CHECK(g_calls == 0, "same version, different size: not offered either");
+    CHECK(c.address == 0x001u && s3.stat_defaulted == 1u, "and defaulted");
+
+    /* (4) AND A BLOCK WITH NO UPGRADE PATH IS UNCHANGED BY ANY OF IT, which is what keeps every
+       other block in the tree behaving as it did. */
+    (void)datastore_erase(&ds, "state");
+    write_old_block(&ds, 0x537u, 1u);
+    block_new_t d = { 0 };
+    iotdata_node_state_t s4;
+    iotdata_node_state_init(&s4, &ds, "state");
+    (void)iotdata_node_state_insert(&s4, TAG_U, 2u, &d, sizeof(d), &NEW_DEFAULTS);
+    CHECK(!iotdata_node_state_load(&s4), "no upgrade function, no upgrade");
+    CHECK(d.address == 0x001u && s4.stat_defaulted == 1u && s4.stat_upgraded == 0u, "the old behaviour, unchanged");
+    datastore_close(&ds);
+}
+
 static void test_tick_gating(void) {
     printf("\ntick: write-behind is gated, write-through is not\n");
     datastore_t ds;
@@ -350,6 +506,8 @@ int main(void) {
     test_round_trip();
     test_registration_changes();
     test_version_change();
+    test_version_upgrade();
+    test_version_upgrade_refusals();
     test_tick_gating();
     test_persistence_detection();
     test_boundaries();

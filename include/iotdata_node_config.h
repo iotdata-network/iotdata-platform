@@ -153,7 +153,6 @@
  * parse and mean something else.
  */
 
-
 static inline uint8_t iotdata_node_config_type_size(const uint8_t type) {
     switch (type) {
     case IOTDATA_NODE_CONFIG_TYPE_BOOL:
@@ -179,6 +178,25 @@ static inline bool iotdata_node_config_type_is_signed(const uint8_t type) {
     return type == IOTDATA_NODE_CONFIG_TYPE_I8 || type == IOTDATA_NODE_CONFIG_TYPE_I16 || type == IOTDATA_NODE_CONFIG_TYPE_I32 || type == IOTDATA_NODE_CONFIG_TYPE_I64;
 }
 
+/* IS THIS TYPE'S VALUE ITS OWN LENGTH? -- a STRING or a BLOB, which share every storage path in this
+   file and differ only in whether the bytes are TEXT.
+ *
+ * BLOB was defined and refused until 2026-12-07, with the note *"the same storage question with no
+ * caller to answer it."* The caller arrived: the SETTINGS lift (I.17) needs `report` and `filter` as
+ * ordinary rows, and both are lists of fixed-size records rather than scalars. And the storage
+ * question turned out to be already answered -- a BLOB is a STRING whose bytes nobody promised were
+ * printable, so it takes the same fixed slot, the same length-as-bounds rule, the same borrow at
+ * decode and copy at commit. Asking the question as a named predicate keeps the two in step: the
+ * sites below are about STORAGE and must treat them alike, and the two that are about TEXT
+ * (_fmt and _parse) still name STRING, which is how a reader can tell which kind of site it is in.
+ *
+ * SO A BLOB'S DEFAULT IS EMPTY, always. A default would otherwise need a length beside it, since
+ * strlen() cannot measure bytes that may contain a zero -- and an empty list is the right default
+ * for every caller there is: no filter rows, no report rules. The `df` column of a BLOB row is
+ * written NULL and ignored. */
+static inline bool iotdata_node_config_type_is_sized(const uint8_t type) {
+    return type == IOTDATA_NODE_CONFIG_TYPE_STRING || type == IOTDATA_NODE_CONFIG_TYPE_BLOB;
+}
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // TABLE
@@ -223,8 +241,50 @@ typedef bool (*iotdata_node_config_validate_fn)(const struct iotdata_node_config
    and must not act, the other may act and cannot reject. */
 typedef bool (*iotdata_node_config_notify_fn)(const struct iotdata_node_config_row *row, const iotdata_node_config_value_t *old, const iotdata_node_config_info_t *info);
 
+/* -----------------------------------------------------------------------------------------------------------------------------------------
+ * A ROW'S ADDRESS: `class/form/key`, packed into the id column
+ *
+ * A row id was a flat number hand-allocated out of one space, and the ten offered blocks sat in it
+ * by convention -- `down` at 0x01.., `mesh` up to 0x33, `mqtt` at 0x3D.., and so on. That worked
+ * while the blocks were few and it had two costs: adding a row to `mesh` was an allocation against
+ * every other block, and the structure was invisible to everything except a reader of the header.
+ *
+ * SO THE ID IS NOW THE ADDRESS, three bytes of it:
+ *
+ *     [class:8][form:8][key:8]        IOTDATA_NODE_CFG_ADDR(DIAG, BBOX, 0x01)
+ *
+ * and each form's keys START AT ZERO AGAIN, which is the point -- a row joins `diag/bbox` without
+ * consulting anything outside `diag/bbox`. The class and form bytes are the SETTINGS vocabulary's
+ * own (iotdata_node.h), so one allocation serves the wire, the console, the store and this table.
+ *
+ * AN APPLICATION ROW HAS NO CLASS, and that is how the two halves tell themselves apart: write a
+ * bare number in the id column and the class byte is zero, which no class is. Those rows are
+ * CONFIG's -- the application's own flat space, which the platform never claims -- and they encode
+ * exactly as they always did. So this change is ADDITIVE: an un-converted row still compiles, still
+ * works, and still travels as a CONFIG key, which is what made it possible to move the ten blocks
+ * one at a time with the tree green in between.
+ * ----------------------------------------------------------------------------------------------------------------------------------------- */
+
+#define IOTDATA_NODE_CFG_ADDR(cls, form, key) (((uint32_t)(IOTDATA_NODE_SETTINGS_CLASS_##cls) << 16) | ((uint32_t)(IOTDATA_NODE_SETTINGS_FORM_##cls##_##form) << 8) | ((uint32_t)(key) & 0xFFu))
+
+static inline uint8_t iotdata_node_config_addr_class(const uint32_t id) {
+    return (uint8_t)(id >> 16);
+}
+static inline uint8_t iotdata_node_config_addr_form(const uint32_t id) {
+    return (uint8_t)(id >> 8);
+}
+static inline uint8_t iotdata_node_config_addr_key(const uint32_t id) {
+    return (uint8_t)id;
+}
+/* IS THIS ROW THE PLATFORM'S, travelling as SETTINGS? Asked as a predicate because "the class byte
+   is not zero" is a protocol rule and not an arithmetic observation, and because every encoder,
+   decoder and renderer has to make the same split. */
+static inline bool iotdata_node_config_addr_is_platform(const uint32_t id) {
+    return iotdata_node_config_addr_class(id) != 0u;
+}
+
 typedef struct iotdata_node_config_row {
-    uint16_t id;
+    uint32_t id; /* a PACKED ADDRESS since 2026-12-07 -- see IOTDATA_NODE_CFG_ADDR */
     uint8_t type;
     uint8_t flags;
     const char *name;
@@ -293,7 +353,10 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_D_I64(x)                                   { .i = (int64_t)(x) }
 #define _IOTDATA_NODE_CFG_D_FLOAT(x)                                 { .f = (float)(x) }
 #define _IOTDATA_NODE_CFG_D_STRING(x)                                { .s = { (x), 0 } }
-#define _IOTDATA_NODE_CFG_D_BLOB(x)                                  { .s = { (x), 0 } }
+/* EMPTY, WHATEVER THE COLUMN SAYS, and the argument is ignored on purpose: a blob default would
+   need a length beside it (strlen cannot measure bytes that may hold a zero), and an empty list is
+   the right default for every caller there is. Write NULL in the `df` column of a BLOB row. */
+#define _IOTDATA_NODE_CFG_D_BLOB(x)                                  { .s = { NULL, 0 } }
 #define _IOTDATA_NODE_CFG_D(t, x)                                    _IOTDATA_NODE_CFG_D_##t(x)
 
 #define _IOTDATA_NODE_CFG_ID(n, id, t, mn, mx, df, fl, va, no, hp)   IOTDATA_NODE_CFG_##n = (id),
@@ -311,6 +374,7 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_S_BLOB(a, b)
 
 #define _IOTDATA_NODE_CFG_SIX_STRING(n, mx)                         IOTDATA_NODE_CFG_SIX_##n,
+#define _IOTDATA_NODE_CFG_SIX_BLOB(n, mx)                           IOTDATA_NODE_CFG_SIX_##n,
 #define _IOTDATA_NODE_CFG_SIX_BOOL                                  _IOTDATA_NODE_CFG_S_BOOL
 #define _IOTDATA_NODE_CFG_SIX_U8                                    _IOTDATA_NODE_CFG_S_U8
 #define _IOTDATA_NODE_CFG_SIX_U16                                   _IOTDATA_NODE_CFG_S_U16
@@ -321,10 +385,12 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_SIX_I32                                   _IOTDATA_NODE_CFG_S_I32
 #define _IOTDATA_NODE_CFG_SIX_I64                                   _IOTDATA_NODE_CFG_S_I64
 #define _IOTDATA_NODE_CFG_SIX_FLOAT                                 _IOTDATA_NODE_CFG_S_FLOAT
-#define _IOTDATA_NODE_CFG_SIX_BLOB                                  _IOTDATA_NODE_CFG_S_BLOB
 #define _IOTDATA_NODE_CFG_SIX(n, id, t, mn, mx, df, fl, va, no, hp) _IOTDATA_NODE_CFG_SIX_##t(n, mx)
 
 #define _IOTDATA_NODE_CFG_SST_STRING(n, mx)                         char n[(mx) + 1];
+/* THE SAME POOL AS A STRING, one spare byte and all: sharing it means one slot table, one index
+   enum and one set of bounds rather than a parallel everything for the sake of a byte a row. */
+#define _IOTDATA_NODE_CFG_SST_BLOB(n, mx)                           char n[(mx) + 1];
 #define _IOTDATA_NODE_CFG_SST_BOOL                                  _IOTDATA_NODE_CFG_S_BOOL
 #define _IOTDATA_NODE_CFG_SST_U8                                    _IOTDATA_NODE_CFG_S_U8
 #define _IOTDATA_NODE_CFG_SST_U16                                   _IOTDATA_NODE_CFG_S_U16
@@ -335,10 +401,10 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_SST_I32                                   _IOTDATA_NODE_CFG_S_I32
 #define _IOTDATA_NODE_CFG_SST_I64                                   _IOTDATA_NODE_CFG_S_I64
 #define _IOTDATA_NODE_CFG_SST_FLOAT                                 _IOTDATA_NODE_CFG_S_FLOAT
-#define _IOTDATA_NODE_CFG_SST_BLOB                                  _IOTDATA_NODE_CFG_S_BLOB
 #define _IOTDATA_NODE_CFG_SST(n, id, t, mn, mx, df, fl, va, no, hp) _IOTDATA_NODE_CFG_SST_##t(n, mx)
 
 #define _IOTDATA_NODE_CFG_SPT_STRING(n, mx)                         _iotdata_node_config_strings.n,
+#define _IOTDATA_NODE_CFG_SPT_BLOB(n, mx)                           _iotdata_node_config_strings.n,
 #define _IOTDATA_NODE_CFG_SPT_BOOL                                  _IOTDATA_NODE_CFG_S_BOOL
 #define _IOTDATA_NODE_CFG_SPT_U8                                    _IOTDATA_NODE_CFG_S_U8
 #define _IOTDATA_NODE_CFG_SPT_U16                                   _IOTDATA_NODE_CFG_S_U16
@@ -349,10 +415,10 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_SPT_I32                                   _IOTDATA_NODE_CFG_S_I32
 #define _IOTDATA_NODE_CFG_SPT_I64                                   _IOTDATA_NODE_CFG_S_I64
 #define _IOTDATA_NODE_CFG_SPT_FLOAT                                 _IOTDATA_NODE_CFG_S_FLOAT
-#define _IOTDATA_NODE_CFG_SPT_BLOB                                  _IOTDATA_NODE_CFG_S_BLOB
 #define _IOTDATA_NODE_CFG_SPT(n, id, t, mn, mx, df, fl, va, no, hp) _IOTDATA_NODE_CFG_SPT_##t(n, mx)
 
 #define _IOTDATA_NODE_CFG_SI_STRING(n)                              IOTDATA_NODE_CFG_SIX_##n
+#define _IOTDATA_NODE_CFG_SI_BLOB(n)                                IOTDATA_NODE_CFG_SIX_##n
 #define _IOTDATA_NODE_CFG_SI_BOOL(n)                                0
 #define _IOTDATA_NODE_CFG_SI_U8(n)                                  0
 #define _IOTDATA_NODE_CFG_SI_U16(n)                                 0
@@ -363,7 +429,6 @@ typedef struct iotdata_node_config_row {
 #define _IOTDATA_NODE_CFG_SI_I32(n)                                 0
 #define _IOTDATA_NODE_CFG_SI_I64(n)                                 0
 #define _IOTDATA_NODE_CFG_SI_FLOAT(n)                               0
-#define _IOTDATA_NODE_CFG_SI_BLOB(n)                                0
 #define _IOTDATA_NODE_CFG_SI(n, t)                                  _IOTDATA_NODE_CFG_SI_##t(n)
 
 #define _IOTDATA_NODE_CFG_IX(n, id, t, mn, mx, df, fl, va, no, hp)  IOTDATA_NODE_CFG_IX_##n,
@@ -386,7 +451,20 @@ __attribute__((unused)) static void _iotdata_node_config_ids_are_unique(const in
        twelve-bit space and would now be written as key 0x11, silently landing on another row.
      - a STRING's length travels in `vlen`, so a declared max above a byte cannot be carried. No row
        declares one today; the assert is what keeps it that way. */
-#define _IOTDATA_NODE_CFG_FITS(n, id, t, mn, mx, df, fl, va, no, hp)     static_assert((id) >= 0 && (id) <= (int)IOTDATA_NODE_CONFIG_ID_MAX, "config row " #n ": its id is outside the 8-bit row-id space");     static_assert(IOTDATA_NODE_CONFIG_TYPE_##t != IOTDATA_NODE_CONFIG_TYPE_STRING || (mx) <= (int)IOTDATA_NODE_CONFIG_STRING_MAX, "config row " #n ": a STRING max above 255 cannot carry its length in the record's vlen");
+#define _IOTDATA_NODE_CFG_FITS(n, id, t, mn, mx, df, fl, va, no, hp) \
+    /* THE KEY STILL HAS TO FIT A kvr KEY, and now there are two ways for it to: an APPLICATION row's \
+       whole id is the key, so it must fit a byte on its own; a PLATFORM row's id is an address, and \
+       what must fit is its LOW byte, which the pack already masks. Both halves are checked by the \
+       same arithmetic -- the id above the key byte must be zero (application) or a class in the \
+       platform block (0x40..0x7F), and nothing in between. \
+       A ROW AT 0x111 IS STILL THE BUG THIS CATCHES: it would be written as key 0x11, silently \
+       landing on another row -- which is why the check could not simply be widened to 24 bits. */ \
+    static_assert((uint32_t)(id) <= (uint32_t)IOTDATA_NODE_CONFIG_ID_MAX || (((uint32_t)(id) >> 16) >= 0x40u && ((uint32_t)(id) >> 16) <= 0x7Fu), \
+                  "config row " #n ": its id is neither an 8-bit application key nor a platform class/form/key address"); \
+    /* SPELLED OUT RATHER THAN ASKED THROUGH type_is_sized(), because a static_assert needs a \
+       constant expression and an inline call is not one. Keep the two in step by hand here. */ \
+    static_assert((IOTDATA_NODE_CONFIG_TYPE_##t != IOTDATA_NODE_CONFIG_TYPE_STRING && IOTDATA_NODE_CONFIG_TYPE_##t != IOTDATA_NODE_CONFIG_TYPE_BLOB) || (mx) <= (int)IOTDATA_NODE_CONFIG_STRING_MAX, \
+                  "config row " #n ": a STRING or BLOB max above 255 cannot carry its length in the record's vlen");
 IOTDATA_NODE_CONFIG_ENTRIES(_IOTDATA_NODE_CFG_FITS)
 
 enum {
@@ -418,7 +496,7 @@ static const iotdata_node_config_row_t iotdata_node_config_table[IOTDATA_NODE_CF
 /* A string row's storage, and how much of it there is. The capacity is the row's own `max`, which
    is also what a write is validated against -- read from the table rather than kept twice. */
 static inline char *_iotdata_node_config_slot(const iotdata_node_config_row_t *const row) {
-    return (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) ? _iotdata_node_config_string_slot[row->sidx] : NULL;
+    return iotdata_node_config_type_is_sized(row->type) ? _iotdata_node_config_string_slot[row->sidx] : NULL;
 }
 static inline uint16_t _iotdata_node_config_slot_cap(const iotdata_node_config_row_t *const row) {
     return (uint16_t)row->max.u;
@@ -459,8 +537,32 @@ static inline const char *_iotdata_node_config_type_name(const uint8_t t) {
     }
 }
 
+/* A BLOB'S TEXT FORM IS HEX, which is this protocol's standing answer for bytes it cannot name: a
+   proprietary key renders as hex rather than being guessed at, and so does a value whose meaning
+   lives in a form's own grammar. It is complete and it round-trips, which is what a text form owes a
+   reader -- a NICER one (`3:0x537:block`) belongs to the row that knows the records, and arrives
+   with its first caller rather than before it.
+   TRUNCATION IS MARKED. A clamped number or string is still a plausible number or string; a clamped
+   hex dump is a different value, so a cut one ends in `..` and cannot be pasted back by accident. */
+static inline const char *_iotdata_node_config_fmt_hex(const uint8_t *const b, const size_t len, char *const out, const size_t size) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t at = 0;
+    if (out == NULL || size == 0u)
+        return "";
+    for (size_t i = 0; b != NULL && i < len && at + 2u < size; i++) {
+        out[at++] = hex[(b[i] >> 4) & 0x0Fu];
+        out[at++] = hex[b[i] & 0x0Fu];
+    }
+    if (b != NULL && at < len * 2u && size >= 3u) /* did not all fit */
+        at = (at > size - 3u ? size - 3u : at), out[at++] = '.', out[at++] = '.';
+    out[at] = '\0';
+    return out;
+}
+
 static inline const char *_iotdata_node_config_fmt(const iotdata_node_config_row_t *const row, const iotdata_node_config_value_t *const v, char *const out, const size_t size) {
     assert(row);
+    if (row->type == IOTDATA_NODE_CONFIG_TYPE_BLOB)
+        return _iotdata_node_config_fmt_hex((const uint8_t *)v->s.p, v->s.len, out, size);
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) /* quoted, so an empty one and a missing one differ on sight */
         return snprintf_inline(out, size, "\"%s\"", v->s.p ? v->s.p : "");
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_BOOL)
@@ -473,10 +575,30 @@ static inline const char *_iotdata_node_config_fmt(const iotdata_node_config_row
         return snprintf_inline(out, size, "%llu", (unsigned long long)v->u);
 }
 
-static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *const row, const char *const text, iotdata_node_config_value_t *const out) {
+/* One hex digit, or -1. Written out rather than reached for in <ctype.h>, which this header does not
+   include and which would make the answer depend on a locale. */
+static inline int _iotdata_node_config_hexit(const char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f')
+        return ((c | 0x20) - 'a') + 10;
+    return -1;
+}
+
+/* DECLARED HERE, DEFINED AFTER THE UPDATE STRUCT, because it reaches into that struct's arena
+   and the struct is not complete until later in this file. */
+static inline bool _iotdata_node_config_parse_blob(struct iotdata_node_config_update *const u, const char *const text, iotdata_node_config_value_t *const out);
+
+/* THE UPDATE IS A PARAMETER because of the blob case alone, and it may be NULL for every other type
+   -- a caller with no transaction in hand can still parse a number. A blob without one is refused,
+   which is honest: there is nowhere to put the bytes. Both callers in this tree now open the update
+   BEFORE parsing, which costs nothing and is the order the lifetime wants anyway. */
+static inline bool _iotdata_node_config_parse_into(const iotdata_node_config_row_t *const row, const char *const text, iotdata_node_config_value_t *const out, struct iotdata_node_config_update *const u) {
     assert(row);
     char *end = NULL;
     *out = (iotdata_node_config_value_t){ 0 };
+    if (row->type == IOTDATA_NODE_CONFIG_TYPE_BLOB)
+        return _iotdata_node_config_parse_blob(u, text, out);
     if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
         /* BORROWED from the caller's argv, which is why the commit copies. The LENGTH is not
            checked here -- that is a bound, and staging is where a value meets its bounds. */
@@ -531,7 +653,7 @@ static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *c
    first byte there is `id >> 4`, and the ids this tree allocates (0x020..0x111 before the renumber)
    put it in 0x02..0x11. Bump the marker for the next format change, and an old image is then refused
    by construction rather than by arithmetic that happens to work out. */
-#define IOTDATA_NODE_CONFIG_IMAGE_MAGIC 0xC0u
+#define IOTDATA_NODE_CONFIG_IMAGE_MAGIC                              0xC0u
 /* Ten bytes covers the widest fixed record (key + vlen + u64); a string adds its own declared max
    plus the head, and sizeof(_iotdata_node_config_strings) is exactly the sum of those maxima. */
 #define IOTDATA_NODE_CONFIG_IMAGE_MAX                                (IOTDATA_NODE_CFG_COUNT * 10u + sizeof(_iotdata_node_config_strings) + 5u) /* +4 slack, +1 the format marker */
@@ -667,7 +789,7 @@ static iotdata_node_config_value_t _iotdata_node_config_value[IOTDATA_NODE_CFG_C
  */
 static bool _iotdata_node_config_pinned[IOTDATA_NODE_CFG_COUNT];
 
-static inline int iotdata_node_config_index(const uint16_t id) {
+static inline int iotdata_node_config_index(const uint32_t id) {
     for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
         if (iotdata_node_config_table[i].id == id)
             return i;
@@ -704,7 +826,7 @@ static inline int iotdata_node_config_index_by_name(const char *const what) {
     return (digits > 0) ? iotdata_node_config_index((uint16_t)id) : -1;
 }
 
-static inline bool iotdata_node_config_pin(const uint16_t id) {
+static inline bool iotdata_node_config_pin(const uint32_t id) {
     const int i = iotdata_node_config_index(id);
     if (i < 0)
         return false;
@@ -712,12 +834,12 @@ static inline bool iotdata_node_config_pin(const uint16_t id) {
     return true;
 }
 
-static inline bool iotdata_node_config_is_pinned(const uint16_t id) {
+static inline bool iotdata_node_config_is_pinned(const uint32_t id) {
     const int i = iotdata_node_config_index(id);
     return (i >= 0) && _iotdata_node_config_pinned[i];
 }
 
-static inline const char *iotdata_node_config_refusal(const uint16_t id, const bool remote) {
+static inline const char *iotdata_node_config_refusal(const uint32_t id, const bool remote) {
     const int i = iotdata_node_config_index(id);
     if (i < 0)
         return "not a setting this build has";
@@ -730,7 +852,7 @@ static inline const char *iotdata_node_config_refusal(const uint16_t id, const b
     return NULL;
 }
 
-static inline const iotdata_node_config_row_t *iotdata_node_config_row(const uint16_t id) {
+static inline const iotdata_node_config_row_t *iotdata_node_config_row(const uint32_t id) {
     const int i = iotdata_node_config_index(id);
     return (i < 0) ? NULL : &iotdata_node_config_table[i];
 }
@@ -755,8 +877,18 @@ static inline void iotdata_node_config_defaults(void) {
         if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
             const char *const d = iotdata_node_config_table[i].dflt.s.p;
             _iotdata_node_config_string_set(i, d, d ? strlen(d) : 0u);
-        }
+        } else if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_BLOB)
+            /* EMPTY, AND NOT MEASURED: strlen() cannot measure bytes that may contain a zero, so a
+               blob default would need a length beside it in the row -- and an empty list is what
+               every caller wants anyway (no filter rows, no report rules). See type_is_sized(). */
+            _iotdata_node_config_string_set(i, NULL, 0u);
     }
+}
+
+/* THE OLD THREE-ARGUMENT NAME, kept because most callers parse a scalar and have no transaction to
+   offer. A blob through this door is refused rather than mishandled. */
+static inline bool _iotdata_node_config_parse(const iotdata_node_config_row_t *const row, const char *const text, iotdata_node_config_value_t *const out) {
+    return _iotdata_node_config_parse_into(row, text, out, NULL);
 }
 
 static inline bool iotdata_node_config_validate(const iotdata_node_config_row_t *const row, const iotdata_node_config_value_t *const v, const struct iotdata_node_config_update *const u) {
@@ -764,7 +896,7 @@ static inline bool iotdata_node_config_validate(const iotdata_node_config_row_t 
     if (v) {
         if (row->validate)
             return row->validate(row, v, u);
-        if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) /* the bounds of a string are its LENGTH */
+        if (iotdata_node_config_type_is_sized(row->type)) /* the bounds of a string or a blob are its LENGTH */
             return v->s.len >= row->min.u && v->s.len <= row->max.u;
         if (iotdata_node_config_type_is_signed(row->type))
             return v->i >= row->min.i && v->i <= row->max.i;
@@ -797,8 +929,15 @@ static inline bool iotdata_node_config_validate(const iotdata_node_config_row_t 
 /* Always NUL-terminated and never NULL: a row that has never been written points at its own
    default, and one that has points at its slot. */
 #define iotdata_node_config_string(n)    (_IOTDATA_NODE_CONFIG_IS(n, IOTDATA_NODE_CONFIG_TYPE_STRING), (const char *)_iotdata_node_config_value[IOTDATA_NODE_CFG_IX_##n].s.p)
+/* A BLOB COMES AS A PAIR AND THE LENGTH IS THE AUTHORITY, which is the whole difference from a
+   string: the bytes may contain a zero, so there is nothing to find a terminator with and reading
+   one as a string would stop at the first record whose field happened to be 0. Two accessors rather
+   than one struct return, so a caller that forgets the length does not compile into something that
+   limps -- it does not compile at all. */
+#define iotdata_node_config_blob(n)      (_IOTDATA_NODE_CONFIG_IS(n, IOTDATA_NODE_CONFIG_TYPE_BLOB), (const uint8_t *)_iotdata_node_config_value[IOTDATA_NODE_CFG_IX_##n].s.p)
+#define iotdata_node_config_blob_len(n)  (_IOTDATA_NODE_CONFIG_IS(n, IOTDATA_NODE_CONFIG_TYPE_BLOB), (size_t)_iotdata_node_config_value[IOTDATA_NODE_CFG_IX_##n].s.len)
 
-static inline bool iotdata_node_config_get(const uint16_t id, iotdata_node_config_value_t *const out) {
+static inline bool iotdata_node_config_get(const uint32_t id, iotdata_node_config_value_t *const out) {
     const int i = iotdata_node_config_index(id);
     if (i >= 0 && out) {
         *out = _iotdata_node_config_value[i];
@@ -852,15 +991,61 @@ static inline bool iotdata_node_config_persists(const datastore_t *const ds) {
     return _iotdata_node_config_saver || ds;
 }
 
+/* WHERE A PARSED BLOB'S BYTES LIVE until the commit copies them into the slot.
+ *
+ * Every other type parses by BORROWING -- a staged string points at the caller's argv and the
+ * commit's copy ends the borrow. A blob's text is hex, so its bytes do not exist anywhere until
+ * something decodes them, and the holder has to live exactly as long as the staging does. That is
+ * this, and the lifetime falls out for free: begin() empties it, commit() has copied out of it,
+ * nothing outlives the update.
+ *
+ * AN ARENA RATHER THAN ONE SCRATCH, so TWO blob rows can be written in one transaction. That is not
+ * hypothetical now that a kvr is the unit of integrity -- `report` and `filter` are both node rows,
+ * an operator may reasonably set both at once, and a single scratch would silently have the second
+ * overwrite the first before either was committed.
+ *
+ * SIZED BY THE STRING POOL, which is PROVABLY enough: that pool is the sum of every sized row's
+ * maximum, blobs included, so a transaction cannot ask for more than it. Deliberately generous
+ * rather than tuned -- the alternative is a compile-time number that refuses a legitimate write in
+ * the field, which is the kind of limit nobody finds until it matters.
+ *
+ * AND A BUILD WITH NO SIZED ROWS GETS ALMOST NO ARENA, which is right rather than broken: with no
+ * blob row in the table there is nothing that can need one, and a parse that asks anyway is refused.
+ * (It reads like a bug the first time you meet it, which is why it is written down here.) */
 typedef struct iotdata_node_config_update {
     iotdata_node_config_value_t staged[IOTDATA_NODE_CFG_COUNT];
     bool touched[IOTDATA_NODE_CFG_COUNT];
     bool rejected;
     bool remote;
     uint8_t count;
+    uint8_t arena[sizeof(_iotdata_node_config_strings)];
+    uint16_t arena_at;
 } iotdata_node_config_update_t;
 
-static inline bool iotdata_node_config_update_peek(const struct iotdata_node_config_update *const u, const uint16_t id, iotdata_node_config_value_t *const out) {
+/* A BLOB FROM HEX, DECODED INTO THE UPDATE'S ARENA. The pair with _fmt's hex renderer, so what a
+   node prints can be pasted back -- and an EMPTY text is an empty value rather than an error, which
+   is how a list is cleared (`filter=` with nothing after it).
+   ODD LENGTH IS REFUSED rather than padded: a nibble nobody wrote is a byte nobody meant. */
+static inline bool _iotdata_node_config_parse_blob(struct iotdata_node_config_update *const u, const char *const text, iotdata_node_config_value_t *const out) {
+    if (u == NULL || text == NULL)
+        return false; /* no arena: a blob has nowhere to be decoded into. See the struct's note. */
+    size_t n = strlen(text);
+    if ((n & 1u) != 0u || n / 2u > IOTDATA_NODE_CONFIG_STRING_MAX || (size_t)u->arena_at + n / 2u > sizeof(u->arena))
+        return false;
+    uint8_t *const at = &u->arena[u->arena_at];
+    for (size_t i = 0; i < n; i += 2u) {
+        const int hi = _iotdata_node_config_hexit(text[i]), lo = _iotdata_node_config_hexit(text[i + 1u]);
+        if (hi < 0 || lo < 0)
+            return false;
+        at[i / 2u] = (uint8_t)((unsigned)hi << 4 | (unsigned)lo);
+    }
+    u->arena_at = (uint16_t)(u->arena_at + n / 2u);
+    out->s.p = (const char *)at;
+    out->s.len = (uint16_t)(n / 2u);
+    return true;
+}
+
+static inline bool iotdata_node_config_update_peek(const struct iotdata_node_config_update *const u, const uint32_t id, iotdata_node_config_value_t *const out) {
     assert(u);
     const int i = iotdata_node_config_index(id);
     if (i >= 0 && out) {
@@ -872,12 +1057,12 @@ static inline bool iotdata_node_config_update_peek(const struct iotdata_node_con
 
 static inline void iotdata_node_config_update_begin(iotdata_node_config_update_t *const u, bool remote) {
     assert(u);
-    *u = (iotdata_node_config_update_t){ 0 };
+    *u = (iotdata_node_config_update_t){ 0 }; /* `arena_at = 0` with it: a new transaction, a fresh arena */
     if (remote)
         u->remote = true;
 }
 
-static inline bool iotdata_node_config_update_stage(iotdata_node_config_update_t *const u, const uint16_t id, const iotdata_node_config_value_t *const v) {
+static inline bool iotdata_node_config_update_stage(iotdata_node_config_update_t *const u, const uint32_t id, const iotdata_node_config_value_t *const v) {
     assert(u);
     if (v) {
         const int i = iotdata_node_config_index(id);
@@ -922,7 +1107,7 @@ static inline bool iotdata_node_config_update_commit(iotdata_node_config_update_
         for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
             was[i] = _iotdata_node_config_value[i];
             if (u->touched[i]) {
-                if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+                if (iotdata_node_config_type_is_sized(iotdata_node_config_table[i].type)) {
                     /* A STAGED STRING IS BORROWED: it points at the caller's buffer -- the console's argv,
                     a decoded TLV, a line off a config file. Staging one and committing it later would be
                     a use-after-free; every path commits inside the same call, and this copy is what ends
@@ -976,7 +1161,7 @@ static inline bool iotdata_node_config_value_decode(const uint8_t type, const ui
     if (raw == NULL || out == NULL)
         return false;
     iotdata_node_config_value_t v = { 0 };
-    if (type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+    if (iotdata_node_config_type_is_sized(type)) {
         if (rawlen > IOTDATA_NODE_CONFIG_STRING_MAX)
             return false;
         v.s.p = (const char *)raw;
@@ -1090,7 +1275,7 @@ static inline size_t iotdata_node_config_decode_row(const uint8_t *const buf, co
     iotdata_node_config_value_t v;
     const size_t n = iotdata_node_config_record_read(buf, len, &id, &i, &v);
     if (n > 0 && i >= 0) {
-        if (iotdata_node_config_table[i].type == IOTDATA_NODE_CONFIG_TYPE_STRING)
+        if (iotdata_node_config_type_is_sized(iotdata_node_config_table[i].type))
             _iotdata_node_config_string_set(i, v.s.p, v.s.len);
         else
             _iotdata_node_config_value[i] = v;
@@ -1105,7 +1290,7 @@ static inline size_t iotdata_node_config_decode_row(const uint8_t *const buf, co
 static inline size_t iotdata_node_config_encode_row(const int i, uint8_t *const buf, const size_t size) {
     if (buf && i >= 0 && i < (int)IOTDATA_NODE_CFG_COUNT) {
         const iotdata_node_config_row_t *const row = &iotdata_node_config_table[i];
-        if (row->type == IOTDATA_NODE_CONFIG_TYPE_STRING) {
+        if (iotdata_node_config_type_is_sized(row->type)) {
             const uint16_t n = _iotdata_node_config_value[i].s.len;
             if (n > IOTDATA_NODE_CONFIG_STRING_MAX || (size_t)(IOTDATA_NODE_CONFIG_RECORD_HEAD + n) > size)
                 return 0;

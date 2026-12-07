@@ -106,11 +106,14 @@ __attribute__((unused)) static void iotdata_node_config_console(const iotdata_no
                 _iotdata_node_config_show(emit, i, true);
             else {
                 iotdata_node_config_value_t v;
-                if (!_iotdata_node_config_parse(&iotdata_node_config_table[i], argv[2], &v))
+                /* THE UPDATE OPENS FIRST, so a BLOB has an arena to be decoded into -- its hex has
+                   to land somewhere that lives until the commit, and that somewhere is the
+                   transaction. Harmless for every other type, which still borrows argv. */
+                iotdata_node_config_update_t u;
+                iotdata_node_config_update_begin(&u, false);
+                if (!_iotdata_node_config_parse_into(&iotdata_node_config_table[i], argv[2], &v, &u))
                     emit("%s: '%s' is not a %s\n", iotdata_node_config_table[i].name, argv[2], _iotdata_node_config_type_name(iotdata_node_config_table[i].type));
                 else {
-                    iotdata_node_config_update_t u;
-                    iotdata_node_config_update_begin(&u, false);
                     bool reboot = false;
                     if (!iotdata_node_config_update_stage(&u, iotdata_node_config_table[i].id, &v) || !iotdata_node_config_update_commit(&u, _iotdata_node_config_console_ds, &reboot)) {
                         const char *const why = iotdata_node_config_refusal(iotdata_node_config_table[i].id, false);

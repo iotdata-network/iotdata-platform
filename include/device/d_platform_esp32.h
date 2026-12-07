@@ -85,7 +85,7 @@ static inline time_t hw_clock(void) {
    up beside D_PERSIST_* it would test a macro that is not defined yet and silently come out false,
    with nothing to see in the build. */
 #if defined(CONFIG_ESP_BROWNOUT_DET) && defined(CONFIG_ESP_BROWNOUT_DET_LVL)
-#define D_PLATFORM_SUPPLY_FLOOR_LVL CONFIG_ESP_BROWNOUT_DET_LVL
+#define D_PLATFORM_SUPPLY_FLOOR_LVL  CONFIG_ESP_BROWNOUT_DET_LVL
 
 /* THIS PLATFORM CAN BE TOLD TO RUN SOMETHING ON THE WAY OUT. esp_restart() invokes the handlers
    registered with esp_register_shutdown_handler(), so anything holding data that has not reached

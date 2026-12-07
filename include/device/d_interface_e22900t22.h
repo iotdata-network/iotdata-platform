@@ -817,14 +817,13 @@ esp_err_t lora_write(const uint8_t *const data, const size_t len) {
     ESP_RETURN_ON_FALSE(hw_uart_write(E22_UART_PORT, data, len) == (int)len, ESP_FAIL, __tag_device_e22900t22, "write: uart write (len=%d)", (int)len);
     // Block until the UART has physically clocked every byte out to the module
     ESP_RETURN_ON_ERROR(hw_uart_wait_tx_done(E22_UART_PORT, _LORA_CMD_TIMEOUT_MS), __tag_device_e22900t22, "write: tx drain");
-    if (_LORA_IS_USB())
-        {
-            /* AND THE GUARD IS NEVER STORED AS 0, which would read as "unset" above. One instant
-               in 2^32 lands there and the hole is a single skipped guard, but closing it costs a
-               line and leaves nothing to reason about later. */
-            const uint32_t until_ms = hw_time_ms() + _LORA_TX_GUARD_USB_MS;
-            _lora_tx_guard_until_ms = until_ms ? until_ms : 1u;
-        }
+    if (_LORA_IS_USB()) {
+        /* AND THE GUARD IS NEVER STORED AS 0, which would read as "unset" above. One instant
+           in 2^32 lands there and the hole is a single skipped guard, but closing it costs a
+           line and leaves nothing to reason about later. */
+        const uint32_t until_ms = hw_time_ms() + _LORA_TX_GUARD_USB_MS;
+        _lora_tx_guard_until_ms = until_ms ? until_ms : 1u;
+    }
 #if LORA_RX_FORENSICS
     _lora_tx_last_ms = hw_time_ms();
 #endif

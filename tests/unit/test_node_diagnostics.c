@@ -31,7 +31,7 @@
 
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
-#include "iotdata_node_diagnostics_power.h" /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
+#include "iotdata_node_diagnostics_power.h"   /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
 #include "iotdata_node_console_diagnostics.h" /* the `diag` console words moved here */
 
 static int fails = 0;
@@ -246,7 +246,8 @@ int main(void) {
     _FILTER_CASE(1u, 1u, "and THAT order filters -- the sequence every diagnostics system test's setup must use");
 
     iotdata_node_diagnostics_clear();
-    CHECK(console("diag filter off"), "left OFF for whatever runs next: a filter is global state, and a group that leaves one on breaks the NEXT group rather than itself -- which this one did on its first run, to the dump group three screens below");
+    CHECK(console("diag filter off"),
+          "left OFF for whatever runs next: a filter is global state, and a group that leaves one on breaks the NEXT group rather than itself -- which this one did on its first run, to the dump group three screens below");
 #undef _FILTER_CASE
 #endif
 

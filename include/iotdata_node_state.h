@@ -24,6 +24,38 @@
 // make every firmware change a migration. A tag whose block changed size is defaulted rather
 // than restored, because a struct whose layout moved cannot be partly trusted.
 //
+// AND SOMETIMES DEFAULTING IS TOO EXPENSIVE, which is what an UPGRADE FUNCTION is for. Defaulting a
+// block is the right answer when everything in it can be re-derived; it is the wrong answer when one
+// field in it cost somebody a trip to a roof. A module may therefore register an upgrade function
+// (iotdata_node_state_insert_upgrade), which the loader calls when the TAG matches and the VERSION is
+// OLDER than this build's. It is handed the stored bytes and a block already filled with this
+// build's defaults, and its whole job is to carry across the few fields worth carrying:
+//
+//     defaults are in place  ->  upgrade(new, stored)  ->  the block is "upgraded", not "restored"
+//
+// THE RULES, because each one is a way to get this wrong:
+//
+//   OLDER ONLY. A stored version NEWER than ours is defaulted and the function is not called: those
+//   bytes were written by a build we know nothing about, so there is no layout to read them through.
+//
+//   A VERSION MATCH WITH A SIZE MISMATCH IS NOT AN UPGRADE EITHER. The version says the meaning did
+//   not change, so the size says somebody changed the struct and forgot to bump. Reading that
+//   through either layout is a guess; it defaults, as it always did.
+//
+//   ONLY FIELDS AT A PINNED OFFSET CAN BE CARRIED. The function gets bytes and a length, not a
+//   struct -- there IS no old struct, which is the point: the old layout may have been a different
+//   shape entirely. So a field is recoverable only if its offset is the same in every version that
+//   might be on the device, and the way to have that is a static assertion on the offset rather than
+//   a hope. Everything else in the block defaults.
+//
+//   WHAT COMES ACROSS IS STILL CHECKED. These are bytes off a flash part, read through an assumption
+//   about a build that is no longer here. An upgrade that cannot satisfy itself a value is plausible
+//   should leave the default alone: a wrong station is not better than a defaulted one.
+//
+//   AND THE IMAGE IS REWRITTEN. An upgrade marks the store dirty, so the tick replaces the old record
+//   with one in the current shape. Until it does the upgrade simply happens again, which is why the
+//   function must be idempotent -- it is not a one-shot migration step.
+//
 //   iotdata_node_state_touch()  write-behind. The tick persists it later. For counters, cursors and
 //                          anything where coming back a little stale is merely lossy.
 //   iotdata_node_state_flush()  write-through, now. For anything where coming back BEHIND is unsafe.
@@ -65,13 +97,22 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* CARRY WHAT IS WORTH CARRYING out of an older version of this block, into one that already holds
+   this build's defaults. `old` points into the load buffer and is valid only for the call, so
+   anything wanted must be copied now. Returns true if anything was carried across -- false is not a
+   failure, it is "there was nothing here I could use", and the block then stands at its defaults.
+   Must be idempotent: it runs on every boot until the image has been rewritten. */
+typedef bool (*iotdata_node_state_upgrade_fn)(void *data, uint16_t size, const void *old, uint16_t old_size, uint16_t old_version);
+
 typedef struct {
     uint32_t tag;
     uint16_t version; /* bumped by the module when the MEANING of its bytes changes */
     void *data;
     uint16_t size;
-    const void *defaults; /* NULL: zero-fill */
-    bool restored;        /* came back from the store, rather than being defaulted */
+    const void *defaults;                  /* NULL: zero-fill                                        */
+    iotdata_node_state_upgrade_fn upgrade; /* NULL: an older version defaults, as it always did       */
+    bool restored;                         /* came back from the store, rather than being defaulted   */
+    bool upgraded;                         /* defaulted, then fields carried over from an older one   */
 } iotdata_node_state_block_t;
 
 typedef struct {
@@ -82,7 +123,7 @@ typedef struct {
     bool dirty;
     bool loaded;
     uint32_t save_ms, save_last_ms;
-    uint32_t stat_saved, stat_failed, stat_restored, stat_defaulted;
+    uint32_t stat_saved, stat_failed, stat_restored, stat_defaulted, stat_upgraded;
     uint8_t _buffer[IOTDATA_NODE_STATE_BYTES_MAX];
 } iotdata_node_state_t;
 
@@ -101,16 +142,22 @@ static inline void iotdata_node_state_init(iotdata_node_state_t *const s, datast
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 /* Register a block, which must happen BEFORE iotdata_node_state_load() */
-static inline bool iotdata_node_state_insert(iotdata_node_state_t *const s, const uint32_t tag, const uint16_t version, void *const data, const size_t size, const void *const defaults) {
+static inline bool iotdata_node_state_insert_upgrade(iotdata_node_state_t *const s, const uint32_t tag, const uint16_t version, void *const data, const size_t size, const void *const defaults, const iotdata_node_state_upgrade_fn upgrade) {
     assert(s);
     if (data && size > 0 && size <= IOTDATA_NODE_STATE_BYTES_MAX && s->count < IOTDATA_NODE_STATE_BLOCKS_MAX && !s->loaded) {
         for (uint8_t i = 0; i < s->count; i++)
             if (s->block[i].tag == tag)
                 return false; /* a duplicate tag would make the restore ambiguous */
-        s->block[s->count++] = (iotdata_node_state_block_t){ .tag = tag, .version = version, .data = data, .size = (uint16_t)size, .defaults = defaults, .restored = false };
+        s->block[s->count++] = (iotdata_node_state_block_t){ .tag = tag, .version = version, .data = data, .size = (uint16_t)size, .defaults = defaults, .upgrade = upgrade, .restored = false, .upgraded = false };
         return true;
     }
     return false;
+}
+
+/* The ordinary registration: no upgrade path, so an older version of this block defaults. Most
+   blocks are counters and cursors and want exactly that. */
+static inline bool iotdata_node_state_insert(iotdata_node_state_t *const s, const uint32_t tag, const uint16_t version, void *const data, const size_t size, const void *const defaults) {
+    return iotdata_node_state_insert_upgrade(s, tag, version, data, size, defaults, NULL);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -122,7 +169,7 @@ static inline void _iotdata_node_state_default(iotdata_node_state_block_t *const
         memcpy(b->data, b->defaults, b->size);
     else
         memset(b->data, 0, b->size);
-    b->restored = false;
+    b->restored = b->upgraded = false;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -149,19 +196,39 @@ static inline bool iotdata_node_state_load(iotdata_node_state_t *const s) {
                         break; /* truncated image: what has been read stands, the rest defaults */
                     for (uint8_t i = 0; i < s->count; i++) {
                         iotdata_node_state_block_t *const b = &s->block[i];
-                        if (b->tag == tag && b->version == version && b->size == size) {
+                        if (b->tag != tag)
+                            continue;
+                        if (b->version == version && b->size == size) {
                             memcpy(b->data, &buf[at], size);
                             b->restored = true;
                             s->stat_restored++;
-                            break;
+                        } else if (b->upgrade != NULL && version < b->version) {
+                            /* OLDER, AND SOMEBODY ASKED TO BE TOLD. The block already holds this
+                               build's defaults (the loop above), so the function is adding to a
+                               valid block rather than filling an empty one -- which is what lets it
+                               carry one field and ignore the rest. A size change is not consulted:
+                               the old shape is whatever it was, and only the function knows which
+                               part of it it can still read.
+                               NOT for a NEWER stored version -- unreadable by construction -- and
+                               not for an equal version with a different size, which says the struct
+                               moved without a bump and is a build mistake, not a migration. */
+                            if (b->upgrade(b->data, b->size, &buf[at], size, version)) {
+                                b->upgraded = true;
+                                s->stat_upgraded++;
+                                /* The image still holds the OLD record. Mark dirty so the tick
+                                   rewrites it in this build's shape; until then the upgrade runs
+                                   again on every boot, which is why it must be idempotent. */
+                                s->dirty = true;
+                            }
                         }
+                        break; /* tags are unique (see insert), so this was the only candidate */
                     }
                     at += size;
                 }
                 for (uint8_t i = 0; i < s->count; i++)
-                    if (!s->block[i].restored)
+                    if (!s->block[i].restored && !s->block[i].upgraded)
                         s->stat_defaulted++;
-                return s->stat_restored > 0;
+                return s->stat_restored > 0 || s->stat_upgraded > 0;
             }
         }
     }
@@ -274,15 +341,18 @@ static inline const char *iotdata_node_state_str(const iotdata_node_state_t *con
     assert(s);
     if (buf && size > 0) {
         buf[0] = '\0';
-        (void)snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
-                       (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
+        (void)snprintf(buf, size, "blocks=%u/%u bytes=%u/%u restored=%u defaulted=%u upgraded=%u saved=%u failed=%u%s", (unsigned)s->count, (unsigned)IOTDATA_NODE_STATE_BLOCKS_MAX, (unsigned)iotdata_node_state_bytes(s),
+                       (unsigned)IOTDATA_NODE_STATE_BYTES_MAX, (unsigned)s->stat_restored, (unsigned)s->stat_defaulted, (unsigned)s->stat_upgraded, (unsigned)s->stat_saved, (unsigned)s->stat_failed,
                        iotdata_node_state_fits(s) ? "" : " -- DOES NOT FIT, THIS NODE PERSISTS NOTHING");
         return buf;
     }
     return "";
 }
 
-#define IOTDATA_NODE_STATE_STR_MAX 128
+/* RAISED FROM 128 when `upgraded` joined the line: with the does-not-fit warning on the end the
+   realistic worst case was already inside a dozen characters of the old ceiling, and the part that
+   would have been truncated is the warning -- the one thing on the line nobody can afford to lose. */
+#define IOTDATA_NODE_STATE_STR_MAX 160
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------

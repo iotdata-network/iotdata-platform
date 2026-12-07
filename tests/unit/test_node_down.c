@@ -122,6 +122,82 @@ static void test_acted(void) {
     CHECK(!iotdata_node_down_acted(&acted, f1, 0u, 1u), "and a zero-length one, which has no identity to remember");
 }
 
+/* ---- 2b. the DISCRIMINATOR: the one way out of everything group 2 just proved ---------------
+ *
+ * EVERY TABLE IN THIS HEADER KEYS ON THE HASH, which group 1 asserted and group 2 showed the
+ * consequence of: identical bytes are one command. That is correct, and it leaves an operator
+ * whose command did not arrive with nothing to do -- re-sending it is re-sending a frame every
+ * node already threw. The DISCRIMINATOR is the protocol's answer and this is the first thing in
+ * the tree to mint one (NOTES_ISSUES.md I.8).
+ *
+ * THE ONLY PROPERTY REQUIRED OF THE VALUE IS THAT IT NEVER REPEATS inside the longest window that
+ * would reject a frame -- a week, the broadcast TTL. Not that it is a time, not that it is
+ * ordered, not that it is unguessable. So that is what is asserted, and specifically at the two
+ * places it would plausibly break: two calls in the SAME MILLISECOND (a script, not a person), and
+ * the tick's 49.7-day wrap. */
+static void test_discriminator(void) {
+    printf("\n2b. a discriminator is what lets a repeat through\n");
+    uint8_t d1[IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN], d2[IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN];
+
+    CHECK(iotdata_node_down_discriminator(d1, sizeof(d1), 1000u) == (size_t)IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN, "a discriminator is four bytes wide");
+    CHECK(iotdata_node_down_discriminator(d2, sizeof(d2), 2000u) == (size_t)IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN, "and minting a second one succeeds too");
+    CHECK(memcmp(d1, d2, sizeof(d1)) != 0, "two discriminators differ -- which is the entire job");
+
+    /* THE SAME MILLISECOND IS THE CASE THAT MATTERS, because it is the one a tick alone gets
+       wrong, and getting it wrong reintroduces the exact bug the discriminator exists to fix: two
+       frames with the same discriminator are one frame again. A person cannot click twice in a
+       millisecond; the system test that drives this in a loop very nearly can. */
+    CHECK(iotdata_node_down_discriminator(d1, sizeof(d1), 5000u) > 0u, "a discriminator at 5000ms");
+    CHECK(iotdata_node_down_discriminator(d2, sizeof(d2), 5000u) > 0u, "and another at the SAME 5000ms");
+    CHECK(memcmp(d1, d2, sizeof(d1)) != 0, "still differ: the tick is not fine enough on its own, so the value steps past itself");
+
+    /* AND ACROSS THE WRAP. 49.7 days in, the tick goes backwards; a value that simply echoed it
+       would repeat values it had already issued, and a frame sent a week earlier is still being
+       held by somebody. Running AHEAD of the tick for a while is the price and it buys the only
+       property that matters. */
+    CHECK(iotdata_node_down_discriminator(d1, sizeof(d1), 0xFFFFFFFFu) > 0u, "a discriminator at the top of the tick");
+    CHECK(iotdata_node_down_discriminator(d2, sizeof(d2), 0u) > 0u, "and one after it wrapped to 0");
+    CHECK(memcmp(d1, d2, sizeof(d1)) != 0, "differ across the wrap too: never repeating is the requirement, tracking the clock is not");
+
+    /* NEVER REPEATING, SAID AS A SWEEP rather than as three hand-picked pairs -- and with the tick
+       STUCK, which is the adversarial input: every value must still be new. 4096 of them also
+       walks the whole low byte 16 times, so a minter that forgot a byte would collide here. */
+    uint32_t seen[4096];
+    unsigned collisions = 0;
+    for (unsigned i = 0; i < 4096u; i++) {
+        uint8_t d[IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN];
+        (void)iotdata_node_down_discriminator(d, sizeof(d), 7777u);
+        seen[i] = ((uint32_t)d[0] << 24) | ((uint32_t)d[1] << 16) | ((uint32_t)d[2] << 8) | (uint32_t)d[3];
+        for (unsigned j = 0; j < i; j++)
+            if (seen[j] == seen[i])
+                collisions++;
+    }
+    CHECK(collisions == 0u, "4096 discriminators minted off ONE frozen tick are 4096 distinct values");
+
+    /* IT MOVES THE HASH, which is the claim that connects this group to group 1: appending these
+       bytes to a frame must change what iotdata_node_down_hash() makes of it, or the whole
+       mechanism is decoration. */
+    const uint8_t frame[] = { 0x05, 0x7D, 0x00, 0x00, 0x40, 0x0A, 0x02, 0x01, 0x00 };
+    uint8_t with[sizeof(frame) + IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN];
+    memcpy(with, frame, sizeof(frame));
+    (void)iotdata_node_down_discriminator(with + sizeof(frame), IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN, 9000u);
+    CHECK(iotdata_node_down_hash(frame, sizeof(frame)) != iotdata_node_down_hash(with, sizeof(with)), "a discriminated frame hashes differently from the frame it was made from");
+
+    /* AND THE ACTED TABLE -- the thing that actually refuses a repeat -- lets it through. This is
+       the unit-level statement of what the system test asserts on hardware. */
+    iotdata_node_down_acted_t acted;
+    memset(&acted, 0, sizeof(acted));
+    CHECK(!iotdata_node_down_acted(&acted, frame, sizeof(frame), 1000u), "the command is acted on");
+    CHECK(iotdata_node_down_acted(&acted, frame, sizeof(frame), 1100u), "sent again unchanged, it is a repeat and is NOT");
+    CHECK(!iotdata_node_down_acted(&acted, with, sizeof(with), 1200u), "but sent again DISCRIMINATED, inside the same window, it is acted on -- the discriminator is what made the difference");
+
+    /* NO ROOM IS NOT A FAILURE, and the distinction is the caller's: 0 means "send it
+       undiscriminated", because a command that goes out as a repeat still beats one that does not
+       go out at all. */
+    CHECK(iotdata_node_down_discriminator(d1, (size_t)IOTDATA_NODE_DOWN_DISCRIMINATOR_LEN - 1u, 1u) == 0u, "too little room mints nothing, rather than a short value that is not a discriminator");
+    CHECK(iotdata_node_down_discriminator(NULL, sizeof(d1), 1u) == 0u, "and a NULL buffer mints nothing");
+}
+
 /* ---- 3. `topic_of`: what a frame is a RE-STATEMENT of ---------------------------------------
  *
  * ONLY A CONTENT MANIFEST HAS A TOPIC. Everything else -- a command, a report -- is not a
@@ -242,6 +318,7 @@ int main(void) {
     printf("iotdata_node_down: the arithmetic the table's decisions rest on\n");
     test_hash();
     test_acted();
+    test_discriminator();
     test_topic_of();
     test_window_remaining();
     test_ev_names();

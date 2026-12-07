@@ -227,6 +227,11 @@ test:
 # through the rule table in test_node_schedule.c. This drives the module's own API.
 	@$(TEST_CC) $(TEST_CFLAGS) -D_GNU_SOURCE test_node_settings.c -o $(TEST_DIR)/test_node_settings -lm
 	@$(TEST_DIR)/test_node_settings
+# the sensor-group bit contract, shared by the relay's MEASURE and the sensor's. Four constants and
+# two pure functions, so it needs no seam at all -- and it is the one part of either application's
+# sensor handling that a host toolchain can compile, which is exactly why it was split out.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_sensor_mask.c -o $(TEST_DIR)/test_node_sensor_mask -lm
+	@$(TEST_DIR)/test_node_sensor_mask
 # a device header, which is unusual here: it is testable on the host because its whole seam is one
 # gpio pair and a clock, both of which a test can own outright.
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_interface_cart.c -o $(TEST_DIR)/test_interface_cart -lm

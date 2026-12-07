@@ -23,6 +23,7 @@
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #include <assert.h>
+#include <stddef.h> /* offsetof: the station's position in the block is load-bearing, see below */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -53,6 +54,12 @@
 #endif
 
 #define IOTDATA_NODE_SETTINGS_STATE_TAG     0x53455431u /* "SET1" */
+/* THE STATION IS AT OFFSET ZERO AND MUST STAY THERE, because that is the entire mechanism by which a
+   commissioned node survives a version bump of this block -- see _iotdata_node_settings_upgrade()
+   below. It has been the first field in every revision this tree has ever shipped; the assertion is
+   here so that stops being luck. Move it and the build fails, which is the cheapest place to find
+   out: the alternative is finding out when a relay comes back as station 0x001. */
+#define IOTDATA_NODE_SETTINGS_STATION_AT    0u
 /* 3: the receive window became SECONDS. The layout did not move -- same offset, same width -- which
    is exactly why that one had to be bumped: the loader matches on tag, version and size, so without
    it every node already in the field restored a millisecond count as a second count.
@@ -61,7 +68,16 @@
    three scalars beside the table were the same facts said twice. The layout moves, so this bump is
    not optional; and as with 3, the block defaults, the station is the only thing in it that cannot
    be re-derived, and a commissioned node needs commissioning again. That is a visit.
-   WORTH FIXING ONCE RATHER THAN EVERY TIME: the station is the one field whose loss costs a visit,
+   FIXED ONCE RATHER THAN EVERY TIME, 2026-12-07, and NOT the way the paragraph below proposed --
+   which is kept as written because it is the argument that led here, not because it is the answer.
+   A block that must never lose one particular field is not a peculiarity of SETTINGS, so the
+   mechanism is general: iotdata_node_state_insert_upgrade() takes a function that is handed the
+   OLD bytes and a block already holding this build's defaults, and carries across what is worth
+   carrying. See _iotdata_node_settings_upgrade() below, which is this block's, and carries the
+   station and nothing else. A separate state block would have rescued only the one field somebody
+   thought of in advance; this rescues the next one too, and the version bump below becomes what it
+   should always have been -- the loss of things that can be sent again in seconds.
+   THE PROPOSAL AS IT STOOD: the station is the one field whose loss costs a visit,
    and it is the one field that will never change shape. It belongs in a state block of its OWN,
    under its own tag and a version of 1, so that no future layout change here can ever cost that
    visit again. Not done in this step -- it is a separate change and a better-reviewed one. */
@@ -116,6 +132,9 @@ typedef struct {
     uint8_t filter_count;
     iotdata_node_settings_filter_t filter[IOTDATA_NODE_SETTINGS_FILTER_MAX];
 } iotdata_node_settings_t;
+
+_Static_assert(offsetof(iotdata_node_settings_t, station) == IOTDATA_NODE_SETTINGS_STATION_AT, "the station must stay at offset 0: a version upgrade recovers it from there and nowhere else");
+_Static_assert(sizeof(((iotdata_node_settings_t *)0)->station) == sizeof(uint16_t), "the station must stay a uint16_t: an upgrade reads exactly this many bytes out of the old block");
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE DEFAULTS UNDER THE SETTINGS
@@ -396,11 +415,45 @@ static inline void iotdata_node_settings_freeze(const iotdata_node_settings_t *c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE ONE FIELD WORTH A MIGRATION, and the worked example of how this block is upgraded.
+ *
+ * Every other thing in here can be re-derived: a reporting cadence is sent again, a filter row is
+ * set again, both over the air and in seconds. The STATION cannot, and not because it is precious --
+ * because it is this node's ADDRESS. A node that comes back on the default station does not answer
+ * to the identity every downlink is addressed to, so the channel an operator would use to fix it is
+ * the thing that just broke. That is the difference between a command and a visit, and it is the
+ * whole reason this function exists.
+ *
+ * SO IT READS THE FIRST TWO BYTES AND NOTHING ELSE. There is no old struct here and there must not
+ * be: the saved block may have been written by any version this tree has shipped, and the next bump
+ * replaces the flat struct with a record image entirely. What survives all of that is the station's
+ * OFFSET, which is zero, asserted at the top of this file -- so the only assumption made about a
+ * stranger's bytes is the one the build refuses to let anybody break.
+ *
+ * AND IT IS CHECKED, because this is a flash part speaking. A station must be assignable to be
+ * worth taking: zero is "never commissioned" and the reserved top of the range is not an identity.
+ * Anything else and the default stands -- a node on a station that was never its own is worse off
+ * than a node that has to be re-commissioned, since it would answer to somebody else's name.
+ *
+ * IDEMPOTENT, as the contract requires: it reads, validates and assigns, and running it again on the
+ * same bytes assigns the same value. It runs on every boot until the tick has rewritten the image. */
+static inline bool _iotdata_node_settings_upgrade(void *const data, const uint16_t size, const void *const old, const uint16_t old_size, const uint16_t old_version) {
+    (void)old_version; /* every version so far has carried the station in the same two bytes */
+    if (data == NULL || old == NULL || size < sizeof(iotdata_node_settings_t) || old_size < sizeof(uint16_t))
+        return false;
+    uint16_t station = 0;
+    memcpy(&station, (const uint8_t *)old + IOTDATA_NODE_SETTINGS_STATION_AT, sizeof(station));
+    if (station == 0u || station > IOTDATA_STATION_ASSIGNABLE_MAX)
+        return false; /* never commissioned, or not a station an installer could have assigned */
+    ((iotdata_node_settings_t *)data)->station = station;
+    return true;
+}
+
 static inline bool iotdata_node_settings_attach(iotdata_node_settings_t *const s, iotdata_node_state_t *const state) {
     assert(s);
     if (state) {
         iotdata_node_settings_freeze(s);
-        return iotdata_node_state_insert(state, IOTDATA_NODE_SETTINGS_STATE_TAG, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), &_iotdata_node_settings_default);
+        return iotdata_node_state_insert_upgrade(state, IOTDATA_NODE_SETTINGS_STATE_TAG, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), &_iotdata_node_settings_default, _iotdata_node_settings_upgrade);
     }
     return false;
 }
@@ -409,7 +462,7 @@ static inline bool iotdata_node_settings_attach_as(iotdata_node_settings_t *cons
     assert(s);
     if (state && defaults) {
         *defaults = *s;
-        return iotdata_node_state_insert(state, tag, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), defaults);
+        return iotdata_node_state_insert_upgrade(state, tag, IOTDATA_NODE_SETTINGS_STATE_VERSION, s, sizeof(*s), defaults, _iotdata_node_settings_upgrade);
     }
     return false;
 }

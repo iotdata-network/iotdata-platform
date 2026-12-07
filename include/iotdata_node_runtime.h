@@ -1388,7 +1388,6 @@ static inline void _iotdata_node_do_action(iotdata_node_t *const n, const uint8_
     }
 }
 
-
 /* A QUESTION ARRIVED. Its own function since the split (2026-11-27), because it is its own TLV --
    and the halves were always independent anyway: nothing in here looked at a command and nothing in
    the command loop looked at a request. They shared one loop only because they shared one type.
@@ -1583,6 +1582,20 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
                 n->cfg->content(t->raw, t->length, now_ms);
                 IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
+            } else if (t->type == IOTDATA_NODE_TLV_DISCRIMINATOR) {
+                /* A HASH-CHANGER, AND THERE IS NOTHING TO DO WITH IT -- which is exactly why the type is
+                   named here rather than left to fall through. The frame it rode in on has already
+                   done its whole job: its bytes differed, so iotdata_node_down_acted() did not
+                   recognise it as a repeat, so the commands beside it in this same frame were acted
+                   on. Counting it UNKNOWN would report a protocol error where none happened, and
+                   would mean every deliberate retry an operator makes bumps a counter that is meant
+                   to say "a manager is speaking a dialect I do not have".
+                 *
+                 * THE FORMAT IS NOT CHECKED, unlike every arm above, and deliberately: those pass
+                 * the value to a parser and so must know it is raw. Nothing reads this value, ever
+                 * (iotdata_node_down.h says why at length), so the TYPE alone is the instruction.
+                 *
+                 * `acted` IS NOT SET. A frame carrying only a discriminator asked for nothing. */
             } else {
                 n->stat_unknown++;
                 /* THE ONE THAT MATTERS MOST HERE: a TLV this node has no handler for. The counter

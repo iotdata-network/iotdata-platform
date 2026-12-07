@@ -222,7 +222,7 @@ static inline void iotdata_node_diagnostics_node_text(__attribute__((unused)) co
 #define IOTDATA_NODE_DIAG(subject, event, station, len, result)        iotdata_node_diagnostics_node((uint8_t)(subject), (event), (uint16_t)(station), (uint16_t)(len), (result), 0u)
 /* THE SCHEDULER'S OWN, because WHY a report fired is the question a cadence log exists to answer,
    and `trigger` is the only field that says it: at-startup, on-period, on-change, on-event. */
-#define IOTDATA_NODE_DIAG_SCHEDULE(subject, trigger, len, result)          iotdata_node_diagnostics_node((uint8_t)(subject), IOTDATA_NODE_BB_ND_REPORT, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)(len), (result), (uint8_t)(trigger))
+#define IOTDATA_NODE_DIAG_SCHEDULE(subject, trigger, len, result)      iotdata_node_diagnostics_node((uint8_t)(subject), IOTDATA_NODE_BB_ND_REPORT, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)(len), (result), (uint8_t)(trigger))
 #define IOTDATA_NODE_DIAG_CONSOLE(verb, argc, subject, result)         iotdata_node_diagnostics_node_console_event((verb), (uint8_t)(argc), (uint8_t)(subject), (result))
 #define IOTDATA_NODE_DIAG_SETTINGS(event, key, subject, value, result) iotdata_node_diagnostics_node_settings((event), (int16_t)(key), (uint8_t)(subject), (uint32_t)(value), (result))
 #define IOTDATA_NODE_DIAG_TEXT(subject, key, value)                    iotdata_node_diagnostics_node_text((uint8_t)(subject), (key), (value))

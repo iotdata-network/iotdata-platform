@@ -238,19 +238,19 @@ static inline void iotdata_node_diagnostics_power_detail(__attribute__((unused))
 #define IOTDATA_NODE_BB_PW_RAIL_SUPPLY 1u /* the regulated rail it feeds -- what the BOD watches  */
 
 typedef struct {
-    bool present;    /* is the store actually fitted: a node may run without one               */
-    uint8_t chem;    /* IOTDATA_NODE_BB_PW_CHEM_*: the CALLER maps its own battery type onto it */
-    uint8_t cells;   /* in series                                                              */
-    int32_t min_mv;  /* the usable floor and ceiling, which are a property of the PROFILE and   */
-    int32_t max_mv;  /* of temperature, so the caller resolves them rather than this layer      */
+    bool present;   /* is the store actually fitted: a node may run without one               */
+    uint8_t chem;   /* IOTDATA_NODE_BB_PW_CHEM_*: the CALLER maps its own battery type onto it */
+    uint8_t cells;  /* in series                                                              */
+    int32_t min_mv; /* the usable floor and ceiling, which are a property of the PROFILE and   */
+    int32_t max_mv; /* of temperature, so the caller resolves them rather than this layer      */
     uint32_t capacity_mah;
-    uint16_t ratio_x100; /* how it is measured, and ..                                          */
-    int16_t offset_mv;   /* .. its calibration, so the numbers stay trustworthy later           */
-    uint8_t pct_low;     /* the two thresholds, because WHERE low is belongs to the pack and the */
-    uint8_t pct_critical; /* application, not here                                              */
-    int32_t supply_nominal_mv;  /* what the regulator makes                                     */
-    const char *measured;       /* a PWD for the store: "gpio0/100nf", or NULL                  */
-    const char *supply_floor;   /* a PWD for the supply: "lvl7", or NULL                        */
+    uint16_t ratio_x100;       /* how it is measured, and ..                                          */
+    int16_t offset_mv;         /* .. its calibration, so the numbers stay trustworthy later           */
+    uint8_t pct_low;           /* the two thresholds, because WHERE low is belongs to the pack and the */
+    uint8_t pct_critical;      /* application, not here                                              */
+    int32_t supply_nominal_mv; /* what the regulator makes                                     */
+    const char *measured;      /* a PWD for the store: "gpio0/100nf", or NULL                  */
+    const char *supply_floor;  /* a PWD for the supply: "lvl7", or NULL                        */
 } iotdata_node_bb_power_board_t;
 
 /* WHICH EVENT A READING IS, from the reading and the one before it. The thresholds are arguments
