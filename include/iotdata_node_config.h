@@ -1365,6 +1365,29 @@ static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t si
 
 static bool _iotdata_node_config_written[IOTDATA_NODE_CFG_COUNT];
 
+/* THE WRITTEN SCOPE IS MARKED FROM THE COMMITTED SET, NEVER DURING THE WALK. Fixed 2026-12-07
+   (I.25); it used to set the flag next to the stage call, one record at a time, and that was wrong
+   for a reason the staging API makes plain: a remote write is ALL-OR-NOTHING -- one bad value sets
+   `u.rejected` and commit changes nothing -- so marking as we go named every row of a frame that
+   was then refused in its entirety. `conf written` answered with rows whose values had not moved,
+   which is the one thing a scope must never do, whatever the scope is later decided to mean.
+
+   `u.touched[]` IS THE HONEST SET AND IT IS ALREADY COMPUTED. Commit narrows it from "the update
+   named it" to "and it actually moved" -- it has to, because the notify loop beside it must not
+   announce a value that did not change, and for a string it is the only point where the comparison
+   is still possible. So the answer is a copy, not a second walk of the frame, and it comes out
+   strictly better than the old one: a row written with the value it already held is NAMED by the
+   frame and is not WRITTEN by it, and now says so.
+
+   A REFUSED WRITE LEAVES THE SCOPE EMPTY rather than leaving the previous answer standing. The
+   scope describes the most recent apply and nothing else; "the last write wrote nothing" is true
+   and simple, where a stale answer from an earlier write would be a fresh way of naming rows this
+   write did not touch. It also puts a wholly-refused write and an accepted-but-changed-nothing
+   write on the same footing, which is what an operator reading the two cases would expect.
+
+   This does NOT settle what the scope should BE -- see I.25, where the useful question is "what has
+   been chosen here, as against what this firmware would have defaulted to", which needs a flag in
+   the image. This only stops the present answer being false. */
 static inline bool iotdata_node_config_apply(const uint8_t *const buf, const size_t len, datastore_t *const ds, bool *const reboot_out) {
     iotdata_node_config_update_t u;
     iotdata_node_config_update_begin(&u, true);
@@ -1376,13 +1399,15 @@ static inline bool iotdata_node_config_apply(const uint8_t *const buf, const siz
         const size_t n = iotdata_node_config_record_read(buf + at, len - at, &id, &i, &v);
         if (n == 0)
             break;
-        if (i >= 0) {
-            _iotdata_node_config_written[i] = true;
+        if (i >= 0)
             (void)iotdata_node_config_update_stage(&u, id, &v); /* a rejection poisons the whole update */
-        }
         at += n;
     }
-    return iotdata_node_config_update_commit(&u, ds, reboot_out);
+    if (!iotdata_node_config_update_commit(&u, ds, reboot_out))
+        return false; /* nothing moved, so nothing is written: the memset above is the whole answer */
+    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++)
+        _iotdata_node_config_written[i] = u.touched[i];
+    return true;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

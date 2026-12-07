@@ -341,23 +341,26 @@ static void test_filter_excludes_frames(void) {
     blackbox_status_t st;
     CHECK(blackbox_status(&h, &st) && st.inserted == 1 && st.filtered == 1, "the frame was FILTERED rather than dropped, and the ND went in -- two counters, two meanings");
 
-    /* AND THE TRAP THIS TEST FOUND ON ITS FIRST RUN, kept as an assertion because it is silent and
-       it fails in the direction that records everything: blackbox_filter_clear() resets the MODE as
-       well as the tag list. So the obvious order for swapping one filter for another -- set the
-       mode, clear the list, add the new tags -- turns the filter OFF and the node records the lot.
-       A relay told to capture only frames would instead fill its ring with everything it does. */
-    blackbox_filter_clear(&h);
-    CHECK(blackbox_filter_add(&h, "FRX") == 0 && blackbox_filter_add(&h, "FTX") == 0, "and the other way round: only the frames");
-    {
-        blackbox_status_t off;
-        CHECK(iotdata_node_blackbox_node(&h, IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_BB_ND_STARTUP, IOTDATA_NODE_BB_ND_NO_STATION, 0, IOTDATA_NODE_BB_ND_OK, 0) == 0 && blackbox_status(&h, &off) && off.inserted == 2,
-              "with tags added but the MODE left as clear() set it, an ND is RECORDED -- clear() is 'no filter', not 'no tags'");
-    }
-    blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE); /* so the mode goes on AFTER the clear, always */
+    /* THE TRAP THIS TEST FOUND ON ITS FIRST RUN (2026-12-03), AND THE FIX IT NOW PINS (I.14, fixed
+       2026-12-07). `blackbox_filter_clear()` used to reset the MODE as well as the tag list, so the
+       obvious order for swapping one filter for another -- set the mode, clear the list, add the new
+       tags -- turned the filter OFF and the node recorded the lot. A relay told to capture only
+       frames would instead have filled its ring with everything it does, which is also I.11's dump
+       margin going to zero. `clear` empties the LIST now and the mode is a separate decision, so the
+       sequence below does what it reads like.
+
+       THE NUMBERS ARE THE WHOLE ASSERTION, because the shapes are identical either way: pre-fix the
+       mode would be OFF here and BOTH records would go in (inserted 3, filtered 1); post-fix the
+       INCLUDE survives and the ND is turned away (inserted 2, filtered 2). The empty-list case that
+       the fix makes reachable -- a mode set with nothing listed, which records everything rather
+       than going dark -- is pinned in the recorder's own suite, beside the function. */
+    blackbox_filter_mode(&h, BLACKBOX_FILTER_INCLUDE); /* only the frames, please ... */
+    blackbox_filter_clear(&h);                         /* ... forget FRX-as-EXCLUDED ... */
+    CHECK(blackbox_filter_add(&h, "FRX") == 0 && blackbox_filter_add(&h, "FTX") == 0, "the swap: mode, then clear, then the new tags");
     CHECK(iotdata_node_blackbox_frame_rx(&h, 1, 2, -40, f, sizeof(f), IOTDATA_NODE_BB_FR_HEARD) == 0 &&
               iotdata_node_blackbox_node(&h, IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_BB_ND_STARTUP, IOTDATA_NODE_BB_ND_NO_STATION, 0, IOTDATA_NODE_BB_ND_OK, 0) == 0,
           "both are offered");
-    CHECK(blackbox_status(&h, &st) && st.inserted == 3 && st.filtered == 2, "and this time it is the FRAME that was kept and the ND that was filtered");
+    CHECK(blackbox_status(&h, &st) && st.inserted == 2 && st.filtered == 2, "the INCLUDE SURVIVED the clear: the frame was kept and the ND filtered -- pre-fix both went in");
     blackbox_deinit(&h);
 }
 

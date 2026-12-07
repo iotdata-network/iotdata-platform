@@ -234,6 +234,7 @@ static bool _iapp_node_transmit(const uint8_t *const packet, const size_t len);
 static int _iapp_node_config_build(uint8_t *buf, size_t size, iotdata_node_partial_t *partial, const uint8_t *sel, size_t sellen);
 static int _iapp_node_config_build_written(uint8_t *buf, size_t size);
 static bool _iapp_node_config_apply(const uint8_t *buf, size_t len, bool *reboot_out);
+static bool _iapp_node_config_reset(void);
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -379,6 +380,9 @@ static iapp_running_t _iapp_running = {
         .config_build = _iapp_node_config_build,
         .config_build_written = _iapp_node_config_build_written,
         .config_apply = _iapp_node_config_apply,
+        /* NODE/RESET's config half (I.19). Wired beside `config_apply` because it needs the same
+           thing that one does and nothing else: the datastore, which only an app has. */
+        .config_reset = _iapp_node_config_reset,
         .packet_max = LORA_PACKET_SIZE_MAX,
         /* WHAT THIS NODE ORIGINATES: the one variant it encodes its telemetry with. PACKET_VARIANT
            is the including app's -- the same constant its packet_build() hands to
@@ -625,6 +629,14 @@ static int _iapp_node_config_build_written(uint8_t *const buf, const size_t size
 }
 static bool _iapp_node_config_apply(const uint8_t *const buf, const size_t len, bool *const reboot_out) {
     return iotdata_node_config_apply(buf, len, &iapp_state.running->datastore, reboot_out);
+}
+
+/* EVERY ROW BACK TO ITS DEFAULT, AND WRITTEN DOWN. Not routed through `_apply` above: a reset is
+   not a write, so there is no frame to build, nothing to stage and nothing to validate -- and
+   defaulting in RAM without the save would be a reset the next boot undoes. */
+static bool _iapp_node_config_reset(void) {
+    iotdata_node_config_defaults();
+    return iotdata_node_config_save(&iapp_state.running->datastore);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------

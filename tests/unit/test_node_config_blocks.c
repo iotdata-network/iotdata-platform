@@ -239,6 +239,36 @@ static void show_realms(void) {
     printf("\n  %u rows over %d realms\n", (unsigned)IOTDATA_NODE_CFG_COUNT, realms);
 }
 
+/* THE ENABLE ROWS OF EVERY BLOCK AGREE WITH EACH OTHER (I.27, 2026-12-07). `CART_ENABLE` was
+   FLAG_NONE while `DDUP_ENABLE` was FLAG_REBOOT -- two rows of the same kind in two sibling blocks,
+   disagreeing about whether a subsystem may be switched on mid-flight, and one of them had to be
+   wrong. The cart's is FLAG_REBOOT now.
+ *
+ * THIS IS THE ONE PLACE THE QUESTION CAN BE ASKED, which is why the assertion lives here rather
+ * than as a _Static_assert beside either row: no block includes another, so neither header can see
+ * its sibling's flags, and this file is the only translation unit in the tree that composes them
+ * all. It asserts the RELATIONSHIP and not a literal -- "every row named *_ENABLE carries the same
+ * flags" -- so the next block to grow an enable row is held to the convention without an edit, and
+ * a deliberate change of mind has to change them together and say so. */
+static void test_enable_rows_agree(void) {
+    printf("\nevery block's ENABLE row agrees with every other's about mid-flight changes\n");
+    const iotdata_node_config_row_t *first = NULL;
+    for (int i = 0; i < (int)IOTDATA_NODE_CFG_COUNT; i++) {
+        const iotdata_node_config_row_t *const r = &iotdata_node_config_table[i];
+        const size_t n = strlen(r->name);
+        if (n < 7 || strcmp(r->name + n - 7, "_ENABLE") != 0)
+            continue;
+        if (first == NULL) {
+            first = r;
+            continue;
+        }
+        if (r->flags != first->flags)
+            printf("  FAIL: %s has flags 0x%02X and %s has 0x%02X -- one of them is wrong (I.27)\n", r->name, (unsigned)r->flags, first->name, (unsigned)first->flags);
+        CHECK(r->flags == first->flags, "an ENABLE row carries the same flags as every other ENABLE row");
+    }
+    CHECK(first != NULL, "and there is at least one to check, so this is not vacuously true");
+}
+
 int main(void) {
     printf("test_node_config_blocks -- %u rows composed from every block\n", (unsigned)IOTDATA_NODE_CFG_COUNT);
     test_ids_are_unique();
@@ -247,6 +277,7 @@ int main(void) {
     test_bounds_are_ordered();
     test_string_defaults_fit();
     test_every_row_round_trips();
+    test_enable_rows_agree();
     show_realms();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

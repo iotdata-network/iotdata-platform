@@ -149,8 +149,23 @@ static void test_app_commands(void) {
         /* a TSA's own, on a proprietary SUBJECT -- which the old derived scheme could not reach */
         { "calibrate", IOTDATA_NODE_TLV_CONTROL, 0x80, 0x10, IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
         { "boot", IOTDATA_NODE_TLV_CONTROL, 0x80, 0x11, IOTDATA_NODE_CONTROL_ARG_NONE, 0 }, /* redefining a built-in */
+        /* AND THE SAME THING SPELLED THE DOCUMENTED WAY, which is the entry an application actually
+           writes: `_APP(key)` is the app's half of the table macros and is the only one the header
+           does NOT #undef, precisely so a device can spell this. It is here to be COMPILED -- the
+           recipe at iotdata_node_control_init() is the one documented road to a named application
+           verb (I.20, kept and documented 2026-12-07 rather than deleted), and a documented road
+           nothing drives rots silently. If a tidy-up ever folds `_APP` into the #undef block
+           beside its two siblings, this line stops building and says so. */
+        { "measure", _APP(0x00), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     };
     iotdata_node_control_init(app, (uint8_t)(sizeof(app) / sizeof(app[0])));
+
+    /* THE SHAPE `_APP` PRODUCES, asserted rather than assumed: an application command carries its
+       own KEY as the subject and NO action, because the platform never looks inside its value. That
+       is what distinguishes it from the proprietary-subject entries above, which do carry one. */
+    const iotdata_node_control_command_t *const m = iotdata_node_control_find("measure");
+    CHECK(m != NULL && iotdata_node_control_tlv(m) == (uint8_t)IOTDATA_NODE_TLV_CONTROL, "an _APP entry travels as CONTROL, which is the application's half of the split");
+    CHECK(m != NULL && m->subject == 0x00 && m->action == 0, "carrying the app's own key as the subject, and no action for the platform to read");
 
     const iotdata_node_control_command_t *const c = iotdata_node_control_find("calibrate");
     CHECK(c != NULL && c->subject == 0x80 && c->action == 0x10, "the device's own command is found");

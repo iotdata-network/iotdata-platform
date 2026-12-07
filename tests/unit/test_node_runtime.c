@@ -202,6 +202,23 @@ static int count_group(const uint8_t *raw, uint8_t rlen, int mesh) {
             n++;
     return n;
 }
+/* --- NODE/RESET's fixtures (I.19, 2026-12-07) ------------------------------------------------
+   Counters rather than flags, so "called once" is distinguishable from "called at all" -- the
+   ordering claim below needs to know that the app's hook ran AFTER the clears and exactly once. */
+static int rs_config_resets = 0, rs_app_resets = 0, rs_last_scope = -1;
+static bool rs_config_reset_cb(void) {
+    rs_config_resets++;
+    return true;
+}
+static void rs_app_reset_cb(const uint8_t scope) {
+    rs_app_resets++;
+    rs_last_scope = (int)scope;
+}
+static void rs_zero(void) {
+    rs_config_resets = rs_app_resets = 0;
+    rs_last_scope = -1;
+}
+
 #define CHECK(c, m) \
     do { \
         if (!(c)) { \
@@ -958,6 +975,118 @@ int main(void) {
         iotdata_node_process_control(&n, buf, 4u, 0u, NULL);
         CHECK(true, "a caller that cannot reboot may pass no flag: that one IS optional");
         CHECK(true, "every void call above returned");
+    }
+
+    /* --- NODE/RESET: THE TOKEN, THE SCOPE, AND WHAT SURVIVES (I.19, built 2026-12-07) --------
+       The action was declared, advertised and implemented NOWHERE for as long as the NODE
+       subsystem existed, so there was nothing to assert; these are the three decisions it was
+       waiting on, each pinned where a later reading of "wipe everything" would change it back. */
+    printf("\nNODE/RESET: an identity token, two scopes, and a station that survives both\n");
+    {
+        /* [action][token:u16][scope] -- the value a REQUEST carries under key = SUBJECT_NODE. */
+#define RESET_VAL(tok, scope) \
+    (const uint8_t[]) { \
+        IOTDATA_NODE_ACTION_NODE_RESET, (uint8_t)((tok) >> 8), (uint8_t)(tok), (scope) \
+    }
+        const uint16_t rs_mine = 0x0537u;
+        iotdata_node_settings_t sett;
+        iotdata_node_state_t state;
+        iotdata_node_state_init(&state, NULL, "state"); /* no datastore: the commit cannot persist,
+                                                           which is irrelevant to every claim here */
+        const iotdata_node_params_t resettable = {
+            .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .tx = tx_cb, .settings = &sett, .state = &state, .config_reset = rs_config_reset_cb, .reset = rs_app_reset_cb, .receive_always = true
+        };
+        uint8_t rs_kv[8];
+        iotdata_kvr_t w;
+
+        /* THE HAPPY PATH FIRST, so every refusal below is measured against a known-reachable one. */
+        iotdata_node_init(&n, rs_mine, NULL, 0u);
+        iotdata_node_attach(&n, &resettable);
+        iotdata_node_settings_defaults(&sett, rs_mine);
+        rs_zero();
+        bool rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine, IOTDATA_NODE_RESET_DEFAULTS), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 1 && rs_app_resets == 1, "a reset naming this node's own station runs both halves, once each");
+        CHECK(rs_last_scope == (int)IOTDATA_NODE_RESET_DEFAULTS, "and the app's hook is told WHICH scope, because only it knows what FACTORY means here");
+        CHECK(rb, "and it always reboots: every subsystem was initialised from values that have just gone");
+        /* THE STATION SURVIVES, which is the narrowing of "wipe everything" and the one claim that
+           costs a site visit if it is ever quietly widened. */
+        CHECK(iotdata_node_settings_station(&sett) == rs_mine, "the station id SURVIVES a reset -- losing it would turn one frame into a van journey");
+
+        /* A BROADCAST ASKS EVERY NODE TO CHECK A NUMBER THAT MATCHES AT MOST ONE, which is the
+           entire purpose of the token: addressed_to() admits a broadcast as readily as a directed
+           frame, so without this one frame would factory-reset a site. */
+        rs_zero();
+        rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(IOTDATA_STATION_BROADCAST, IOTDATA_NODE_RESET_FACTORY), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 0 && rs_app_resets == 0 && !rb, "a reset whose token is the BROADCAST id clears nothing and does not reboot");
+        CHECK(n.stat_refused > 0, "and is REFUSED, not counted unknown: the verb exists, it ran, and it declined");
+
+        /* ANOTHER NODE'S ID IS THE SAME REFUSAL, said separately because the broadcast case could
+           pass on a bounds check alone and this one cannot. */
+        rs_zero();
+        rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine + 1u, IOTDATA_NODE_RESET_DEFAULTS), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 0 && rs_app_resets == 0 && !rb, "a reset naming a DIFFERENT station clears nothing");
+
+        /* AN UNKNOWN SCOPE IS REFUSED RATHER THAN TREATED AS ONE OF THE TWO, because guessing
+           between "defaults" and "wipe everything" is the one guess with a wrong answer. */
+        rs_zero();
+        rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine, 0x7Fu), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 0 && rs_app_resets == 0 && !rb, "a scope that is neither factory nor defaults is refused, not rounded to one of them");
+
+        /* A TRUNCATED ARGUMENT IS REFUSED, which matters because a 1-byte value would otherwise read
+           a token out of whatever followed it in the frame. */
+        rs_zero();
+        rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine, IOTDATA_NODE_RESET_DEFAULTS), 2u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 0 && rs_app_resets == 0 && !rb, "a value too short to hold [token:u16][scope:u8] is refused rather than read past");
+
+        /* FACTORY REACHES THE APP AS FACTORY. The platform's own two clears are identical for both
+           scopes -- the difference IS what the app does with the word. */
+        rs_zero();
+        rb = false;
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine, IOTDATA_NODE_RESET_FACTORY), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_last_scope == (int)IOTDATA_NODE_RESET_FACTORY && rb, "FACTORY reaches the app's hook as FACTORY, and reboots like the other one");
+        CHECK(iotdata_node_settings_station(&sett) == rs_mine, "and the station survives FACTORY too -- 'wipe everything' stops short of the one thing that cannot be restored remotely");
+
+        /* A NODE WITH NO STATION CANNOT BE RESET, because there is no token it could check against
+           -- and nothing a freshly-commissioned node holds is worth clearing anyway. */
+        rs_zero();
+        rb = false;
+        iotdata_node_init(&n, 0u, NULL, 0u);
+        iotdata_node_attach(&n, &resettable);
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(0u, IOTDATA_NODE_RESET_DEFAULTS), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rs_config_resets == 0 && rs_app_resets == 0 && !rb, "a node with no station of its own refuses: a token it cannot check is not a guard");
+
+        /* AND A NODE THAT WIRED NEITHER HOOK STILL RESETS AND STILL REBOOTS, rather than refusing.
+           Each piece is optional and absent means "this node has none" -- a sensor with no config
+           table must not have its reset fail on the strength of not having one. */
+        rs_zero();
+        rb = false;
+        const iotdata_node_params_t bare = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .tx = tx_cb, .receive_always = true };
+        iotdata_node_init(&n, rs_mine, NULL, 0u);
+        iotdata_node_attach(&n, &bare);
+        iotdata_kvr_init(&w, rs_kv, sizeof(rs_kv));
+        iotdata_kvr_add(&w, IOTDATA_NODE_SUBJECT_NODE, RESET_VAL(rs_mine, IOTDATA_NODE_RESET_DEFAULTS), 4u);
+        iotdata_node_process_request(&n, rs_kv, w.len, 0u, &rb);
+        CHECK(rb, "a node with no settings, no config and no hooks accepts a reset and reboots -- absent is not refused");
+#undef RESET_VAL
     }
 
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);

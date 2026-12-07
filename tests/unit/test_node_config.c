@@ -242,20 +242,27 @@ int main(void) {
     /* --- THE WRITTEN SCOPE, which had no unit test and no caller until 2026-12-07 -------------
        AND WHAT IT ACTUALLY MEANS IS NOT WHAT ITS NAME SUGGESTS, which is why writing this test was
        worth more than the checks in it. `written` is CLEARED AT THE START OF EVERY `apply` and set
-       per record in that one frame, so the scope answers:
+       from the COMMITTED set when that apply succeeds, so the scope answers:
 
-           "which rows did the most recent OVER-THE-AIR write name?"
+           "which rows did the most recent OVER-THE-AIR write actually change?"
 
        and NOT "which rows differ from their defaults", nor "which rows has anybody ever changed".
-       Three things follow, and each is asserted below:
+       Four things follow, and each is asserted below:
          - a LOCAL write (console, or C through update_begin/stage/commit) never appears here at all;
          - the answer does not survive a reboot, being a plain static array;
-         - and the next write REPLACES it rather than adding to it.
+         - the next write REPLACES it rather than adding to it;
+         - and a row the frame NAMED but did not MOVE -- including every row of a frame that was
+           refused as a whole -- is not in it.
        WHICH IS WHY NOTHING CALLS IT (doc/node.md 1.5 noted the absence without the reason): the
        only party the answer can inform is the manager that just sent the write, and that manager
        already knows what it sent. See I.25 -- the scope an operator actually wants is "what has
-       been chosen here", which needs a flag in the IMAGE and is a decision, not a patch. */
-    printf("\nthe WRITTEN scope: the rows the last over-the-air write named\n");
+       been chosen here", which needs a flag in the IMAGE and is a decision, not a patch.
+
+       THE LAST OF THE FOUR WAS A DEFECT UNTIL 2026-12-07 and is the reason this group grew: the
+       flag was set beside the `stage` call as the frame was walked, before the commit that decides
+       whether any of it happens. A remote write is all-or-nothing, so one bad value refused the lot
+       and left every row of that frame marked written. Those two assertions are at the end. */
+    printf("\nthe WRITTEN scope: the rows the last over-the-air write actually changed\n");
     {
         uint8_t w[IOTDATA_NODE_CONFIG_IMAGE_MAX];
         iotdata_node_config_defaults();
@@ -320,6 +327,46 @@ int main(void) {
         rec[2] = 21u;
         CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "one more write, to have something to encode");
         CHECK(iotdata_node_config_encode_written(w, 2) == 0, "a buffer that cannot hold the record yields nothing, not a fragment");
+
+        /* NAMED IS NOT WRITTEN. The row above now holds 21; naming it again with 21 is a frame that
+           is accepted, changes nothing, and must therefore record nothing. This is the behaviour
+           that falls out of marking from the committed set -- the old code marked on sight and
+           could not tell the two apart -- and it is the cheap half of the assertion below. */
+        CHECK(iotdata_node_config_u8(LORA_CHANNEL) == 21, "the row holds what the last write left");
+        rec[0] = (uint8_t)IOTDATA_NODE_CFG_LORA_CHANNEL;
+        rec[1] = 1u;
+        rec[2] = 21u; /* the value it already holds */
+        CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "a write naming a row with the value it ALREADY holds is accepted");
+        CHECK(iotdata_node_config_encode_written(w, sizeof(w)) == 0, "and records NOTHING: a row the frame named but did not move was not written by it");
+
+        /* AND THE DEFECT ITSELF (I.25, fixed 2026-12-07): A WHOLLY REFUSED WRITE RECORDS NOTHING.
+           A remote write is all-or-nothing, so a frame carrying one bad value changes no row at
+           all -- and the old code, marking beside the `stage` call as it walked, had already named
+           every row in it. `conf written` then answered with rows whose values had not moved, which
+           is wrong under every option I.25 leaves open for what the scope should mean.
+
+           THE SCOPE IS LOADED FIRST, deliberately: an empty answer proves nothing against a scope
+           that was already empty, so the assertion needs a non-empty starting point to be about
+           this write at all (doc/node.md rule 22 -- every absence assertion owes a positive one). */
+        rec[0] = (uint8_t)IOTDATA_NODE_CFG_LORA_CHANNEL;
+        rec[1] = 1u;
+        rec[2] = 22u;
+        CHECK(iotdata_node_config_apply(rec, 3u, &ds, &rb), "a good write, to put something in the scope");
+        CHECK(iotdata_node_config_encode_written(w, sizeof(w)) > 0, "the scope is NOT empty going in, so what follows is this write's doing");
+
+        const uint16_t was_period = iotdata_node_config_u16(TX_PERIOD_S);
+        uint8_t bad[8];
+        bad[0] = (uint8_t)IOTDATA_NODE_CFG_TX_PERIOD_S; /* a good row ... */
+        bad[1] = 2u;
+        bad[2] = 0u;
+        bad[3] = 100u;
+        bad[4] = (uint8_t)IOTDATA_NODE_CFG_LORA_CHANNEL; /* ... and a bad one, 200 against a max of 83 */
+        bad[5] = 1u;
+        bad[6] = 200u;
+        CHECK(!iotdata_node_config_apply(bad, 7u, &ds, &rb), "a frame carrying one out-of-range value is refused as a whole");
+        CHECK(iotdata_node_config_u16(TX_PERIOD_S) == was_period, "so even the GOOD row in it did not take");
+        CHECK(iotdata_node_config_u8(LORA_CHANNEL) == 22, "and the bad row certainly did not");
+        CHECK(iotdata_node_config_encode_written(w, sizeof(w)) == 0, "and NO row of it is in the written scope: pre-fix this named both of them");
     }
 
     datastore_close(&ds);

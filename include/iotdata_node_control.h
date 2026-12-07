@@ -23,6 +23,24 @@
 // TSA's "calibrate", say). The built-ins are searched FIRST, so an application cannot quietly
 // shadow `boot` or `stat` and leave an operator holding a word that means something else here.
 //
+// AND NOTHING IN THE TREE CALLS IT, which was raised as I.20 (2026-12-06) with "probably delete it"
+// as the leaning. Kept deliberately on 2026-12-07, because the hook is right and what was missing
+// was this paragraph. A device DOES get to name its own verb; the reason none has is that a name
+// has to be known by whoever TYPES it, and that is three places rather than one:
+//
+//   1. the DEVICE, so its own console resolves the word (`iotdata_node_control_init` here);
+//   2. the GATEWAY's C resolver, which is this same table in that binary -- so the same call again,
+//      in a build that has no business knowing a particular device's private keys;
+//   3. the control tool's JS table, a second vocabulary entirely, which `control/ make check`
+//      guards against drift and cannot invent an entry for a word it has never heard of.
+//
+// Which is why `ctrl-send <key>=<hex>` exists and is the road every application command takes
+// today: a key and some bytes need no vocabulary anywhere, exactly as `conf-set` writes rows the
+// gateway has no table for. The NAME is worth its three registrations only for a verb an operator
+// types often enough to resent spelling in hex -- so the hook is for a device that has earned one,
+// not the default way to add a command. `_APP(key)` below is how such an entry is written, and it
+// has no user for the same reason this function has none.
+//
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -406,6 +424,23 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
        away with it only because a console BUILTIN shadows it. This way `node rollback` works, the
        `node` usage lists it, and the wire name matches its subject. */
     { "node-rollback", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_ROLLBACK), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    /* TWO WORDS FOR ONE ACTION, and the scope rides in `fixed` rather than being typed (2026-12-07,
+       I.19). `ARG_STATION` already emits exactly what the action has always documented -- "args:
+       identity token, then RESET_*", i.e. { u16 station, u8 action-fixed-by-the-command } -- so
+       reset needed no new argument kind at all, which is the strongest evidence that the token being
+       a station id is the shape the protocol was written expecting.
+     *
+     * THE STATION TYPED IS THE TARGET'S OWN, which reads as a redundancy and is the guard: a node
+       refuses unless the token equals its own id, so a BROADCAST reset asks every node to check a
+       number that can match at most one of them. Saying it twice -- once to address the frame, once
+       inside it -- is how one frame is stopped from clearing a site.
+     *
+     * AND WHY TWO NAMES RATHER THAN `node-reset <station> <factory|defaults>`: an operator who
+       mistypes the scope word in a verb that cannot be undone gets the WRONG RESET, and the
+       vocabulary has no way to ask twice. Two words means the irreversible one has to be named in
+       full, and `node-reset-defaults` cannot be reached by a typo in `node-reset-factory`. */
+    { "node-reset-defaults", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_RESET), IOTDATA_NODE_CONTROL_ARG_STATION, IOTDATA_NODE_RESET_DEFAULTS },
+    { "node-reset-factory", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_RESET), IOTDATA_NODE_CONTROL_ARG_STATION, IOTDATA_NODE_RESET_FACTORY },
     /* --- content -----------------------------------------------------------------------------
        The store's words that have a wire equivalent. `insert` and `download` are NOT here and
        never will be in this shape: both are a byte stream, and the wire's answer to that is the
@@ -425,6 +460,12 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "mesh-peers-clear", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "mesh-peers-dump", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
 
+/* `_REQ` AND `_CMD` GO AND `_APP` STAYS, which looks like an oversight and is the point: those two
+   write entries for THIS table and nothing outside it may add one, while `_APP` writes an entry for
+   an application's own table -- the one it hands to iotdata_node_control_init(). A device cannot
+   spell its entry without it, so it survives the header deliberately. (Noted 2026-12-07 with I.20,
+   because the next reader tidying up three macros into one #undef block would break the only
+   documented way to name an application verb, and nothing in the tree would fail.) */
 #undef _REQ
 #undef _CMD
 };
@@ -439,6 +480,33 @@ static uint8_t _iotdata_node_control_app_count = 0;
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* REGISTER A DEVICE'S OWN NAMED VERBS. Call once at startup, before anything resolves a word; the
+   table must outlive the call, so it is a file-scope `static const` and never a local. Passing NULL
+   deregisters, which is what the unit suite does between cases.
+
+     *     static const iotdata_node_control_command_t app_commands[] = {
+     *         { "calibrate", _APP(APP_CONTROL_CALIBRATE), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+     *     };
+     *     iotdata_node_control_init(app_commands, 1);
+     *
+     * (THE ` * ` PREFIXES ON THOSE FOUR LINES ARE LOAD-BEARING, which is worth one sentence because
+     * removing them looks like tidying. `control/ make check` finds this file's vocabulary with
+     * `grep -oE "^[[:space:]]+\{ \"[a-z-]+\""`, so an example indented like a table entry IS a
+     * table entry to it -- and the first draft of this comment duly failed the check with
+     * `calibrate` reported as a verb the node has and the control tool does not offer. The checker
+     * is right to be literal; the example just has to not impersonate the thing it describes.)
+
+   WHAT IT BUYS AND WHAT IT DOES NOT. It makes the WORD resolvable in this binary -- nothing more.
+   It does not advertise the command: the node's CONTROL inventory is `control_app_keys`, which the
+   application states separately (a pointer inside a const `node_config`, so it comes through a
+   pre-include macro and not through this call). It does not teach the gateway or the control tool
+   the word either; see the three registrations in this file's banner, which is also why no caller
+   exists. A device whose verb is not worth all three uses `ctrl-send <key>=<hex>` and needs none of
+   this. Both halves are deliberate as of 2026-12-07 (I.20): keep the mechanism, document the cost.
+
+   THE BUILT-INS WIN A COLLISION, by search order in iotdata_node_control_find() rather than by any
+   check here -- so registering "boot" is not refused, it is simply never reached, and an operator
+   keeps the meaning the platform gave the word. */
 static inline void iotdata_node_control_init(const iotdata_node_control_command_t *const app, const uint8_t count) {
     _iotdata_node_control_app = app;
     _iotdata_node_control_app_count = (app != NULL) ? count : 0;

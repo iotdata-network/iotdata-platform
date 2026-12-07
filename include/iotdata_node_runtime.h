@@ -148,6 +148,27 @@ typedef iotdata_node_control_result_t (*iotdata_node_control_fn)(uint16_t statio
    did. */
 typedef iotdata_node_control_result_t (*iotdata_node_control_app_fn)(uint16_t station, uint8_t key, const uint8_t *val, uint8_t vlen, uint32_t now_ms, const char **reason);
 
+/* NODE/RESET'S TWO SEAMS (2026-12-07, I.19). The action was declared, advertised and implemented
+   nowhere for as long as the NODE subsystem existed; these are what it needed.
+ *
+ * `config_reset` IS THE CONFIG TABLE'S, and it is a callback for the reason `config_apply` is one:
+   the table is a compile-time X-macro this header cannot see, and the DATASTORE it persists to is
+   the application's. The platform decides that a reset happens and in what order; the app is the
+   only party that can write the result down. An app with no config leaves it NULL and a reset
+   simply has no config half, which is the truth for a node with no table.
+ *
+ * `reset` IS THE APPLICATION'S OWN ACTIVITIES, and it runs AFTER the platform's clears, never
+   before -- Matt's requirement, 2026-12-06: "the app might want to do some activities as well as
+   clear out config data", acting on a defaulted state rather than racing the clears. It is also
+   where FACTORY's wider scope lives: the content store and the recorder are both the app's handles
+   (the same reason `content` and `diag` are callbacks), so the platform passes the SCOPE and the
+   app clears what it owns. A node with nothing of its own leaves it NULL.
+ *
+ * NEITHER RETURNS A REBOOT REQUEST, because a reset always reboots and the decision is not the
+   app's to make. See iotdata_node_reset(). */
+typedef bool (*iotdata_node_config_reset_fn)(void);
+typedef void (*iotdata_node_reset_fn)(uint8_t scope);
+
 /* THE FILTER POLICY MOVED, so put it where it is used (2026-12-06). The rows live in SETTINGS and
    the live table is the APPLICATION's -- `filter_t` is above this header, deliberately, and a node
    header that reached into it would be a platform header depending on one of its own callers. So
@@ -299,6 +320,14 @@ typedef struct {
     /* Optional: just the rows the last write named (iotdata_node_config_encode_written), which is what
        a write is answered with. Absent, the answer is the whole table, as it always was. */
     int (*config_build_written)(uint8_t *buf, size_t size);
+    /* Optional: put every row back to its default AND PERSIST THAT, for NODE/RESET. Separate from
+       `config_apply` because it is not a write -- there is no frame, no staging and no validation
+       to do, and routing it through apply would mean building a frame naming every row in the table
+       just to say "all of them". A node with a table but no reset seam keeps its config across a
+       RESET, which is why this is wired wherever `config_apply` is. */
+    iotdata_node_config_reset_fn config_reset;
+    /* Optional: the application's own half of a RESET, run after the platform's clears. */
+    iotdata_node_reset_fn reset;
 
     /* Optional: where a CONTENT TLV goes. A CALLBACK AND NOT A CALL INTO THE MODULE, even though
        the offers table happens to be visible from here by include order, because this header is
@@ -1354,6 +1383,119 @@ static inline void iotdata_node_process_config(iotdata_node_t *const n, const ui
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* NODE/RESET -- BUILT 2026-12-07, after being declared, advertised and implemented nowhere since
+ * the NODE subsystem existed (I.19). Three decisions had been reserved and all three are made here.
+ *
+ * THE IDENTITY TOKEN IS THE NODE'S OWN STATION ID, which is the one fact a BROADCAST cannot carry.
+ * That is the whole job of the argument: `addressed_to()` admits a broadcast frame as readily as a
+ * directed one, so without a token a single frame would factory-reset a site. A sender must know
+ * WHICH node it is resetting, and a sender that does cannot be addressing all of them. It is not a
+ * secret and is not pretending to be one -- anything on the air can read a station id off any frame
+ * the node sends -- so this is a guard against breadth and accident, never against an attacker.
+ * See `args` below for why it is not merely a confirm byte: a constant would be satisfied by every
+ * node at once, which is precisely the case being excluded.
+ *
+ * A NODE WITH NO STATION OF ITS OWN CANNOT BE RESET, and refuses saying so. There is no token it
+ * could check against, and a node that has not been commissioned has nothing worth clearing.
+ *
+ * WHAT EACH SCOPE CLEARS, the second reserved decision:
+ *
+ *   RESET_DEFAULTS  the settings block and the config table, both persisted.
+ *   RESET_FACTORY   those, plus whatever the application owns -- its content store and its
+ *                   recorder -- through the `reset` hook, which is told the scope.
+ *
+ * THE STATION ID SURVIVES BOTH, and that is a deliberate narrowing of "wipe everything". Losing it
+ * costs a SITE VISIT -- the whole argument of the state-version note in iotdata_node_settings.h --
+ * and a command that can be sent from a warm room must not be able to create a job that needs a
+ * van. A node that comes back defaulted still answers, still reports, and can be configured again
+ * over the air; a node that comes back nameless cannot be reached at all. If an operator genuinely
+ * wants to decommission one, that is a different act and belongs with the hands that will move it.
+ *
+ * IT ALWAYS REBOOTS AND NOTHING GOES OUT FIRST, the third. Reusing the deferred reboot flag that
+ * CONFIG's FLAG_REBOOT already drives means every subsystem is re-initialised from the defaulted
+ * values rather than running on state it read at startup -- which is exactly the disagreement I.27
+ * found in one row, and a reset would otherwise create it across the whole node at once. No report
+ * first: a node mid-reset has nothing trustworthy to say, the transmission would spend a sleepy
+ * node's budget on it, and the restart is observable anyway through the reason it reports next
+ * time. The result still does not reach the operator, which is I.26 and not this.
+ *
+ * THE ORDER IS PLATFORM FIRST, APP SECOND, REBOOT LAST, which was decided before any of the above
+ * (Matt, 2026-12-06): the app's hook acts on a defaulted state instead of racing the clears.
+ *
+ * AND IT IS IN TWO FREE FUNCTIONS, NOT ONE METHOD ON iotdata_node_t, WHICH IS THE POINT. Three
+ * layers service NODE verbs -- this one, `relay_node.h` and `iotdata_gateway_node.h` -- each with
+ * its own state struct, and the two outside this file have historically had to reimplement
+ * everything written here a second and a third time. That is I.10, which has now produced a
+ * surprise five times, and writing `iotdata_node_reset()` as a method on our own struct would have
+ * made this the sixth before it was even finished. So the POLICY takes plain arguments and no node
+ * type at all: `_check` is pure and `_apply` takes the handles every one of the three already has.
+ * A layer supplies its own plumbing and cannot supply its own policy, which is the shape I.10 named
+ * as the fix and this is the first thing built to it. */
+static inline iotdata_node_control_result_t iotdata_node_reset_check(const uint16_t station, const uint8_t *const args, const uint8_t arglen, uint8_t *const scope_out, const char **const reason) {
+    /* [token:u16][scope:u8], big-endian like every multi-byte field on this wire, and the order the
+       action's own declaration has always given: "args: identity token, then RESET_*". */
+    if (args == NULL || arglen < 3u) {
+        *reason = "reset needs [station:u16][scope:u8]: the station is the identity token";
+        return IOTDATA_NODE_CONTROL_RESULT_REFUSED;
+    }
+    const uint16_t token = (uint16_t)(((uint16_t)args[0] << 8) | (uint16_t)args[1]);
+    const uint8_t scope = args[2];
+    if (station == 0u || station >= (uint16_t)IOTDATA_STATION_BROADCAST) {
+        *reason = "this node has no station id of its own, so there is no token it could check";
+        return IOTDATA_NODE_CONTROL_RESULT_REFUSED;
+    }
+    if (token != station) {
+        /* THE REFUSAL A BROADCAST GETS, and the common case this exists for. */
+        *reason = "the identity token is not this node's station id";
+        return IOTDATA_NODE_CONTROL_RESULT_REFUSED;
+    }
+    if (scope != (uint8_t)IOTDATA_NODE_RESET_FACTORY && scope != (uint8_t)IOTDATA_NODE_RESET_DEFAULTS) {
+        *reason = "reset scope must be factory or defaults";
+        return IOTDATA_NODE_CONTROL_RESULT_REFUSED;
+    }
+    if (scope_out)
+        *scope_out = scope;
+    return IOTDATA_NODE_CONTROL_RESULT_DONE;
+}
+
+/* THE CLEARS, IN THE ONE ORDER THEY MAY HAPPEN IN. Every argument is optional except the station:
+   a layer with no settings block passes NULL and gets no settings half, which is the truth for a
+   node that has none, and the same for each hook. */
+static inline void iotdata_node_reset_apply(iotdata_node_settings_t *const settings, iotdata_node_state_t *const state, const uint16_t station, const uint8_t scope, const iotdata_node_filters_fn filters,
+                                            const iotdata_node_config_reset_fn config_reset, const iotdata_node_reset_fn reset) {
+    /* THE SETTINGS BLOCK, keeping the station -- which is what passing it back in means. The commit
+       is not optional: a block defaulted in RAM and not flushed would come back on the next boot as
+       whatever was stored, so a reset that could not persist would be a reset that did not happen,
+       and the node would reboot into the state it was asked to leave. */
+    if (settings && state) {
+        iotdata_node_settings_defaults(settings, station);
+        (void)iotdata_node_settings_commit(settings, state);
+        /* The live filter table is the app's, and the policy it was built from has just gone, so it
+           is told the same way a write tells it. */
+        if (filters)
+            filters(settings);
+    }
+    if (config_reset)
+        (void)config_reset();
+    /* AND THE APPLICATION'S OWN, LAST, on an already-defaulted node. FACTORY's extra scope lives
+       entirely here: the content store and the recorder are the app's handles, not this layer's. */
+    if (reset)
+        reset(scope);
+}
+
+/* This layer's own plumbing over the policy above -- and all a layer should ever have to write. */
+static inline iotdata_node_control_result_t iotdata_node_reset(iotdata_node_t *const n, const uint8_t *const args, const uint8_t arglen, const char **const reason) {
+    assert(n);
+    uint8_t scope = 0;
+    const iotdata_node_control_result_t r = iotdata_node_reset_check(n->station, args, arglen, &scope, reason);
+    if (r != IOTDATA_NODE_CONTROL_RESULT_DONE)
+        return r;
+    iotdata_node_reset_apply(n->cfg->settings, n->cfg->state, n->station, scope, n->cfg->filters, n->cfg->config_reset, n->cfg->reset);
+    return IOTDATA_NODE_CONTROL_RESULT_DONE;
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
 /* ONE SUBSYSTEM VERB: [action][args] under a subject at 0x40 or above. Its own function because
    REQUEST carries it now (2026-12-06) and the relay and the gateway each have a layer that must do
    exactly this; what used to be inline in the CONTROL walk is the body of it. */
@@ -1369,6 +1511,16 @@ static inline void _iotdata_node_do_action(iotdata_node_t *const n, const uint8_
             (void)iotdata_node_firmware_rollback(); /* does not return when it works */
         n->stat_refused++;
         n->refusal = "no fallback image to roll back to";
+    } else if (subject == IOTDATA_NODE_SUBJECT_NODE && action == IOTDATA_NODE_ACTION_NODE_RESET) {
+        const char *reason = NULL;
+        if (iotdata_node_reset(n, args, arglen, &reason) == IOTDATA_NODE_CONTROL_RESULT_DONE) {
+            n->stat_commands++;
+            if (reboot_out) /* ALWAYS, and see iotdata_node_reset for why it is not the app's call */
+                *reboot_out = true;
+        } else {
+            n->stat_refused++;
+            n->refusal = reason ? reason : "refused, without saying why";
+        }
     } else {
         /* not ours: offer it to the app before giving up. A mesh command reaching a node with
         no mesh lands here and is correctly counted unknown. */

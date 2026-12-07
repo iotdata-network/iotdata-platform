@@ -91,8 +91,23 @@ static inline bool iotdata_node_config_cart_changed(__attribute__((unused)) cons
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* CART_ENABLE IS FLAG_REBOOT SINCE 2026-12-07 (I.27), to agree with DDUP_ENABLE -- the same kind of
+   row in the sibling block, which had the considered choice. A subsystem whose init runs ONCE at
+   startup cannot be brought up half-configured by a row written mid-flight, and `cart_init()` takes
+   the pin and the whole config and is never called again. It is also the sharp end of the notify
+   gap: an operator turning the cart off over the air used to get a `conf` reply saying it was off
+   while the rail still came up on schedule. A reboot makes that disagreement impossible rather than
+   merely unlikely, which is the right trade for a row nobody writes in normal running.
+
+   THE OTHER SEVEN ROWS STILL HAVE THAT GAP, and it is not the relay's to close alone:
+   IOTDATA_NODE_CONFIG_CART_NOTIFY defaults to a `return false` stub and no application overrides
+   it -- and neither does any application override DDUP's, so `DDUP_PORT`, `DDUP_PEERS`,
+   `DDUP_DELAY_MS` and `DDUP_HOLD_MS` sit in exactly the same position. Writing one of these rows is
+   accepted, persisted and reported, and the running subsystem is never told. ddup is therefore the
+   right precedent for the ENABLE row above and NOT a counter-example for the rest; whatever answers
+   it answers both blocks at once. Open, as the back half of I.27. */
 #define IOTDATA_NODE_CONFIG_ENTRIES_CART(X) \
-    X(CART_ENABLE, IOTDATA_NODE_CFGID_CART_ENABLE, BOOL, 0, 1, IOTDATA_NODE_CONFIG_CART_ENABLE, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CART_NOTIFY, "enabled") \
+    X(CART_ENABLE, IOTDATA_NODE_CFGID_CART_ENABLE, BOOL, 0, 1, IOTDATA_NODE_CONFIG_CART_ENABLE, IOTDATA_NODE_CONFIG_FLAG_REBOOT, NULL, IOTDATA_NODE_CONFIG_CART_NOTIFY, "enabled") \
     X(CART_INTERVAL_MIN, IOTDATA_NODE_CFGID_CART_INTERVAL_MIN, U16, 0, 10080, IOTDATA_NODE_CONFIG_CART_INTERVAL_MIN, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CART_NOTIFY, \
       "period between windows, measured from the last cut") \
     X(CART_BOOT_S, IOTDATA_NODE_CFGID_CART_BOOT_S, U16, 5, 3600, IOTDATA_NODE_CONFIG_CART_BOOT_S, IOTDATA_NODE_CONFIG_FLAG_NONE, iotdata_node_config_cart_boot_ok, IOTDATA_NODE_CONFIG_CART_NOTIFY, \
