@@ -350,6 +350,60 @@ static inline const char *iotdata_node_control_result_name(const iotdata_node_co
 // THE VOCABULARY
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* --- CONTROL'S KEY REGISTRY: THE PLATFORM'S OPTIONAL FEATURES ----------------------------------
+ *
+ * THE RULE (Matt, 2026-12-08): the platform may go on adding arbitrary OPTIONAL features, as long
+ * as it keeps their keys BELOW 0x80 and non-clashing; an application just includes them, for its
+ * config and its control, and does as it pleases with 0x80 and up. So CONTROL's key space has two
+ * halves, owned by different people:
+ *
+ *   0x00..0x7F   THE PLATFORM'S, allocated in the table below and nowhere else. A feature whose
+ *                mechanism the platform ships -- a driver, a set of named CONFIG rows -- gets its
+ *                verb's key here too, so every application including the feature sends the SAME
+ *                byte and an operator's `ctrl-send` means one thing across the fleet.
+ *   0x80..0xFF   THE APPLICATION'S OWN, for a verb no other implementation could be expected to
+ *                have. Never allocated here; the platform never looks inside its value.
+ *
+ * NOTE THE KEY SPACE IS CONTROL'S ALONE. `_REQ`/`_CMD` put their subject in the same field but
+ * travel as REQUEST, so these numbers never meet RECEIVE's 0x00 or VERSION's 0x01 on the wire --
+ * the TLV type is what separates them, which is what the 2026-11-27 split bought.
+ *
+ * ONE TABLE, THREE READERS, which is the point: the band assertion, the membership test and the
+ * registration guard all expand from this list, so adding a feature is one line and cannot leave a
+ * check behind. (A number per feature header could not do the one thing that matters -- notice a
+ * COLLISION -- because no feature can see the others.)
+ *
+ * BOTH ENTRIES KEEP THE NUMBERS THEY ALREADY HAD, deliberately. Both were declared in the relay as
+ * app-private keys (RELAY_CONTROL_MEASURE 0x00, RELAY_CONTROL_CART 0x01) and both are platform
+ * features by the rule above: cart's driver and its eleven named CONFIG rows are the platform's,
+ * and measure's argument is an IOTDATA_NODE_SENSOR_MASK_*, also the platform's. Allocating them at
+ * their existing values makes this a DECLARATION MOVE WITH NO WIRE CHANGE -- nothing reflashes to
+ * keep talking, and `ctrl-send 0x00=01` means today what it meant yesterday. */
+#define IOTDATA_NODE_CONTROL_PLATFORM_KEYS(X) \
+    X(MEASURE, 0x00, "[mask:u8] of IOTDATA_NODE_SENSOR_MASK_*, 0 or absent = all") \
+    X(CART, 0x01, "[u8] 0 = close, 1 = open the availability window")
+
+#define _IOTDATA_NODE_CONTROL_KEY_ENUM(name, value, doc) IOTDATA_NODE_CONTROL_KEY_##name = (value),
+enum {
+    IOTDATA_NODE_CONTROL_PLATFORM_KEYS(_IOTDATA_NODE_CONTROL_KEY_ENUM)
+};
+
+/* THE PLATFORM'S HALF IS THE PLATFORM'S: an allocation at 0x80 or above would be handing out a
+   number the platform does not own. Generated per entry, so a new line is checked by existing. */
+#define _IOTDATA_NODE_CONTROL_KEY_BAND(name, value, doc) _Static_assert((value) < IOTDATA_NODE_SUBJECT_PROPRIETARY, "a platform CONTROL key must be below 0x80 -- that band is the application's own");
+IOTDATA_NODE_CONTROL_PLATFORM_KEYS(_IOTDATA_NODE_CONTROL_KEY_BAND)
+
+/* IS THIS KEY ONE THE PLATFORM HANDED OUT? Derived from the table, never a second list of numbers
+   -- a mask or a copy here is the shape that drifts (I.10, four times over). */
+static inline bool iotdata_node_control_key_is_platform(const uint8_t key) {
+#define _IOTDATA_NODE_CONTROL_KEY_TEST(name, value, doc) \
+    if (key == (uint8_t)(value)) \
+        return true;
+    IOTDATA_NODE_CONTROL_PLATFORM_KEYS(_IOTDATA_NODE_CONTROL_KEY_TEST)
+#undef _IOTDATA_NODE_CONTROL_KEY_TEST
+    return false;
+}
+
 static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
 
 /* Shorthands, so the table reads as a table rather than as a wall of prefixes. */
@@ -511,7 +565,31 @@ static uint8_t _iotdata_node_control_app_count = 0;
    THE BUILT-INS WIN A COLLISION, by search order in iotdata_node_control_find() rather than by any
    check here -- so registering "boot" is not refused, it is simply never reached, and an operator
    keeps the meaning the platform gave the word. */
+/* THE LINE IS HELD HERE, at the one seam every application's table passes through (I.6, built
+   2026-12-08). Two claims, and each has been violated in this tree:
+
+     A CONTROL KEY is the platform's by allocation or the application's by being 0x80 or above.
+     Anything else is a number nobody owns: it reads as a platform feature to every operator and
+     every tool, and the day the platform allocates it the two verbs answer for each other.
+
+     A SUBSYSTEM ACTION (subject 0x40..0x7F -- NODE, MESH, RECORDER, STORE) must be 0x80 or above
+     when an application registers it. This is the exact shape the cart had until this morning:
+     `RECORDER/0x03`, an application's verb wearing a system action number, declared in the
+     protocol header beside the recorder's own three. Nothing refused it, and the gateway -- which
+     has no cart -- carried a wire encoding for it. A verb no second implementation could be
+     expected to have is not a protocol verb.
+
+   ASSERTED, NOT RETURNED. A table is a compile-time constant in every caller: a bad entry is a
+   programming error present on the first boot and every boot after, not a condition to handle, and
+   a node that quietly dropped the offending row would be a node whose console is missing a verb for
+   reasons nobody can see. See [[iotdata-context-pointer-contract]]'s reasoning -- same class. */
 static inline void iotdata_node_control_init(const iotdata_node_control_command_t *const app, const uint8_t count) {
+    for (uint8_t i = 0; i < ((app != NULL) ? count : (uint8_t)0); i++) {
+        if (app[i].tlv == IOTDATA_NODE_TLV_CONTROL)
+            assert(app[i].subject >= IOTDATA_NODE_SUBJECT_PROPRIETARY || iotdata_node_control_key_is_platform(app[i].subject));
+        else if (app[i].subject >= IOTDATA_NODE_SUBJECT_SUBSYSTEM && app[i].subject < IOTDATA_NODE_SUBJECT_PROPRIETARY)
+            assert(app[i].action >= IOTDATA_NODE_ACTION_PROPRIETARY);
+    }
     _iotdata_node_control_app = app;
     _iotdata_node_control_app_count = (app != NULL) ? count : 0;
 }

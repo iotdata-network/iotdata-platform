@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "iotdata_variant.h"
 #include "iotdata.c"
@@ -72,6 +75,64 @@ static bool console(const char *const line) {
     const int argc = argv_of(line, buf, sizeof(buf), v);
     return iotdata_node_diagnostics_console(1000u, argc, v);
 }
+
+#if IOTDATA_NODE_DIAGNOSTICS
+/* --- `diag panic` CANNOT BE TESTED IN PROCESS, because it works by not returning ------------------
+ *
+ * It is the only recorder word that aborts, and the two things worth pinning are the two a reader
+ * cannot check by eye: that it REALLY goes (a verb that merely logged would be a measurement
+ * instrument that silently measures nothing), and that it WARNS BEFORE IT GOES, in that order.
+ *
+ * THE ORDER IS THE PART WITH HISTORY. The first draft of this verb (2026-12-08) called
+ * iotdata_node_diagnostics_tick() on the way out, meaning to validate the canaries -- and tick
+ * FLUSHES on its own schedule, which would have persisted the staged pool and destroyed the exact
+ * condition the verb exists to create. The fix was "say the line, then go, and nothing else". A
+ * child that aborts without the line having reached the operator is that bug returning.
+ *
+ * WHY A FILE AND NOT THE TEST'S OWN say(): g_said is memory, and the child's memory dies with it.
+ * The emit pointer is the seam, so the child installs one that writes THROUGH to a file; the parent
+ * reads what an operator would have seen. (The staged-pool question itself is not asked here: this
+ * build is BLACKBOX_PERSIST_NONE, where flush is a no-op. It was answered on silicon instead --
+ * `diag stat` after a real panic reported adopted=16rec/782b against a pre-panic pool of 753b.) */
+static FILE *g_panic_out = NULL;
+static void panic_say_through(const char *const line) {
+    if (g_panic_out != NULL) {
+        fprintf(g_panic_out, "%s\n", line);
+        (void)fflush(g_panic_out); /* BEFORE the abort, or the warning dies in a buffer */
+    }
+}
+static void test_panic(const char *const path) {
+    printf("\n-- `diag panic`, which is tested by watching it die\n");
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        g_panic_out = fopen(path, "we");
+        (void)iotdata_node_diagnostics_emit_set(panic_say_through);
+        char buf[] = "diag panic", *v[2] = { buf, buf + 5 };
+        buf[4] = '\0'; /* "diag" "panic", argv-style, without strtok's static state */
+        (void)iotdata_node_diagnostics_console(1000u, 2, v);
+        /* REACHED ONLY IF IT DID NOT ABORT, which is itself the failure: exit 0 so the parent's
+           WIFSIGNALED check reports it rather than reading a crash that never happened as a pass. */
+        _exit(0);
+    }
+    if (pid < 0) {
+        CHECK(false, "fork failed, so `diag panic` was never put to the test");
+        return;
+    }
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, "`diag panic` really aborts the node -- it does not merely say it will");
+    char seen[256] = { 0 };
+    FILE *const f = fopen(path, "re");
+    if (f != NULL) {
+        (void)fread(seen, 1, sizeof(seen) - 1, f);
+        (void)fclose(f);
+    }
+    (void)remove(path);
+    CHECK(strstr(seen, "crashing NOW") != NULL, "and it warned the operator FIRST, which is the half a flush-on-the-way-out would have broken");
+    CHECK(strstr(seen, "NOT flushed") != NULL, "naming the one property that makes the measurement worth taking");
+}
+#endif /* IOTDATA_NODE_DIAGNOSTICS -- at 0 the console is a stub: no panic verb, so nothing to watch die */
 
 int main(void) {
 #if IOTDATA_NODE_DIAGNOSTICS
@@ -285,6 +346,8 @@ int main(void) {
     CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, NULL, 0), "no command is claimed, so a node answers 'not implemented here' rather than silently succeeding");
     iotdata_node_diagnostics_stat();
     CHECK(said_contains("unavailable"), "and an operator is told why");
+
+    test_panic("/tmp/iotdata_test_panic_say.txt");
 #endif
 
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);

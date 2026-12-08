@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "iotdata_variant.h"
 #include "iotdata.c"
@@ -910,6 +912,76 @@ static void test_version_request_bytes(void) {
 #undef BUILD
 }
 
+/* --- THE LINE BETWEEN THE PLATFORM'S KEYS AND THE APPLICATION'S (I.6, 2026-12-08) -------------
+ *
+ * TWO CLAIMS, AND A GUARD FOR EACH IS ONLY WORTH ITS LINES IF IT FIRES. The registration seam
+ * asserts, so the refusal is a SIGABRT and cannot be observed in-process -- hence the fork. That is
+ * a new shape for this file, and it is here rather than in a comment because a guard nobody tests
+ * is the thing I.10 is about: delete either assert and these two cases are the only thing that
+ * notices.
+ *
+ * WHY ASSERT AND NOT RETURN: a command table is a compile-time constant in every caller, so a bad
+ * entry is wrong on the first boot and every boot after. A node that quietly dropped the row would
+ * be a node whose console is missing a verb for reasons nobody can see. */
+static int registers_without_dying(const iotdata_node_control_command_t *const tbl, const uint8_t count) {
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        /* THE CHILD'S OUTPUT IS DISCARDED, so an expected abort does not print an assertion
+           failure into the middle of a passing run and read as a fault. */
+        FILE *const nul = fopen("/dev/null", "we");
+        if (nul != NULL) {
+            (void)dup2(fileno(nul), STDERR_FILENO);
+            (void)dup2(fileno(nul), STDOUT_FILENO);
+        }
+        iotdata_node_control_init(tbl, count);
+        _exit(0);
+    }
+    if (pid < 0)
+        return -1; /* cannot fork: reported by the caller as a failure, never as a pass */
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1 : 0;
+}
+
+static void test_key_ownership(void) {
+    printf("\n-- the platform's CONTROL keys and the application's own\n");
+
+    /* THE INSTRUMENT FIRST, against known inputs (friction P.11). A membership test that answered
+       `true` for everything would make every case below pass for the wrong reason. */
+    CHECK(iotdata_node_control_key_is_platform(IOTDATA_NODE_CONTROL_KEY_MEASURE), "0x00 is a key the platform allocated");
+    CHECK(iotdata_node_control_key_is_platform(IOTDATA_NODE_CONTROL_KEY_CART), "and so is 0x01");
+    CHECK(!iotdata_node_control_key_is_platform(0x05), "0x05 is nobody's: the platform never handed it out");
+    CHECK(!iotdata_node_control_key_is_platform(0x80), "and 0x80 is the application's band, not the platform's");
+
+    static const iotdata_node_control_command_t legal[] = {
+        { "measure", _APP(IOTDATA_NODE_CONTROL_KEY_MEASURE), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+        { "mine", _APP(0x80), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    };
+    CHECK(registers_without_dying(legal, 2) == 1, "a platform key and an app key at 0x80 register side by side");
+
+    /* NO-MAN'S LAND: not allocated by the platform, not in the application's band. It reads as a
+       platform feature to every operator and every tool, and the day the platform allocates 0x05
+       the two verbs answer for each other. */
+    static const iotdata_node_control_command_t squat[] = {
+        { "squat", _APP(0x05), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    };
+    CHECK(registers_without_dying(squat, 1) == 0, "a CONTROL key the platform never allocated is REFUSED, not accepted quietly");
+
+    /* THE CART'S OLD HOME, exactly as it was until this morning: an application's verb wearing a
+       system action number under a subsystem, declared in the protocol header beside the recorder's
+       own three. Nothing refused it, and the gateway -- which has no cart -- carried a wire
+       encoding for it. */
+    static const iotdata_node_control_command_t sys_action[] = {
+        { "cart-enable", IOTDATA_NODE_TLV_REQUEST, IOTDATA_NODE_SUBJECT_RECORDER, 0x03, IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
+    };
+    CHECK(registers_without_dying(sys_action, 1) == 0, "and an app verb at a SYSTEM action under a subsystem is REFUSED (this is I.6's shape)");
+
+    /* PUT THE REAL TABLE BACK: the fork cases cannot have disturbed it (the child dies), but the
+       legal case above registered its own, and every later test reads the app table. */
+    iotdata_node_control_init(NULL, 0);
+}
+
 int main(void) {
     printf("iotdata_node_control: one node, driven two ways\n\n");
     test_vocabulary();
@@ -922,6 +994,7 @@ int main(void) {
     test_version_request_bytes();
     test_report();
     test_request_edges();
+    test_key_ownership();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }
