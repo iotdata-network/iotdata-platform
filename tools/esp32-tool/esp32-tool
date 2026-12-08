@@ -767,14 +767,38 @@ def do_flash(port, build_dir, baud, file_name=None):
         argv += [offset, files[offset]]
     meta = fa.get("iotdata", {})
     what = f" release={meta['name']}-{meta['version']}" if meta.get("name") else ""
-    print(f"{CYAN}flash{RESET} chip={chip} port={port} dir={build_dir}{what}")
+    # FLUSHED, AND THAT IS THE WHOLE POINT OF THE FLAG (friction P.4). Python block-buffers its
+    # own stdout when it is a PIPE, while esptool -- a child on the same fd -- does not. So these
+    # two lines used to arrive AFTER everything esptool said, and `esp32-tool flash | tail -1`
+    # then landed on whichever line the buffering happened to put last. On 2026-12-07 a flash that
+    # had not finished and a flash that had looked identical through `tail -1`; the relay came back
+    # answering nothing on its console and was diagnosed as a dead board before a plain reflash
+    # fixed it in seconds, and both sensors had silently not taken the same round.
+    print(f"{CYAN}flash{RESET} chip={chip} port={port} dir={build_dir}{what}", flush=True)
     for offset in sorted(files, key=lambda o: int(o, 16)):
-        print(f"       {offset:>8}  {files[offset]}")
-    # esptool resolves the relative binary paths against cwd
-    r = subprocess.run(argv, cwd=build_dir)
-    if r.returncode != 0:
-        die(f"esptool exited {r.returncode}")
-    print(f"{COLORS['I']}flash complete{RESET}")
+        print(f"       {offset:>8}  {files[offset]}", flush=True)
+    # esptool resolves the relative binary paths against cwd.
+    #
+    # STREAMED RATHER THAN CAPTURED, so the progress display still works, and COUNTED as it goes:
+    # esptool prints "Hash of data verified." once per image it wrote and verified, which is a
+    # POSITIVE account of the work. An exit status is the absence of a complaint, and the two are
+    # not the same claim -- this is the suite's own "every absence owes a positive" rule applied to
+    # a tool instead of a node.
+    verified = 0
+    r = subprocess.Popen(argv, cwd=build_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in r.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        if "Hash of data verified" in line:
+            verified += 1
+    rc = r.wait()
+    if rc != 0:
+        die(f"esptool exited {rc} -- NOTHING here is a complete flash, whatever was printed above")
+    # THE SUMMARY IS LAST AND IT CARRIES THE COUNT, so `tail -1` is finally an honest question to
+    # ask of this command, and a scripted flash cannot be fooled by truncation.
+    if verified < len(files):
+        die(f"esptool verified {verified} of {len(files)} image(s) -- the chip is in an UNKNOWN state, reflash before anything else")
+    print(f"{COLORS['I']}flash complete{RESET}: {verified} of {len(files)} image(s) verified", flush=True)
 
 # --------------------------------------------------------------------------------------
 
