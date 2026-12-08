@@ -324,8 +324,8 @@ static iotdata_node_control_result_t _iapp_control_app(const uint16_t station, c
 // APP STATE
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IAPP_STATE_MAGIC           0xB1E28003UL
-#define IAPP_STATE_TAG             0xB1E28004UL
+#define IAPP_STATE_MAGIC 0xB1E28003UL
+#define IAPP_STATE_TAG   0xB1E28004UL
 
 typedef struct {
     _RTC_DATA_STAMP_ENTRY;

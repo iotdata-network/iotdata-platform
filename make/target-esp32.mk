@@ -230,5 +230,12 @@ fullclean:
 	$(BUILDER) fullclean
 	rm -rf $(RELEASE_DIR)
 	rm -f $(SDKCONFIG_DEFAULTS) sdkconfig sdkconfig.old
+# SOURCES_TEST IS FORMAT-ONLY, and it exists because an esp32 project's HOST unit tests were outside
+# the sweep entirely (found 2026-12-08, setting a format baseline at Matt's request). SOURCES_TARGET
+# feeds the BUILD as well, so host-only test files cannot simply be added to it -- they would become
+# build inputs for a firmware that never compiles them. target-linux.mk has had this shape all along
+# (`SOURCES_ALL ?= $(MAIN) $(TEST_MAIN) $(SOURCES_TARGET)`); the esp32 side just never grew the
+# equivalent, so `relay/test/test_tables.c` had drifted unnoticed while every file beside it was
+# clean. Empty by default, so a project that declares nothing behaves exactly as before.
 format:
-	$(FORMAT) -i $(SOURCES_TARGET)
+	$(FORMAT) -i $(SOURCES_TARGET) $(SOURCES_TEST)

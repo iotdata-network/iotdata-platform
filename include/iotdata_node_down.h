@@ -221,6 +221,21 @@ typedef enum {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* SHOULD A REPEATER PUT THIS FRAME BACK ON THE AIR -- and that is the whole of what this answers.
+ *
+ * IT IS THE FLOODING NODE'S QUESTION, NOT AN ORIGINATOR'S (clarified 2026-12-08, I.8). A relay that
+ * re-forwards a frame it has already seen IS the flood, so for it `DUP` means stay quiet. A GATEWAY
+ * offers its own outbound frame to the same table for an unrelated reason -- to HOLD it until a
+ * duty-cycled target's window opens -- and there `DUP` means "already queued for that station",
+ * which is no reason to stay off the air: a held frame is one that has not been delivered. The
+ * gateway therefore does not consult this, and is right not to; what arrives at a gateway from MQTT
+ * is unique by construction, so it has nothing to dedup on the way down at all.
+ *
+ * THE NAME IS WHY I.8 READ A ROLE DIFFERENCE AS A DEFECT for five days, and why two of I.10's duty
+ * answers were written claiming "an asymmetry nobody chose". A better name would say which caller
+ * is asking -- `..._should_repeat()` -- and it is left as-is only because every call site is a
+ * repeater today and a rename touches the relay's hot path. If a second originator appears, rename
+ * it before adding the call. */
 static inline bool iotdata_node_down_transmit(const iotdata_node_down_ev_t ev) {
     return ev != IOTDATA_NODE_DOWN_DUP;
 }

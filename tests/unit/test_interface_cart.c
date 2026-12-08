@@ -224,6 +224,33 @@ int main(void) {
         CHECK(g_out_edges == edges, "the pin stayed exactly where the cut left it");
     }
 
+    /* A LIVE RECONFIGURE (I.27): a config row that moved reaches the running cart. Two claims are
+       worth separating -- that the new timings TAKE, and that the state machine is not disturbed by
+       them arriving, which is what makes this safe to call from a notify handler at any moment. */
+    printf("\na running cart adopts new timings, and keeps its pins and its state\n");
+    {
+        static cart_t r;
+        cart_config_t base = small_config();
+        cart_init(&r, &base, 0u);
+        const cart_state_t state_before = r.state;
+        cart_config_t next = base;
+        next.interval_ms = 44000u;
+        next.silent_ms = 7000u;
+        next.limit_ms = 88000u;
+        next.retry_max = 9u;
+        /* THE PINS IN THE NEW CONFIG ARE DELIBERATELY WRONG, because a row cannot move a wire and
+           cart_init() has already configured the GPIOs from the originals. If reconfigure took
+           them, the state machine would start driving a pin nobody enabled -- so this asserts the
+           one thing the function must REFUSE to do. */
+        next.pin_power = 97;
+        next.pin_live = 98;
+        cart_reconfigure(&r, &next);
+        CHECK(r.cfg.interval_ms == 44000u && r.cfg.silent_ms == 7000u, "the new timings took");
+        CHECK(r.cfg.limit_ms == 88000u && r.cfg.retry_max == 9u, "including the backstop and the retry cap");
+        CHECK(r.cfg.pin_power == base.pin_power && r.cfg.pin_live == base.pin_live, "and the PINS did not move: hardware is not a setting");
+        CHECK(r.state == state_before, "the state machine was not disturbed, so a notify may call this at any moment");
+    }
+
     printf("\nand the rail is never left on by any ending above\n");
     CHECK(!g_pin_out, "off at the end of every case");
 

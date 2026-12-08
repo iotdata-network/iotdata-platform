@@ -364,6 +364,44 @@ static inline void _cart_power(cart_t *const c, const bool on) {
    rests entirely on the pull-down at the load switch; the first thing to do with the pin is to
    agree with it. Configuring the output before driving it would leave a moment at whatever level
    the pad happens to hold. */
+/* TELL A RUNNING CART ITS TIMINGS CHANGED (I.27, 2026-12-08). A config write that is accepted,
+ * persisted and reported and never reaches the subsystem is the gap this closes -- seven of the
+ * cart's eight rows were in exactly that position, and so are four of ddup's.
+ *
+ * THE PINS ARE NOT TAKEN FROM THE NEW CONFIG, deliberately. They are hardware, `cart_init()` has
+ * already configured the GPIOs from them, and a row cannot move a wire -- so taking them here would
+ * let a bad write point the state machine at a pin that was never set up as an output. The caller
+ * passes a whole `cart_config_t` because that is what it has (one builder makes it, from the config
+ * table), and this function takes from it only what a running cart can honestly adopt.
+ *
+ * NOR IS THE STATE MACHINE DISTURBED: no state, no timer origin, no beat history is touched. A new
+ * `interval_ms` is measured from the last CUT as it always was, so shortening it can bring the next
+ * window forward -- including to "already due" -- and lengthening it can push a window the operator
+ * was waiting for further away. That is the honest consequence of changing a cadence mid-cycle and
+ * not something to smooth over: the alternative is a write that only takes effect after an event
+ * nobody can predict, which is harder to reason about than a cadence that simply changed.
+ *
+ * `limit_ms` IS THE ONE TO BE CAREFUL WITH, since it is the backstop that cuts power to a cart that
+ * will not stop beating. A write that lengthens it while a window is OPEN extends that window --
+ * which is what an operator asking for a longer limit means. A write that shortens it below the
+ * elapsed time makes the window already over, and the next tick cuts. Both are correct and the
+ * second one is abrupt; CART_ENABLE is FLAG_REBOOT precisely so the on/off decision never has to
+ * work this way. */
+static inline void cart_reconfigure(cart_t *const c, const cart_config_t *const cfg) {
+    /* NO assert(), MATCHING cart_init() BESIDE IT, which dereferences both arguments just as
+       plainly. This header's whole dependency surface is <stdbool.h> and <stdint.h> -- that is what
+       lets a device header be unit-tested on a host with nothing mocked -- and pulling in <assert.h>
+       to guard a pointer that is never legitimately NULL would cost that for nothing. (My first
+       draft did assert, and the host build said so immediately.) */
+    c->cfg.interval_ms = cfg->interval_ms;
+    c->cfg.boot_ms = cfg->boot_ms;
+    c->cfg.silent_ms = cfg->silent_ms;
+    c->cfg.settle_ms = cfg->settle_ms;
+    c->cfg.limit_ms = cfg->limit_ms;
+    c->cfg.retry_ms = cfg->retry_ms;
+    c->cfg.retry_max = cfg->retry_max;
+}
+
 static inline void cart_init(cart_t *const c, const cart_config_t *const cfg, const uint32_t now_ms) {
     *c = (cart_t){ 0 };
     c->cfg = *cfg;
