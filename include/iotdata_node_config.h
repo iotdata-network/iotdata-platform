@@ -1363,6 +1363,29 @@ static inline int iotdata_node_config_encode(uint8_t *const buf, const size_t si
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* WHAT THIS SCOPE ANSWERS, STATED SO NOBODY READS IT AS SOMETHING BETTER (I.25, decided
+ * 2026-12-08). It is **the last over-the-air write's echo**: which rows that one frame actually
+ * moved. That is all it is, and three consequences follow that its name does not suggest --
+ *
+ *   - a LOCAL write is never in it. A row set at the console is as written as a row can be.
+ *   - it does not survive a reboot: a plain static array, not part of the image.
+ *   - the next write REPLACES it. A record of one event, never a history.
+ *
+ * SO IT IS AN INTERNAL DETAIL OF THE WRITE PATH, and the only party its answer can inform is the
+ * manager that just sent the write -- which already knows what it sent. Do not build a reader on
+ * it, and do not present it to an operator as "what has been configured on this node".
+ *
+ * THE QUESTION AN OPERATOR ACTUALLY ASKS -- *"what was chosen here, as against what this firmware
+ * would have defaulted to?"* -- IS NOT ANSWERED ANYWHERE YET, deliberately. A chosen-flag, one bit
+ * per row in the image, is the right answer: it records the DECISION, survives a reboot and
+ * survives a firmware change. It is sequenced with the SETTINGS lift because that already needs an
+ * image format change, and doing it alone would cost every node a reseed for one feature.
+ *
+ * AND NOT differs-from-default, WHICH IS THE TRAP. The store is DENSE -- save() writes every row
+ * and load() applies defaults then overwrites them -- so a saved value is always present and
+ * "differs from default" compares it against the CURRENT build's default. Change a default and
+ * every untouched row carrying the old one starts reporting as deliberately chosen. It would be
+ * nearly free and actively misleading, which is worse than absent. */
 static bool _iotdata_node_config_written[IOTDATA_NODE_CFG_COUNT];
 
 /* THE WRITTEN SCOPE IS MARKED FROM THE COMMITTED SET, NEVER DURING THE WALK. Fixed 2026-12-07
