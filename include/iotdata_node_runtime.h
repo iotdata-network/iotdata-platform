@@ -866,6 +866,10 @@ static inline void iotdata_node_window_end(iotdata_node_t *const n) {
  * It is the same class of bug test_node_partial.c already documents as shipped once -- a staging
  * buffer that dies before the encoder reads it -- and the same cure: the buffer belongs to the NODE,
  * so it cannot go out of scope while a frame is open. That is why `n` is no longer const. */
+/* FORWARD, because the advert below states this mask and the definition sits beside the DISPATCH it
+   is derived from -- which is where a reader has to be standing for it to mean anything (I.9). */
+static inline uint16_t iotdata_node_receive_types(const iotdata_node_t *const n);
+
 static inline bool iotdata_node_receive_append(iotdata_node_t *const n, iotdata_encoder_t *const enc) {
     assert(n);
     if (n->cfg && enc) {
@@ -884,8 +888,13 @@ static inline bool iotdata_node_receive_append(iotdata_node_t *const n, iotdata_
         it is not worth having without the holder half -- a stated delay is held until the next snoop
         rather than woken for, so it would cost a delivery instead of earning one. A node that wants
         to state one passes it to iotdata_node_receive_build() directly, which already takes it. */
-        const size_t kvlen =
-            iotdata_node_receive_build(n->_rxbuf, sizeof(n->_rxbuf), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), 0u, n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
+        /* THE TYPES MASK IS STATED NOW (I.9, 2026-12-08) where this passed a hard 0 -- see
+           iotdata_node_receive_types(), which derives it from the dispatch rather than restating it.
+           THE ADVERT'S WORST CASE GREW BY FOUR BYTES and IOTDATA_NODE_RECEIVE_BUILD_MAX already
+           accounts for it: its own comment warned that the buffer "cannot truncate TODAY only
+           because that caller passes types=0", and this is that day. */
+        const size_t kvlen = iotdata_node_receive_build(n->_rxbuf, sizeof(n->_rxbuf), n->cfg->receive_always ? 0u : iotdata_node_window_s(n), iotdata_node_receive_types(n),
+                                                        n->cfg->settings ? iotdata_node_settings_kinds(n->cfg->settings) : (uint16_t)IOTDATA_CONTENT_KINDS_ANY, 0u);
         return iotdata_encode_tlv(enc, IOTDATA_NODE_TLV_RECEIVE, n->_rxbuf, (uint8_t)kvlen) == IOTDATA_OK;
     }
     return false;
@@ -1244,6 +1253,52 @@ static inline int iotdata_node_build_settings(const iotdata_node_t *const n, uin
  * ABSENT IS MEANINGFUL and this is where a key selection earns its keep: `recv types` comes back as
  * a RECEIVE report with ZERO pairs, which says "understood, and I have nothing for that" -- where
  * silence or a refusal would not. */
+/* WHICH SYSTEM TLV TYPES THIS NODE ACCEPTS, as the u16 bitmask RECEIVE states (I.9, built
+ * 2026-12-08). Until now every producer in the tree passed 0 -- so `has_types` was false on every
+ * frame ever aired, and `iotdata_node_receive_accepts()` returned true unconditionally for the life
+ * of the project. The codec was tested, the predicate was tested, and nothing WROTE the key.
+ *
+ * IT IS DERIVED FROM THE DISPATCH, NOT DECLARED BESIDE IT, and that is the whole design. The
+ * authority on what this node accepts is the TLV arm list in `iotdata_node_on_frame()`: a type with
+ * an arm is acted on, a type without one increments `stat_unknown`. A hand-maintained mask would be
+ * a second statement of the same fact, which is the shape that produced I.10 four times -- so this
+ * function mirrors those arms, and `test_node_receive_types_agree()` in test_node_runtime.c drives
+ * a frame of EVERY system type through `iotdata_node_on_frame()` and asserts that `stat_unknown`
+ * moves exactly when the bit here is clear. Add an arm there without adding it here, or here
+ * without adding it there, and that test fails.
+ *
+ * CONTENT IS THE ONE CONDITIONAL, because its arm is: `n->cfg->content` is a callback an
+ * application either installed or did not, and a node with no store should not be sent bulk it will
+ * only drop. That is the bit worth stating -- it is the one that saves a holder real airtime.
+ *
+ * WHAT A STATED MASK COSTS, SAID PLAINLY: the gate is `accepts(rx, IOTDATA_NODE_DOWN_HELD_TYPE)`
+ * and that constant is REQUEST, because a held slot does not record what is inside its frame. So a
+ * mask that omitted REQUEST would stop EVERY delivery to this node, not narrow it -- which is why
+ * REQUEST, CONTROL, CONFIG and SETTINGS are unconditional here exactly as their arms are. The mask
+ * narrows nothing that was open; it only tells a holder what was never going to be read.
+ *
+ * DISCRIMINATOR'S BIT IS SET because its arm exists and is deliberate: a frame carrying one is NOT
+ * counted unknown. Nothing gates on it today (the held type is REQUEST), but if per-slot typing
+ * ever arrives -- the refinement iotdata_node_down.h names -- a discriminated retry must not be
+ * refused by the mask, and the bit being right now costs nothing.
+ *
+ * TYPES ABOVE 15 CANNOT BE EXPRESSED AT ALL: the key is a u16 and `iotdata_node_receive_accepts()`
+ * range-checks against IOTDATA_TLV_TYPE_SYSTEM_MAX (0x1F), so a type in 16..31 reads as "not
+ * accepted" from any node that states a mask. Every system type today is <= 0x0A, so nothing is
+ * affected; recorded because the two limits disagree and the next type added past 15 inherits it. */
+static inline uint16_t iotdata_node_receive_types(const iotdata_node_t *const n) {
+    assert(n);
+    uint16_t m = 0;
+    m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_CONFIG));
+    m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_REQUEST));
+    m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_CONTROL));
+    m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_SETTINGS));
+    if (n->cfg && n->cfg->content)
+        m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_CONTENT));
+    m = (uint16_t)(m | (uint16_t)(1u << IOTDATA_NODE_TLV_DISCRIMINATOR));
+    return m;
+}
+
 static inline int iotdata_node_build_receive(const iotdata_node_t *const n, uint8_t *const buf, const size_t size, const uint8_t *const sel, const size_t sellen) {
     assert(n);
     if (n->cfg && buf && size > 0) {
@@ -1256,6 +1311,13 @@ static inline int iotdata_node_build_receive(const iotdata_node_t *const n, uint
             if (duration_s)
                 iotdata_kvr_add_u16(&kv, IOTDATA_NODE_RECEIVE_DURATION_S, duration_s);
         }
+        /* AND THE TYPES MASK, which this builder never wrote either (I.9, 2026-12-08). Unlike
+           DURATION there is no "unstated" reading worth preferring: a node that can say what it
+           accepts should, because the alternative -- silence -- is what made the holder's gate dead
+           for the life of the project. Not conditioned on `settings`, because it is not a setting:
+           it is what this build's dispatch does. */
+        if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_RECEIVE_TYPES))
+            iotdata_kvr_add_u16(&kv, IOTDATA_NODE_RECEIVE_TYPES, iotdata_node_receive_types(n));
         if (iotdata_node_select_has_key(sel, sellen, IOTDATA_NODE_RECEIVE_KINDS) && n->cfg->settings) {
             const uint16_t kinds = iotdata_node_settings_kinds(n->cfg->settings);
             if (kinds != (uint16_t)IOTDATA_CONTENT_KINDS_ANY)

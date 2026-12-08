@@ -651,10 +651,66 @@ int main(void) {
             continue;
         CHECK(iotdata_node_build(&n, t, buf, sizeof(buf), SCOPE_SEL(0), NULL) >= 0, iotdata_node_tlv_name(t));
     }
-    /* AND RECEIVE ANSWERS WHAT IT HAS AND NOTHING MORE. Only TYPES has nothing to say on any node,
-       because no node stores an accepted-types mask (E2/U2). Asking for it is where a key selection
-       earns its keep: understood, and zero pairs back. */
-    CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_RECEIVE, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_RECEIVE_TYPES), NULL) == 0, "`recv types` is an EMPTY report, not a refusal: no node stores that mask (E2/U2)");
+    /* AND RECEIVE ANSWERS WHAT IT HAS. `recv types` RETURNED AN EMPTY REPORT UNTIL 2026-12-08 and
+       this check asserted that it did -- "no node stores an accepted-types mask (E2/U2)" -- which
+       was true and was I.9: the key had a codec, a predicate, a test and NO PRODUCER. It has one
+       now (iotdata_node_receive_types, derived from the dispatch), so the answer is a real pair. */
+    {
+        const int n_types = iotdata_node_build(&n, IOTDATA_NODE_TLV_RECEIVE, buf, sizeof(buf), KEY_SEL(IOTDATA_NODE_RECEIVE_TYPES), NULL);
+        CHECK(n_types > 0, "`recv types` is a REPORT now, not an empty answer: the mask has a producer (I.9)");
+        size_t tcur = 0;
+        uint8_t tkey = 0;
+        const uint8_t *val = NULL;
+        uint8_t vlen = 0;
+        CHECK(iotdata_kvr_next(buf, (uint8_t)n_types, &tcur, &tkey, &val, &vlen) && tkey == IOTDATA_NODE_RECEIVE_TYPES && vlen == 2u, "and the one pair it carries IS the types mask, two bytes of it");
+        const uint16_t mask = (uint16_t)(((uint16_t)val[0] << 8) | val[1]);
+        /* THE BIT THAT DECIDES EVERY DELIVERY. iotdata_node_down.h gates a held frame on
+           IOTDATA_NODE_DOWN_HELD_TYPE, which is REQUEST -- so a mask without this bit would stop
+           all traffic to this node rather than narrowing it. Asserted on the value that goes on the
+           air, not on the producer's return, because the encode is what a holder reads. */
+        CHECK((mask & (uint16_t)(1u << IOTDATA_NODE_TLV_REQUEST)) != 0u, "REQUEST's bit is set, which is what keeps a held frame deliverable at all");
+        CHECK((mask & (uint16_t)(1u << IOTDATA_NODE_TLV_CONTENT)) == 0u, "and CONTENT's is CLEAR on a node with no content callback, which is the bit that saves a holder real airtime");
+    }
+
+    /* THE MASK AND THE DISPATCH MUST AGREE, and this is the check that keeps them agreeing (I.9).
+       iotdata_node_receive_types() mirrors the TLV arm list in iotdata_node_on_frame(); nothing in
+       the compiler can tie the two together, so the test drives a frame of EVERY system type
+       through the real dispatch and asserts that `stat_unknown` moves exactly when the bit is
+       CLEAR. An arm added on one side only fails here -- which is the whole reason the mask is
+       derived rather than declared, since a hand-kept list is how I.10 happened four times.
+       IT IS THE DISPATCH'S OWN COUNTER THAT ANSWERS, not a return value: `acted` is false for a
+       discriminator-only frame even though the type IS accepted, so "did it act" is the wrong
+       question and "did it not understand" is the right one. */
+    {
+        const uint16_t types = iotdata_node_receive_types(&n);
+        unsigned agreed = 0, tested = 0;
+        for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
+            uint8_t kvb[4];
+            iotdata_kvr_t kk;
+            iotdata_kvr_init(&kk, kvb, sizeof(kvb));
+            uint8_t fr[IOTDATA_MAX_PACKET_SIZE];
+            iotdata_encoder_t enc;
+            size_t flen = 0;
+            if (iotdata_encode_begin(&enc, fr, sizeof(fr), 0, 0x0537, IOTDATA_SEQUENCE_DOWN) != IOTDATA_OK)
+                continue;
+            if (iotdata_encode_tlv(&enc, t, kvb, (uint8_t)kk.len) != IOTDATA_OK)
+                continue;
+            if (iotdata_encode_end(&enc, &flen) != IOTDATA_OK || flen == 0)
+                continue;
+            const uint32_t before = n.stat_unknown;
+            (void)iotdata_node_on_frame(&n, fr, flen, 5000u, NULL);
+            const bool understood = (n.stat_unknown == before);
+            const bool claimed = ((types >> t) & 1u) != 0u;
+            tested++;
+            if (understood == claimed)
+                agreed++;
+            else
+                printf("    DISAGREE on %s (0x%02X): the mask says %s, the dispatch %s\n", iotdata_node_tlv_name(t) ? iotdata_node_tlv_name(t) : "?", t, claimed ? "accepted" : "not accepted",
+                       understood ? "understood it" : "counted it unknown");
+        }
+        CHECK(tested >= 8u, "the agreement sweep actually built frames to test -- a sweep that encoded nothing would agree vacuously");
+        CHECK(agreed == tested, "the types mask agrees with the dispatch on EVERY system type: what it claims to accept is exactly what on_frame does not count unknown");
+    }
     /* and a type the library does NOT call reportable is refused for the opposite reason */
     CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_DISCRIMINATOR, buf, sizeof(buf), SCOPE_SEL(0), NULL) < 0, "an unreportable type is not answered either");
 

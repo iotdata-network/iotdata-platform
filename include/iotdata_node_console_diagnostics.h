@@ -68,14 +68,43 @@ static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) cons
             iotdata_node_diagnostics_stat();
         } else if (!strcmp(argv[1], "filter"))
             iotdata_node_diagnostics_filter(argc, argv);
-        else
+        else if (!strcmp(argv[1], "panic")) {
+            /* DELIBERATELY CRASH THIS NODE, which is a diagnostic and not a prank (I.12). The one
+             * question the recorder could not answer about itself was whether a PANIC preserves the
+             * staged RTC pool on real silicon: the module's docs promise it does, one measurement
+             * said otherwise, and the host suite settled only that `memset(pool,0,...)` is a POWER
+             * CYCLE rather than a panic. Nothing but a panic on the actual chip closes it.
+             *
+             * IT DOES NOT FLUSH FIRST, and that is the entire point -- flushing would persist the
+             * records and prove nothing. What this verb exists to leave behind is a pool with
+             * records STAGED and not yet written, so that `diag stat` after the reboot answers the
+             * question: the same count and intact canaries means the RTC pool was adopted across a
+             * panic; a lower count means it was not.
+             *
+             * SHOWN IN THE HELP RATHER THAN HIDDEN, which is Matt's call and the right one: this is
+             * diagnostics control on a node whose console can already reset it, so concealing the
+             * verb would buy no safety and cost the next person the knowledge that the measurement
+             * is available. An operator who can type this can already reboot the node.
+             *
+             * `abort()` RATHER THAN A NULL DEREFERENCE OR assert(0): it is standard C, so this
+             * header stays free of a platform #if (the seam contract), and on ESP-IDF it raises a
+             * real panic with a backtrace and a coredump -- which is the artefact wanted, not just
+             * the reboot. On a host build it aborts the process, which is correct for a verb that
+             * only a console can reach. */
+            _iotdata_node_diagnostics_say("diag panic: crashing NOW, deliberately -- staged records are NOT flushed first, so `diag stat` after the reboot is the measurement");
+            /* AND NOTHING ELSE RUNS FIRST. The first draft called iotdata_node_diagnostics_tick()
+               here to validate the canaries on the way out -- which would have FLUSHED, because
+               tick flushes on its own schedule, destroying the very condition this verb exists to
+               create. Say the line, then go. */
+            abort();
+        } else
             return false;
         return true;
     }
     return false;
 }
 
-#define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP "stat | flush | filter [off|include|exclude|add <tag>|remove <tag>|clear]"
+#define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP "stat | flush | filter [off|include|exclude|add <tag>|remove <tag>|clear] | panic (deliberate crash: does the staged pool survive one?)"
 
 #else /* !IOTDATA_NODE_DIAGNOSTICS -- compiled out, but every call site still type-checks */
 
