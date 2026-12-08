@@ -1161,7 +1161,7 @@ static inline int iotdata_node_build_diagnostics(const iotdata_node_t *const n, 
             uint32_t budget = p ? p->bound : 0u;
             size_t prev = cursor;
             uint32_t prev_budget = budget;
-            iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAG_BLACKBOX);
+            iotdata_kvr_add_u8(&kv, IOTDATA_NODE_DIAGNOSTICS_TYPE, IOTDATA_NODE_DIAGNOSTICS_TYPE_BLACKBOX);
             while ((reclen = n->cfg->diag(&cursor, &budget, rec, sizeof(rec))) > 0) {
                 if (reclen > 255u || kv.len + 2u + reclen > size) {
                     /* PUT IT BACK. This builder did not, and the record it had read and could not

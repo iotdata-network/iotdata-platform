@@ -213,12 +213,14 @@ static inline void iotdata_node_diagnostics_node_text(__attribute__((unused)) co
 
 /* NAMED IOTDATA_NODE_TRACE_* UNTIL 2026-12-03, and renamed on sight: `trace` and `rule` were two
    words this tree did not otherwise use, and a reader meeting either had to learn a vocabulary to
-   find out it meant diagnostics and the scheduler. ONE ADJACENCY TO KNOW ABOUT: the library's wire
-   constants include a family IOTDATA_NODE_DIAG_* ("what DIAGNOSTICS DATA holds",
-   IOTDATA_NODE_DIAG_BLACKBOX being its only member today), so these five macros now share a prefix
-   with a value space. They are function-like and the values are not, so no call site is ambiguous
-   -- but a future IOTDATA_NODE_DIAG_FILE on the wire would sit in the middle of them. Worth a
-   second thought before that happens, not a third name now. */
+   find out it meant diagnostics and the scheduler.
+
+   THE ADJACENCY THAT USED TO BE HERE IS GONE (I.16, 2026-12-08). The library's wire family that
+   shared this prefix -- IOTDATA_NODE_DIAG_BLACKBOX, "what DIAGNOSTICS DATA holds" -- is now
+   IOTDATA_NODE_DIAGNOSTICS_TYPE_*, named after the key it rides with. So `IOTDATA_NODE_DIAG_*` is
+   exactly these five macros and nothing else: ours, function-like, and a sweep over the prefix
+   returns one family. The five names below are now safe to extend, and a second wire value no
+   longer lands in the middle of them. */
 #define IOTDATA_NODE_DIAG(subject, event, station, len, result)        iotdata_node_diagnostics_node((uint8_t)(subject), (event), (uint16_t)(station), (uint16_t)(len), (result), 0u)
 /* THE SCHEDULER'S OWN, because WHY a report fired is the question a cadence log exists to answer,
    and `trigger` is the only field that says it: at-startup, on-period, on-change, on-event. */

@@ -216,6 +216,24 @@ static inline uint8_t iotdata_node_diagnostics_reason(const uint32_t count) {
 #ifndef IOTDATA_NODE_DIAGNOSTICS_FLUSH_MS
 #define IOTDATA_NODE_DIAGNOSTICS_FLUSH_MS 60000u /* only consulted by the BATCH_TIME policy */
 #endif
+/* HOW MANY RECORDS THE STORE KEEPS, as a BUILD-TIME ceiling. 0 is unbounded, and unbounded on the
+   esp-flash backend means "as many as the partition holds" -- measured on the bench, 15000 and
+   still climbing, because a dump WRITES records while it reads them. That second part is inherent:
+   if the recorder is capturing the tags a dump produces then a dump records itself, and an operator
+   has to know that. What must not be inherent is the store having no ceiling but the hardware's,
+   because a dump's airtime is proportional to its record count and that airtime is a shared radio.
+ *
+ * SO A BUILD SHIPS A CEILING AND AN OPERATOR MOVES IT: this default, overridable per app in
+ * iotdata_config.h, and the BLACKBOX_MAX_RECORDS config row (0x49) over the air for a node already
+ * in the field. 4000 is chosen to be a few minutes of dump rather than an hour, and to sit well
+ * inside the smallest diag partition in the tree; a node that wants the whole partition sets 0
+ * deliberately rather than getting it by omission, which is how every node got it until now. */
+#ifndef IOTDATA_NODE_DIAGNOSTICS_MAX_RECORDS
+#define IOTDATA_NODE_DIAGNOSTICS_MAX_RECORDS 4000u
+#endif
+#ifndef IOTDATA_NODE_DIAGNOSTICS_MAX_BYTES
+#define IOTDATA_NODE_DIAGNOSTICS_MAX_BYTES 0u /* the RAM stage's byte bound; the flash log is sized by sectors */
+#endif
 /* Whether this node services DIAGNOSTICS_DUMP, which prints the store on the node's own console.
    ON by default -- every node has one, and a sensor on the bench over USB is exactly when you want
    it. The obligation that comes with it is iotdata_node_diagnostics_tick() every loop pass: a dump
@@ -260,6 +278,7 @@ static char _iotdata_node_diagnostics_line[IOTDATA_NODE_DIAGNOSTICS_STAT_MAX];
 static char _iotdata_node_diagnostics_rec[BLACKBOX_LINE_MAX];
 static uint32_t _iotdata_node_diagnostics_ticked_ms = 0;
 static iotdata_node_diagnostics_emit_fn _iotdata_node_diagnostics_emit = NULL;
+
 static struct {
     bool active;
     size_t cursor;
@@ -276,6 +295,8 @@ static blackbox_config_t _iotdata_node_diagnostics_config = {
     .flush_ms = IOTDATA_NODE_DIAGNOSTICS_FLUSH_MS,
     .persist_arg = IOTDATA_NODE_DIAGNOSTICS_PARTITION,
     .enabled = IOTDATA_NODE_DIAGNOSTICS_ENABLED,
+    .max_records = IOTDATA_NODE_DIAGNOSTICS_MAX_RECORDS,
+    .max_bytes = IOTDATA_NODE_DIAGNOSTICS_MAX_BYTES,
 };
 
 /* And the store's name is copied in, for the same reason: the FILE backend keeps the POINTER it is
@@ -447,6 +468,27 @@ static inline void iotdata_node_diagnostics_clear(void) {
         _iotdata_node_diagnostics_dump.active = false; /* a dump in flight has a cursor about to go stale */
         blackbox_clear(&_iotdata_node_diagnostics_handle);
     }
+}
+
+/* MOVE THE STORE'S CEILING ON A NODE THAT IS ALREADY RUNNING, and apply it at once rather than at
+   the next boot: this is what makes BLACKBOX_MAX_RECORDS (0x49) an operator's control instead of a
+   value that is only read while starting up. The build ships a default
+   (IOTDATA_NODE_DIAGNOSTICS_MAX_RECORDS); an operator lowers it on a node whose dumps have grown
+   too long to air, or raises it on one being investigated.
+ *
+ * LOWERING IT DISCARDS RECORDS IMMEDIATELY, oldest first -- that is the point of it, and it is why
+ * this is not something to apply as a side effect of some other setting. The config row's own
+ * description says as much ("records to keep before the oldest goes"). 0 restores "as much as the
+ * backend will hold", which on esp-flash is the whole partition.
+ *
+ * ALSO UPDATES THE CONFIG COPY, so a later restart of the recorder in this same boot (an enable
+ * after a disable, which re-reads it) keeps the operator's ceiling rather than reverting to the
+ * build's. */
+static inline void iotdata_node_diagnostics_bound(const uint32_t max_records, const uint32_t max_bytes) {
+    _iotdata_node_diagnostics_config.max_records = max_records;
+    _iotdata_node_diagnostics_config.max_bytes = max_bytes;
+    if (_iotdata_node_diagnostics_ready)
+        blackbox_bound(&_iotdata_node_diagnostics_handle, max_records, max_bytes);
 }
 
 /*
@@ -727,6 +769,8 @@ static inline void iotdata_node_diagnostics_flush(void) {
 static inline void iotdata_node_diagnostics_enable(__attribute__((unused)) const bool on) {
 }
 static inline void iotdata_node_diagnostics_clear(void) {
+}
+static inline void iotdata_node_diagnostics_bound(__attribute__((unused)) const uint32_t max_records, __attribute__((unused)) const uint32_t max_bytes) {
 }
 static inline size_t iotdata_node_diagnostics_pull(__attribute__((unused)) size_t *const cursor, __attribute__((unused)) uint32_t *const budget, __attribute__((unused)) char *const out, __attribute__((unused)) const size_t outsize) {
     return 0;
