@@ -1376,13 +1376,76 @@ static inline int iotdata_node_build(const iotdata_node_t *const n, const uint8_
 /* Defined after the dispatch because it asks it the question: for a layer with its own table the
    entry is the answer, and for this header's own the switch above is exhaustive by construction,
    so only an attached table can have holes. */
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// WHAT A LAYER TAKES ON WHEN IT SUBSTITUTES ITS OWN NODE IMPLEMENTATION (I.10)
+//
+// A layer that calls iotdata_node_build_attach() stops using this header's switch and answers for
+// itself. Two do: the relay and the gateway. Nothing made them agree with the rules written here,
+// and the same gap produced a surprise four times in one week -- a platform rule was simply not in
+// force on the relay until somebody noticed and wrote it there a second time:
+//
+//   - its RECEIVE builder had no `receive_always`, so it reported a 30s window it never keeps (I.7(d))
+//   - it honours down_transmit's verdict where the gateway does not (I.8, an asymmetry nobody chose)
+//   - diagnostics records added to the platform's paged report did not reach it at all (finding 35)
+//   - the platform's counters are structurally zero there, so STATUS published refused=0 (I.28/I.31)
+//
+// NONE OF THOSE IS A MISSING SYMBOL, so no linker and no signature can catch them: the layer
+// compiles perfectly while meaning something different. What CAN be caught is the moment the list
+// of duties GROWS -- and that is the moment the forgetting happens, because a rule added here is
+// invisible to a layer that already builds.
+//
+// SO THE LIST IS THE ARTEFACT, and a layer states how many of them it has answered. Add a duty
+// below and every substituting layer stops compiling until its author has read the new one and
+// either implemented it or written down why it does not apply. The assert carries the instruction,
+// because a count mismatch on its own would just be a puzzle.
+//
+// IT DELIBERATELY DOES NOT CHECK THE ANSWERS. A duty like "honours the down verdict" is a semantic
+// claim no macro can verify, and a seam that pretended to verify it would be the third thing in
+// this file that reads as implemented and is not. What it enforces is that the question was ASKED.
+
+#define IOTDATA_NODE_LAYER_DUTIES(X) \
+    X(BUILD_TABLE, "a builder for every reportable type -- assert iotdata_node_build_missing() == 0 in your tests") \
+    X(RECEIVE_WINDOW, "whether it listens continuously: if so RECEIVE states NO duration, never a zero (I.7(d))") \
+    X(DOWN_VERDICT, "whether it honours iotdata_node_down_transmit()'s verdict, and says which (I.8)") \
+    X(PAGED_REPORT, "the diagnostics instrumentation on a paged report, if it pages its own (finding 35)") \
+    X(COUNTERS, "which iotdata_node_t counters it maintains ITSELF -- the platform's are zero here (I.28/I.31)")
+
+#define _IOTDATA_NODE_LAYER_DUTY_ONE(name, doc) +1
+#define IOTDATA_NODE_LAYER_DUTY_COUNT           (0 IOTDATA_NODE_LAYER_DUTIES(_IOTDATA_NODE_LAYER_DUTY_ONE))
+
+/* Put this in a substituting layer beside its build table, with the count of duties it has
+   answered, and answer them in the comment above it. */
+#define IOTDATA_NODE_LAYER_DECLARE(answered) \
+    _Static_assert((answered) == IOTDATA_NODE_LAYER_DUTY_COUNT, "This node layer has answered a different number of duties than IOTDATA_NODE_LAYER_DUTIES now lists. " \
+                                                                "A duty was added to iotdata_node_runtime.h and this layer has not been told: read the list, implement " \
+                                                                "the new one or write down why it does not apply here, then update the count. This is I.10 -- a platform " \
+                                                                "rule is not in force on a substituting layer until somebody writes it there a second time.")
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* THE GUARD WAS INVERTED UNTIL 2026-12-08, so this could not find the thing it exists to find.
+ *
+ * It read `if (!n->sched_build)`, and `iotdata_node_build_entry()` returns NULL whenever there is no
+ * table -- so a layer WITH a table never entered the loop and always scored 0 ("complete"), holes
+ * and all, while a node using this header's own switch scored "every type missing" because the
+ * entry lookup needs a table it does not have. Both answers were the opposite of the truth. The
+ * relay's `build_table_complete` test has asserted 0 against this since it was written, which is
+ * exactly the shape I.10 keeps producing: the check that would have caught a forgotten hook was
+ * itself unable to fail.
+ *
+ * IT NOW MIRRORS THE DISPATCH, because that is the only definition of "can answer" that matters:
+ * a layer's table answers from its entries, and a node without one answers from this header's
+ * switch -- which covers every reportable type, but only if it has parameters to read. */
 static inline uint16_t iotdata_node_build_missing(const iotdata_node_t *const n) {
     assert(n);
     uint16_t missing = 0;
-    if (!n->sched_build)
-        for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++)
-            if (iotdata_node_tlv_is_reportable(t) && !iotdata_node_build_entry(n, t))
-                missing = (uint16_t)(missing | (uint16_t)(1u << t));
+    for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
+        if (!iotdata_node_tlv_is_reportable(t))
+            continue;
+        const bool answerable = n->sched_build ? (iotdata_node_build_entry(n, t) != NULL) : (n->cfg != NULL);
+        if (!answerable)
+            missing = (uint16_t)(missing | (uint16_t)(1u << t));
+    }
     return missing;
 }
 

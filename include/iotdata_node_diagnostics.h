@@ -817,7 +817,8 @@ static int iotdata_node_bb__dec_lifecycle(__attribute__((unused)) const blackbox
     r->reason = (uint8_t)rs;
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_lifecycle = { "LC", iotdata_node_bb__enc_lifecycle, iotdata_node_bb__dec_lifecycle };
+const blackbox_struct_config_t iotdata_node_blackbox_config_lifecycle = { "LC", iotdata_node_bb__enc_lifecycle, iotdata_node_bb__dec_lifecycle,
+                                                                          true /* THE critical type: a lifecycle record explains a restart, and a staged one is lost by exactly the event it describes (I.12) */ };
 
 /* THE FIELD WALKERS, SHARED BY EVERY ADDITION'S DECODER. Fields are positional and MAY BE EMPTY,
    which sscanf cannot express, so a decoder walks to a field and parses from there -- strtol stops

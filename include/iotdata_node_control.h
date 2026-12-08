@@ -410,8 +410,12 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "diag-bbox-disable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
     { "diag-bbox-clear", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "diag-bbox-dump", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
-    { "diag-cart-enable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 1 },
-    { "diag-cart-disable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_CART_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
+    /* `diag-cart-enable` AND `diag-cart-disable` WERE HERE and are gone (I.18/I.6, 2026-12-08).
+       They were platform NAMES for an application verb, which is the defect rather than the
+       numbering: the cart is one deployment's hardware, the gateway does not implement it, and this
+       table is the protocol's vocabulary. It is the relay's own CONTROL key now -- sent over the air
+       by key with `ctrl-send`, exactly as `measure` is, and named on the relay's own console by the
+       `_APP` entry it registers with iotdata_node_control_init(). */
     /* --- node management --------------------------------------------------------------------- */
     { "node-stations-dump", _CMD(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_STATIONS_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     /* `node-filters-update` and `node-filters-clear` WERE HERE and are retired (2026-12-06): the

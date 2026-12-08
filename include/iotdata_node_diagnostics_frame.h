@@ -205,7 +205,7 @@ static int iotdata_node_bb__dec_frame_rx(__attribute__((unused)) const blackbox_
     r->rawlen = iotdata_node_bb__unhex(iotdata_node_bb__field(in, 5), r->raw, sizeof(r->raw));
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_frame_rx = { "FRX", iotdata_node_bb__enc_frame_rx, iotdata_node_bb__dec_frame_rx };
+const blackbox_struct_config_t iotdata_node_blackbox_config_frame_rx = { "FRX", iotdata_node_bb__enc_frame_rx, iotdata_node_bb__dec_frame_rx, false /* ordinary traffic, and the highest-volume type there is */ };
 
 static int iotdata_node_bb__enc_frame_tx(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_frame_tx_t *r = (const iotdata_node_bb_frame_tx_t *)data;
@@ -225,7 +225,7 @@ static int iotdata_node_bb__dec_frame_tx(__attribute__((unused)) const blackbox_
     r->rawlen = iotdata_node_bb__unhex(iotdata_node_bb__field(in, 5), r->raw, sizeof(r->raw));
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_frame_tx = { "FTX", iotdata_node_bb__enc_frame_tx, iotdata_node_bb__dec_frame_tx };
+const blackbox_struct_config_t iotdata_node_blackbox_config_frame_tx = { "FTX", iotdata_node_bb__enc_frame_tx, iotdata_node_bb__dec_frame_tx, false /* ordinary traffic */ };
 
 #endif /* IOTDATA_NODE_BLACKBOX_IMPLEMENTATION */
 

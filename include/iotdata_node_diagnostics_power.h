@@ -362,7 +362,7 @@ static int iotdata_node_bb__dec_power(__attribute__((unused)) const blackbox_str
     r->flags = (uint8_t)iotdata_node_bb__field_num(in, 7, 0);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_power = { "PWE", iotdata_node_bb__enc_power, iotdata_node_bb__dec_power };
+const blackbox_struct_config_t iotdata_node_blackbox_config_power = { "PWE", iotdata_node_bb__enc_power, iotdata_node_bb__dec_power, true /* a power EVENT is what precedes the brownout that would eat the staged window (I.12) */ };
 
 static int iotdata_node_bb__enc_power_source(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_power_source_t *r = (const iotdata_node_bb_power_source_t *)data;
@@ -397,7 +397,7 @@ static int iotdata_node_bb__dec_power_source(__attribute__((unused)) const black
     r->offset_mv = (int16_t)iotdata_node_bb__field_num(in, 13, 0);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_power_source = { "PWS", iotdata_node_bb__enc_power_source, iotdata_node_bb__dec_power_source };
+const blackbox_struct_config_t iotdata_node_blackbox_config_power_source = { "PWS", iotdata_node_bb__enc_power_source, iotdata_node_bb__dec_power_source, false /* a source reading, not an event */ };
 
 static int iotdata_node_bb__enc_power_detail(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_power_detail_t *r = (const iotdata_node_bb_power_detail_t *)data;
@@ -412,7 +412,7 @@ static int iotdata_node_bb__dec_power_detail(__attribute__((unused)) const black
     iotdata_node_bb__field_str(in, 2, r->value, sizeof(r->value), true);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_power_detail = { "PWD", iotdata_node_bb__enc_power_detail, iotdata_node_bb__dec_power_detail };
+const blackbox_struct_config_t iotdata_node_blackbox_config_power_detail = { "PWD", iotdata_node_bb__enc_power_detail, iotdata_node_bb__dec_power_detail, false /* detail beside a reading */ };
 
 #endif /* IOTDATA_NODE_BLACKBOX_IMPLEMENTATION */
 

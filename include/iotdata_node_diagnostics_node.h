@@ -254,7 +254,7 @@ static int iotdata_node_bb__dec_node(__attribute__((unused)) const blackbox_stru
     r->trigger = (uint8_t)iotdata_node_bb__field_num(in, 5, 0);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_node = { "ND", iotdata_node_bb__enc_node, iotdata_node_bb__dec_node };
+const blackbox_struct_config_t iotdata_node_blackbox_config_node = { "ND", iotdata_node_bb__enc_node, iotdata_node_bb__dec_node, false /* ordinary node work */ };
 
 static int iotdata_node_bb__enc_node_console(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_node_console_t *r = (const iotdata_node_bb_node_console_t *)data;
@@ -270,7 +270,7 @@ static int iotdata_node_bb__dec_node_console(__attribute__((unused)) const black
     iotdata_node_bb__field_str(in, 3, r->verb, sizeof(r->verb), true); /* LAST, so a verb is never cut at a comma it does not have */
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_node_console = { "NDC", iotdata_node_bb__enc_node_console, iotdata_node_bb__dec_node_console };
+const blackbox_struct_config_t iotdata_node_blackbox_config_node_console = { "NDC", iotdata_node_bb__enc_node_console, iotdata_node_bb__dec_node_console, false };
 
 static int iotdata_node_bb__enc_node_settings(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_node_settings_t *r = (const iotdata_node_bb_node_settings_t *)data;
@@ -289,7 +289,7 @@ static int iotdata_node_bb__dec_node_settings(__attribute__((unused)) const blac
     r->value = (uint32_t)iotdata_node_bb__field_num(in, 4, 0);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_node_settings = { "NDS", iotdata_node_bb__enc_node_settings, iotdata_node_bb__dec_node_settings };
+const blackbox_struct_config_t iotdata_node_blackbox_config_node_settings = { "NDS", iotdata_node_bb__enc_node_settings, iotdata_node_bb__dec_node_settings, false };
 
 static int iotdata_node_bb__enc_node_text(__attribute__((unused)) const blackbox_struct_config_t *sc, const void *data, char *out, size_t n) {
     const iotdata_node_bb_node_text_t *r = (const iotdata_node_bb_node_text_t *)data;
@@ -304,7 +304,7 @@ static int iotdata_node_bb__dec_node_text(__attribute__((unused)) const blackbox
     iotdata_node_bb__field_str(in, 2, r->value, sizeof(r->value), true);
     return 0;
 }
-const blackbox_struct_config_t iotdata_node_blackbox_config_node_text = { "NDT", iotdata_node_bb__enc_node_text, iotdata_node_bb__dec_node_text };
+const blackbox_struct_config_t iotdata_node_blackbox_config_node_text = { "NDT", iotdata_node_bb__enc_node_text, iotdata_node_bb__dec_node_text, false };
 
 #endif /* IOTDATA_NODE_BLACKBOX_IMPLEMENTATION */
 
