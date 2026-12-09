@@ -80,11 +80,12 @@ typedef enum {
        -Wenum-conversion the first time the two enums met in one build, which is the whole argument
        for a typedef'd enum per axis instead of a pile of uint8_t codes. */
     IOTDATA_NODE_BB_ND_EMPTY,
-    IOTDATA_NODE_BB_ND_UNKNOWN,  /* the subject, key or scope was not one of ours               */
-    IOTDATA_NODE_BB_ND_INVALID,  /* it was ours and it was malformed                            */
-    IOTDATA_NODE_BB_ND_PINNED,   /* refused on purpose: an argv pin, a frozen report rule        */
-    IOTDATA_NODE_BB_ND_NOSPACE,  /* the buffer, the table or the store was full                  */
-    IOTDATA_NODE_BB_ND_NOTREADY, /* asked before whatever answers it was attached               */
+    IOTDATA_NODE_BB_ND_UNRECEIVABLE, /* the subject is not receivable here                     */
+    IOTDATA_NODE_BB_ND_UNKNOWN,      /* the subject, key or scope was not one of ours               */
+    IOTDATA_NODE_BB_ND_INVALID,      /* it was ours and it was malformed                            */
+    IOTDATA_NODE_BB_ND_PINNED,       /* refused on purpose: an argv pin, a frozen report rule        */
+    IOTDATA_NODE_BB_ND_NOSPACE,      /* the buffer, the table or the store was full                  */
+    IOTDATA_NODE_BB_ND_NOTREADY,     /* asked before whatever answers it was attached               */
 } iotdata_node_bb_nd_result_t;
 
 /* THE CONSOLE's own verdicts, which are not the node's: a console verb is text, and the ways text

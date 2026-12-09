@@ -74,8 +74,6 @@ typedef enum {
 } iotdata_node_firmware_event_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE SEAM. Four private shims, and the only part of this file that varies: everything below them is
-// written once. A provider absent is not an error -- see THE APPLICATION NAMES THE PROVIDER above.
 
 #if defined(D_FIRMWARE_PROVIDED)
 
@@ -117,12 +115,7 @@ static inline bool _iotdata_node_firmware_do_rollback(void) {
 #endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE PROBATION CLOCK. Platform-free, and the whole reason this file still exists.
-//
-// SINGLE TRANSLATION UNIT: these two are file-static, so begin() and tick() must be called from the
-// same .c. Every application includes this through iotdata_node_platform.h in exactly one place,
-// which is why that holds -- but it is a property of the build and not of the code, so it is said
-// out loud here rather than left to be discovered.
+// THE PROBATION CLOCK. Platform-free.
 
 static uint32_t _iotdata_node_firmware_began_ms = 0u;
 static bool _iotdata_node_firmware_probation = false; /* PENDING, and not yet confirmed by us */
@@ -171,7 +164,7 @@ static inline bool iotdata_node_firmware_rollback(void) {
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// THE WIRE'S VOCABULARY. The device layer answers in its own terms and this maps them, once.
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
 #if D_FIRMWARE_SLOTTED
 

@@ -404,7 +404,7 @@ typedef struct {
     uint32_t window_end_ms; /* meaningful only while window_open */
     bool window_open;
     bool window_pending; /* due, and to be advertised in the next frame we send */
-    uint32_t stat_rx, stat_requests, stat_reports, stat_commands, stat_unknown, stat_windows;
+    uint32_t stat_rx, stat_requests, stat_reports, stat_commands, stat_unreceivable, stat_unknown, stat_windows;
     /* Commands this node owns and declined on a nameable condition -- apart from both of the
        above, for the reason iotdata_node_control.h gives. `refusal` is the last one's words, for
        a console standing right here; it points at a literal and is never freed. */
@@ -517,6 +517,7 @@ typedef struct {
     uint32_t reports;        /* reports this node originated and handed to a transport         */
     uint32_t commands;       /* CONTROL commands this node owned and carried out               */
     uint32_t refused;        /* ... and declined on a nameable condition (I.26)                */
+    uint32_t unreceivable;   /* cannot receive these types, only transmit                      */
     uint32_t unknown;        /* skipped, not fatal: an older node meeting a newer manager      */
     uint32_t windows;        /* receive windows actually OPENED -- the duty-cycle truth        */
     uint16_t reports_failed; /* built or encoded and never went: the radio's refusal, not ours */
@@ -534,6 +535,7 @@ static inline void iotdata_node_counters(const iotdata_node_t *const n, iotdata_
     out->reports = n->stat_reports;
     out->commands = n->stat_commands;
     out->refused = n->stat_refused;
+    out->unreceivable = n->stat_unreceivable;
     out->unknown = n->stat_unknown;
     out->windows = n->stat_windows;
     out->reports_failed = n->stat_reports_failed;
@@ -1260,12 +1262,15 @@ static inline int iotdata_node_build_settings(const iotdata_node_t *const n, uin
  *
  * IT IS DERIVED FROM THE DISPATCH, NOT DECLARED BESIDE IT, and that is the whole design. The
  * authority on what this node accepts is the TLV arm list in `iotdata_node_on_frame()`: a type with
- * an arm is acted on, a type without one increments `stat_unknown`. A hand-maintained mask would be
- * a second statement of the same fact, which is the shape that produced I.10 four times -- so this
- * function mirrors those arms, and `test_node_receive_types_agree()` in test_node_runtime.c drives
- * a frame of EVERY system type through `iotdata_node_on_frame()` and asserts that `stat_unknown`
- * moves exactly when the bit here is clear. Add an arm there without adding it here, or here
- * without adding it there, and that test fails.
+ * an arm is acted on, a type without one is counted as REFUSED -- `stat_unreceivable` for an
+ * uplink-only subject this node only ever transmits, `stat_unknown` for a type this build has no
+ * arm for at all. The mask's claim is the union of those two: it says RECEIVED, and it does not
+ * distinguish the two ways of not being. A hand-maintained mask would be a second statement of the
+ * same fact, which is the shape that produced I.10 four times -- so this function mirrors those
+ * arms, and `test_node_receive_types_agree()` in test_node_runtime.c drives a frame of EVERY system
+ * type through `iotdata_node_on_frame()` and asserts that one of those two counters moves exactly
+ * when the bit here is clear. Add an arm there without adding it here, or here without adding it
+ * there, and that test fails.
  *
  * CONTENT IS THE ONE CONDITIONAL, because its arm is: `n->cfg->content` is a callback an
  * application either installed or did not, and a node with no store should not be sent bulk it will
@@ -1603,21 +1608,6 @@ static inline bool iotdata_node_report(iotdata_node_t *const n, const uint8_t ty
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* THE KV BLOCK COMES OFF THE AIR, so an absent one is a driver with nothing to hand over rather
-   than a programming error -- and `reboot_out` is genuinely optional: a caller that cannot reboot
-   has no use for it. */
-static inline void iotdata_node_process_config(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, bool *const reboot_out) {
-    assert(n);
-    if (n->cfg && kv) {
-        n->stat_commands++;
-        if (n->cfg->config_apply)
-            (void)n->cfg->config_apply(kv, kvlen, reboot_out);
-        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_CONFIG_SCOPE_WRITTEN); /* what it named, not the table */
-    }
-}
-
-// -----------------------------------------------------------------------------------------------------------------------------------------
-
 /* NODE/RESET -- BUILT 2026-12-07, after being declared, advertised and implemented nowhere since
  * the NODE subsystem existed (I.19). Three decisions had been reserved and all three are made here.
  *
@@ -1833,6 +1823,45 @@ static inline void iotdata_node_process_request(iotdata_node_t *const n, const u
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+static inline void iotdata_node_process_settings(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, __attribute__((unused)) bool *const reboot_out) {
+    assert(n);
+    if (n->cfg && kv) {
+        n->stat_commands++;
+        if (n->cfg->settings && iotdata_node_settings_apply(n->cfg->settings, kv, kvlen)) {
+            (void)iotdata_node_settings_commit(n->cfg->settings, n->cfg->state);
+            (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(n->cfg->settings));
+            /* AFTER THE COMMIT, so what the app reads is what survived. The station is adopted by
+               this layer because it owns the identity; the filter table is not this layer's, so it
+               is handed over instead. */
+            if (n->cfg->filters)
+                n->cfg->filters(n->cfg->settings);
+        } else
+            /* APPLY RETURNED FALSE, which is NOT a failure and is the trap §1.9 names: a frame
+               every field of which was already the node's value, or was pinned, changes nothing
+               and says so. The per-key records from iotdata_node_settings_apply() are what tell
+               those apart; this one says the frame arrived and moved nothing. */
+            IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_SETTINGS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_EMPTY);
+        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
+    }
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* THE KV BLOCK COMES OFF THE AIR, so an absent one is a driver with nothing to hand over rather
+   than a programming error -- and `reboot_out` is genuinely optional: a caller that cannot reboot
+   has no use for it. */
+static inline void iotdata_node_process_config(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, bool *const reboot_out) {
+    assert(n);
+    if (n->cfg && kv) {
+        n->stat_commands++;
+        if (n->cfg->config_apply)
+            (void)n->cfg->config_apply(kv, kvlen, reboot_out);
+        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_CONFIG_SCOPE_WRITTEN); /* what it named, not the table */
+    }
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 /* CONTROL IS THE APPLICATION'S, ENTIRELY, AND HAS NO SYSTEM KEYS AT ALL (2026-12-06).
  *
  * This walk used to BE the verb dispatch -- key as subject, value as [action][args] -- which is why
@@ -1873,26 +1902,10 @@ static inline void iotdata_node_process_control(iotdata_node_t *const n, const u
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-static inline void iotdata_node_process_settings(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, __attribute__((unused)) bool *const reboot_out) {
+static inline void iotdata_node_process_content(iotdata_node_t *const n, const uint8_t *const kv, const size_t kvlen, const uint32_t now_ms) {
     assert(n);
-    if (n->cfg && kv) {
-        n->stat_commands++;
-        if (n->cfg->settings && iotdata_node_settings_apply(n->cfg->settings, kv, kvlen)) {
-            (void)iotdata_node_settings_commit(n->cfg->settings, n->cfg->state);
-            (void)iotdata_node_station_adopt(n, iotdata_node_settings_station(n->cfg->settings));
-            /* AFTER THE COMMIT, so what the app reads is what survived. The station is adopted by
-               this layer because it owns the identity; the filter table is not this layer's, so it
-               is handed over instead. */
-            if (n->cfg->filters)
-                n->cfg->filters(n->cfg->settings);
-        } else
-            /* APPLY RETURNED FALSE, which is NOT a failure and is the trap §1.9 names: a frame
-               every field of which was already the node's value, or was pinned, changes nothing
-               and says so. The per-key records from iotdata_node_settings_apply() are what tell
-               those apart; this one says the frame arrived and moved nothing. */
-            IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_SETTINGS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_NO_STATION, (uint16_t)kvlen, IOTDATA_NODE_BB_ND_EMPTY);
-        (void)iotdata_node_report_scoped(n, IOTDATA_NODE_TLV_SETTINGS, 0);
-    }
+    if (n->cfg && kv)
+        n->cfg->content(kv, (uint8_t)kvlen, now_ms);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -1928,15 +1941,15 @@ static inline void iotdata_node_build_attach(iotdata_node_t *const n, const iotd
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-/* A frame arrived while our window was open. Returns true if it was a downstream CONTROL for us and we acted on it. */
 static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t *const buf, const size_t len, const uint32_t now_ms, bool *const reboot_out) {
     assert(n);
     bool acted = false;
     if (buf && len >= IOTDATA_MIN_PACKET_SIZE) {
-        const uint8_t variant = (uint8_t)((buf[0] >> 4) & 0x0F);
-        const uint16_t station = (uint16_t)(((uint16_t)(buf[0] & 0x0F) << 8) | buf[1]);
-        const uint16_t sequence = (uint16_t)(((uint16_t)buf[2] << 8) | buf[3]);
+        uint8_t variant;
+        uint16_t station, sequence;
 
+        if (iotdata_peek(buf, len, &variant, &station, &sequence) != IOTDATA_OK)
+            return false;
         if (variant == IOTDATA_VARIANT_MESH || !iotdata_node_is_down(sequence))
             return false;
         if (!iotdata_node_addressed_to(station, n->station))
@@ -1947,46 +1960,33 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
 
         for (uint8_t i = 0; i < n->_decoder.tlv_count; i++) {
             const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
-            if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONFIG) {
+            if (t->type == IOTDATA_NODE_TLV_REQUEST && t->format == IOTDATA_TLV_FMT_RAW) {
+                iotdata_node_process_request(n, t->raw, t->length, now_ms, reboot_out);
+                // IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_REQUEST, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
+                acted = true;
+            } else if (t->type == IOTDATA_NODE_TLV_SETTINGS && t->format == IOTDATA_TLV_FMT_RAW) {
+                iotdata_node_process_settings(n, t->raw, t->length, reboot_out);
+                // IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_SETTINGS, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
+                acted = true;
+            } else if (t->type == IOTDATA_NODE_TLV_CONFIG && t->format == IOTDATA_TLV_FMT_RAW) {
                 iotdata_node_process_config(n, t->raw, t->length, reboot_out);
                 IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONFIG, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
-            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_REQUEST) {
-                iotdata_node_process_request(n, t->raw, t->length, now_ms, reboot_out);
-                acted = true;
-            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTROL) {
+            } else if (t->type == IOTDATA_NODE_TLV_CONTROL && t->format == IOTDATA_TLV_FMT_RAW) {
                 iotdata_node_process_control(n, t->raw, t->length, now_ms, reboot_out);
                 IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTROL, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
-            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_SETTINGS) {
-                iotdata_node_process_settings(n, t->raw, t->length, reboot_out);
-                acted = true;
-            } else if (t->format == IOTDATA_TLV_FMT_RAW && t->type == IOTDATA_NODE_TLV_CONTENT && n->cfg->content) {
-                /* NOT COUNTED AS A COMMAND, because nothing was asked of this node: it has been TOLD
-                what some content IS, and whether it ever wants the bytes is its own decision, taken
-                later and on its own power budget. */
-                n->cfg->content(t->raw, t->length, now_ms);
+            } else if (t->type == IOTDATA_NODE_TLV_CONTENT && t->format == IOTDATA_TLV_FMT_RAW && n->cfg->content) {
+                iotdata_node_process_content(n, t->raw, t->length, now_ms);
                 IOTDATA_NODE_DIAG(IOTDATA_NODE_TLV_CONTENT, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_OK);
                 acted = true;
             } else if (t->type == IOTDATA_NODE_TLV_DISCRIMINATOR) {
-                /* A HASH-CHANGER, AND THERE IS NOTHING TO DO WITH IT -- which is exactly why the type is
-                   named here rather than left to fall through. The frame it rode in on has already
-                   done its whole job: its bytes differed, so iotdata_node_down_acted() did not
-                   recognise it as a repeat, so the commands beside it in this same frame were acted
-                   on. Counting it UNKNOWN would report a protocol error where none happened, and
-                   would mean every deliberate retry an operator makes bumps a counter that is meant
-                   to say "a manager is speaking a dialect I do not have".
-                 *
-                 * THE FORMAT IS NOT CHECKED, unlike every arm above, and deliberately: those pass
-                 * the value to a parser and so must know it is raw. Nothing reads this value, ever
-                 * (iotdata_node_down.h says why at length), so the TYPE alone is the instruction.
-                 *
-                 * `acted` IS NOT SET. A frame carrying only a discriminator asked for nothing. */
+                // ignored
+            } else if (t->type == IOTDATA_NODE_TLV_VERSION || t->type == IOTDATA_NODE_TLV_VARIANT || t->type == IOTDATA_NODE_TLV_STATUS || t->type == IOTDATA_NODE_TLV_DIAGNOSTICS || t->type == IOTDATA_NODE_TLV_RECEIVE) {
+                n->stat_unreceivable++;
+                IOTDATA_NODE_DIAG(t->type, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_UNRECEIVABLE);
             } else {
                 n->stat_unknown++;
-                /* THE ONE THAT MATTERS MOST HERE: a TLV this node has no handler for. The counter
-                   has never said WHICH, and a frame that arrives, decodes and is then dropped
-                   whole looks identical to one that was never heard. */
                 IOTDATA_NODE_DIAG(t->type, IOTDATA_NODE_BB_ND_PROCESS, station, t->length, IOTDATA_NODE_BB_ND_UNKNOWN);
             }
         }

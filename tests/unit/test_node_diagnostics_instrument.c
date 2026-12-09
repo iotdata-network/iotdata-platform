@@ -263,16 +263,44 @@ static void test_request_for_a_subsystem_with_no_action(void) {
     CHECK(count_nd(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_INVALID) == 1, "and the store says which subsystem, and that it was malformed rather than unimplemented");
 }
 
-static void test_a_tlv_with_no_handler(void) {
-    printf("\na TLV this node has no handler for: the frame decoded and was dropped whole\n");
+/* TWO WAYS A TLV CAN REACH A NODE AND BE DROPPED, and since the dispatch gained an UNRECEIVABLE arm
+ * they are different records rather than one. Both are tested here because the pair is the whole
+ * value of naming the type at all: a frame that arrives, decodes and is dropped whole used to look
+ * exactly like one that was never heard, and now it also says WHY it was dropped.
+ *
+ *   UNRECEIVABLE  the type is one this node only ever TRANSMITS -- a STATUS report sent TO a node.
+ *                 The vocabulary is shared, so we know precisely what it is; nothing receives one.
+ *                 That is a manager with the direction backwards, and it will never work.
+ *   UNKNOWN       the type is not in this build's vocabulary at all. That is an older node meeting
+ *                 a newer manager, and the same frame may work perfectly after an update.
+ *
+ * ONE IS A BUG AND THE OTHER IS A VERSION SKEW, which is why they are worth telling apart in a log
+ * an operator reads: the first will never come right on its own and the second might. */
+static void test_a_tlv_that_cannot_be_received(void) {
+    printf("\na TLV this node only ever SENDS: the frame decoded and was dropped as unreceivable\n");
     iotdata_node_diagnostics_clear();
     uint8_t frame[IOTDATA_MAX_PACKET_SIZE];
     const uint8_t body[] = { 0x01, 0x02 };
     const size_t flen = frame_of(frame, sizeof(frame), IOTDATA_NODE_TLV_STATUS, body, (uint8_t)sizeof(body)); /* a REPORT sent TO a node: nothing processes one */
     CHECK(flen > 0, "the fixture builds it");
     (void)iotdata_node_on_frame(&n, frame, flen, 3000u, NULL);
-    CHECK(count_nd(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_UNKNOWN) == 1,
-          "the unhandled TLV is named, which it never was: a frame that arrives, decodes and is dropped used to look exactly like one never heard");
+    CHECK(count_nd(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_UNRECEIVABLE) == 1, "the unhandled TLV is named, and named UNRECEIVABLE: a report sent TO a node is a direction error, not a dialect we lack");
+    CHECK(count_nd(IOTDATA_NODE_TLV_STATUS, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_UNKNOWN) == 0, "and NOT unknown, which is what it used to say -- the two readings send an operator to different places");
+}
+
+static void test_a_tlv_with_no_handler(void) {
+    printf("\na TLV this build has no vocabulary for at all: dropped whole, and recorded as unknown\n");
+    iotdata_node_diagnostics_clear();
+    uint8_t frame[IOTDATA_MAX_PACKET_SIZE];
+    const uint8_t body[] = { 0x01, 0x02 };
+    /* 0x1F IS NO TLV TYPE THIS BUILD KNOWS -- the system types stop at REQUEST (0x0A) and every one
+       of them now has an arm, so a genuine fall-through to UNKNOWN can only be reached from OUTSIDE
+       that range. It is still encodeable (the library's ceiling is IOTDATA_TLV_TYPE_MAX), which is
+       the point: this is the frame a newer manager really would send. */
+    const size_t flen = frame_of(frame, sizeof(frame), 0x1Fu, body, (uint8_t)sizeof(body));
+    CHECK(flen > 0, "the fixture builds it");
+    (void)iotdata_node_on_frame(&n, frame, flen, 3000u, NULL);
+    CHECK(count_nd(0x1Fu, IOTDATA_NODE_BB_ND_PROCESS, IOTDATA_NODE_BB_ND_UNKNOWN) == 1, "the unhandled TLV is named, which it never was: a frame that arrives, decodes and is dropped used to look exactly like one never heard");
 }
 
 static void test_build_that_cannot(void) {
@@ -820,6 +848,7 @@ int main(void) {
     test_request_answered();
     test_request_for_something_unanswerable();
     test_request_for_a_subsystem_with_no_action();
+    test_a_tlv_that_cannot_be_received();
     test_a_tlv_with_no_handler();
     test_build_that_cannot();
     test_settings_write();

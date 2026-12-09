@@ -675,15 +675,24 @@ int main(void) {
     /* THE MASK AND THE DISPATCH MUST AGREE, and this is the check that keeps them agreeing (I.9).
        iotdata_node_receive_types() mirrors the TLV arm list in iotdata_node_on_frame(); nothing in
        the compiler can tie the two together, so the test drives a frame of EVERY system type
-       through the real dispatch and asserts that `stat_unknown` moves exactly when the bit is
+       through the real dispatch and asserts that a REFUSAL COUNTER moves exactly when the bit is
        CLEAR. An arm added on one side only fails here -- which is the whole reason the mask is
        derived rather than declared, since a hand-kept list is how I.10 happened four times.
        IT IS THE DISPATCH'S OWN COUNTER THAT ANSWERS, not a return value: `acted` is false for a
        discriminator-only frame even though the type IS accepted, so "did it act" is the wrong
-       question and "did it not understand" is the right one. */
+       question and "did it not understand" is the right one.
+     *
+     * TWO COUNTERS ANSWER IT NOW, not one, and the mask's meaning is the UNION of them. A type the
+     * dispatch will not receive is counted `stat_unreceivable` when it is one this node only ever
+     * TRANSMITS (an uplink-only subject: a manager sending us a STATUS report has mistaken the
+     * direction) and `stat_unknown` when it is a type this build has no arm for at all (an older
+     * node meeting a newer manager). Both mean NOT RECEIVED, which is the only thing the mask
+     * claims, so reading either one alone makes this sweep wrong in a way that still compiles:
+     * against `stat_unknown` alone every uplink-only type reads as "understood" and five types
+     * DISAGREE, which is exactly what adding the second counter did to it. */
     {
         const uint16_t types = iotdata_node_receive_types(&n);
-        unsigned agreed = 0, tested = 0;
+        unsigned agreed = 0, tested = 0, refused_unreceivable = 0, refused_unknown = 0, not_claimed = 0;
         for (uint8_t t = 0; t < (uint8_t)IOTDATA_NODE_TLV_SYSTEM_COUNT; t++) {
             uint8_t kvb[4];
             iotdata_kvr_t kk;
@@ -697,19 +706,31 @@ int main(void) {
                 continue;
             if (iotdata_encode_end(&enc, &flen) != IOTDATA_OK || flen == 0)
                 continue;
-            const uint32_t before = n.stat_unknown;
+            const uint32_t was_unknown = n.stat_unknown, was_unreceivable = n.stat_unreceivable;
             (void)iotdata_node_on_frame(&n, fr, flen, 5000u, NULL);
-            const bool understood = (n.stat_unknown == before);
+            const bool as_unknown = (n.stat_unknown != was_unknown), as_unreceivable = (n.stat_unreceivable != was_unreceivable);
+            const bool understood = !as_unknown && !as_unreceivable;
             const bool claimed = ((types >> t) & 1u) != 0u;
             tested++;
+            refused_unknown += as_unknown ? 1u : 0u;
+            refused_unreceivable += as_unreceivable ? 1u : 0u;
+            not_claimed += claimed ? 0u : 1u;
             if (understood == claimed)
                 agreed++;
             else
                 printf("    DISAGREE on %s (0x%02X): the mask says %s, the dispatch %s\n", iotdata_node_tlv_name(t) ? iotdata_node_tlv_name(t) : "?", t, claimed ? "accepted" : "not accepted",
-                       understood ? "understood it" : "counted it unknown");
+                       understood ? "understood it" : (as_unreceivable ? "counted it unreceivable" : "counted it unknown"));
         }
         CHECK(tested >= 8u, "the agreement sweep actually built frames to test -- a sweep that encoded nothing would agree vacuously");
-        CHECK(agreed == tested, "the types mask agrees with the dispatch on EVERY system type: what it claims to accept is exactly what on_frame does not count unknown");
+        CHECK(agreed == tested, "the types mask agrees with the dispatch on EVERY system type: what it claims to accept is exactly what on_frame refuses to receive");
+        /* AND EACH REFUSAL WAS BOOKED EXACTLY ONCE. The union above is satisfied by a dispatch that
+           counted one refusal twice, or by one whose unreceivable arm has been deleted and whose
+           types all fell through to unknown -- both of which would read as perfect agreement. One
+           TLV per frame here, so the two counters must partition the unclaimed types between them,
+           and BOTH must have been used: this fixture has no content callback, so CONTENT is the
+           unknown one and the five uplink-only subjects are the unreceivable ones. */
+        CHECK(refused_unknown + refused_unreceivable == not_claimed, "and every type it does not claim moved exactly one of the two refusal counters, neither both nor neither");
+        CHECK(refused_unreceivable > 0u && refused_unknown > 0u, "with both counters actually exercised -- a deleted arm would make one of them silently dead");
     }
     /* and a type the library does NOT call reportable is refused for the opposite reason */
     CHECK(iotdata_node_build(&n, IOTDATA_NODE_TLV_DISCRIMINATOR, buf, sizeof(buf), SCOPE_SEL(0), NULL) < 0, "an unreportable type is not answered either");
@@ -1169,8 +1190,8 @@ int main(void) {
         iotdata_node_counters_t c;
         memset(&c, 0xA5, sizeof(c)); /* poisoned, so a field the accessor forgets is loud */
         iotdata_node_counters(&cn, &c);
-        CHECK(c.rx == 0 && c.requests == 0 && c.reports == 0 && c.commands == 0 && c.refused == 0 && c.unknown == 0 && c.windows == 0 && c.reports_failed == 0,
-              "a fresh node reports eight zeros, and the poison is gone from every one of them -- a field the accessor does not copy fails here");
+        CHECK(c.rx == 0 && c.requests == 0 && c.reports == 0 && c.commands == 0 && c.refused == 0 && c.unreceivable == 0 && c.unknown == 0 && c.windows == 0 && c.reports_failed == 0,
+              "a fresh node reports nine zeros, and the poison is gone from every one of them -- a field the accessor does not copy fails here");
         CHECK(c.refusal == NULL, "and no last refusal, which is absence and not an empty string");
 
         /* EVERY FIELD SEPARATELY, because a copy that assigns the same member twice passes any
@@ -1180,13 +1201,14 @@ int main(void) {
         cn.stat_reports = 5;
         cn.stat_commands = 7;
         cn.stat_refused = 11;
+        cn.stat_unreceivable = 23; /* out of sequence on purpose: a prime no other field here uses */
         cn.stat_unknown = 13;
         cn.stat_windows = 17;
         cn.stat_reports_failed = 19;
         cn.refusal = "the window was shut";
         iotdata_node_counters(&cn, &c);
         CHECK(c.rx == 2 && c.requests == 3 && c.reports == 5 && c.commands == 7, "rx, requests, reports and commands each come back as themselves");
-        CHECK(c.refused == 11 && c.unknown == 13 && c.windows == 17 && c.reports_failed == 19, "and so do refused, unknown, windows and reports_failed -- distinct primes, so a crossed pair shows");
+        CHECK(c.refused == 11 && c.unreceivable == 23 && c.unknown == 13 && c.windows == 17 && c.reports_failed == 19, "and so do refused, unreceivable, unknown, windows and reports_failed -- distinct primes, so a crossed pair shows");
 
         /* THE LINE IS THE RELAY'S LINE. A test greps one pattern for a sensor and a relay, which
            is the only reason to have copied the spelling rather than improved it. */
