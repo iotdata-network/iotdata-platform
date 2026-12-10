@@ -38,18 +38,18 @@ Build on the toolchain host:
 
 ```sh
 # on workshop
-cd iotdata-example/simulator_sensor_lora_esp32 && make
+cd iotdata-example/simulator_lora_esp32 && make
 ```
 
 Flash and watch on the host the boards live on (e.g. `iotdata-tst-3`):
 
 ```sh
 # artifacts already local (shared FS / copied):
-esp32-tool deploy -p /dev/ttyACM0 -b ../simulator_sensor_lora_esp32/build
+esp32-tool deploy -p /dev/ttyACM0 -b ../simulator_lora_esp32/build
 
 # or pull the binaries straight off the build host, then flash + monitor:
 esp32-tool deploy -p /dev/ttyACM1 \
-    --pull workshop:/opt/iotdata/src/iotdata-example/simulator_sensor_lora_esp32/build
+    --pull workshop:/opt/iotdata/src/iotdata-example/simulator_lora_esp32/build
 ```
 
 ## Boards that sleep

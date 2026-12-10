@@ -49,7 +49,7 @@ IOTDATA_SRC_DEPLOY   ?= $(IOTDATA_SRC)/iotdata-deploy
 # found by hostname, never committed. This is the make-variable member of that set, which was the
 # one missing.
 #
-# WHY IT EXISTS. A knob like NO_SLEEP_DEEP=1 or AE_SDC_CARRIER=0 is true of a DESK, not of the
+# WHY IT EXISTS. A knob like NO_SLEEP_DEEP=1 is true of a DESK, not of the
 # project. Setting one by editing the committed Makefile means it sits in every diff from then on,
 # gets committed by accident eventually, and travels to a box where it is wrong -- and NO_SLEEP_DEEP
 # is exactly the one you least want shipped, which is why the firmware says DO NOT SHIP at boot.
