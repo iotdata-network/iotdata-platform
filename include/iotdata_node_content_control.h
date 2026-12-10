@@ -292,8 +292,14 @@ static inline uint32_t iotdata_node_content_control_readvertise(const uint32_t n
     const size_t n = iotdata_node_content_manifest_advertise(_iotdata_node_content_control_offers, _iotdata_node_content_control_store, id, val, sizeof(val), now_ms);
     if (n == 0u)
         return 0u; /* the floor refused it, or it stopped being ours: either way, not now */
-    if (!_iotdata_node_content_control_originate(_iotdata_node_content_control_originate_ctx, (uint16_t)IOTDATA_STATION_BROADCAST, val, n))
+    if (!_iotdata_node_content_control_originate(_iotdata_node_content_control_originate_ctx, (uint16_t)IOTDATA_STATION_BROADCAST, val, n)) {
+        /* I.34, AND THIS IS THE PATH THAT MADE IT A DEFECT RATHER THAN A COST. advertise() has
+           already committed the statement; the statement did not happen. Nobody is watching a
+           cadence tick, so a refused buffer that still spent one of the eight would retire the
+           offer -- eight refusals, hours apart, and it goes quiet having aired nothing at all. */
+        (void)iotdata_node_content_manifest_untell(_iotdata_node_content_control_offers, id);
         return 0u;
+    }
     return id;
 }
 
@@ -478,6 +484,10 @@ static inline iotdata_node_control_result_t iotdata_node_content_control(const u
             _REFUSE(why);
         }
         if (!_iotdata_node_content_control_originate(_iotdata_node_content_control_originate_ctx, audience, val, n)) {
+            /* THE GENERATION STAYS SPENT, as the comment above says it may; the STATEMENT does not,
+               which is a different thing and not what that reasoning covers. An operator who is
+               told the frame did not go must not then read `advertised` as though it had. */
+            (void)iotdata_node_content_manifest_untell(_iotdata_node_content_control_offers, id);
             _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " could not be put on the air", id);
             _REFUSE("the frame could not be sent");
         }

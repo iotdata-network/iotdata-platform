@@ -150,6 +150,37 @@ static void control_at(node_t *const n) {
     iotdata_node_content_control_offers_init(&n->offers, NULL, NULL); /* no originate: nothing here asks it to transmit */
 }
 
+/* AND THE SAME SINGLETON WITH A RADIO ON IT, which is what iotdata_node_content_control_readvertise()
+   needs and what nothing above gives it: every test here advertises by calling
+   iotdata_node_content_manifest_advertise() and then air_send() by hand, so the GLUE that the relay
+   and the gateway actually run on their ticks -- due() -> advertise() -> originate() -- has never
+   been driven. These two statics are the radio: `air_verdict` is what it answers, `air_calls`
+   counts what it was handed. A refusing radio is not hypothetical -- the relay's own originate is
+   node_downstream_originate(), which returns false the moment buffer_acquire() yields BUFFER_NONE,
+   and a paged diagnostics dump is exactly what exhausts that pool (I.30). */
+static bool air_verdict = true;
+static unsigned air_calls = 0u;
+static uint16_t air_audience = 0u;
+static uint8_t air_last[128];
+static size_t air_last_len = 0u;
+
+static bool air_originate(__attribute__((unused)) void *const ctx, const uint16_t audience, const uint8_t *const tlv, const size_t len) {
+    air_calls++;
+    air_audience = audience;
+    air_last_len = (len <= sizeof(air_last)) ? len : sizeof(air_last);
+    memcpy(air_last, tlv, air_last_len);
+    return air_verdict;
+}
+
+static void control_at_with_radio(node_t *const n, const bool verdict) {
+    iotdata_node_content_control_init(&n->content, NULL);
+    iotdata_node_content_control_offers_init(&n->offers, air_originate, NULL);
+    air_verdict = verdict;
+    air_calls = 0u;
+    air_audience = 0u;
+    air_last_len = 0u;
+}
+
 /* ------------------------------------------------------------------------------------------- */
 // THE RECEIVE BRANCH -- the code an application will call, written once, here
 /* ------------------------------------------------------------------------------------------- */
@@ -953,6 +984,130 @@ static void test_a_manifest_set_over_the_air_is_refused_for_the_right_reasons(vo
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* ------------------------------------------------------------------------------------------- */
+// THE CADENCE GLUE -- iotdata_node_content_control_readvertise(), which both apps run on a tick
+/* ------------------------------------------------------------------------------------------- */
+
+/*
+ * WHAT THIS FUNCTION IS. The relay and the gateway each call it once per content tick
+ * (relay_node_content.h:146, iotdata_gateway_node_content.h:163) and log only its non-zero return:
+ *
+ *     const uint32_t said = iotdata_node_content_control_readvertise(now_ms);
+ *     if (said != 0u) ESP_LOGI(..., "content: %06x re-advertised", said);
+ *
+ * It is thirteen lines and it is the whole automatic half of content's reach: nothing else decides
+ * that an offer is stale and puts it back on the air. It had no unit test of any kind, which is how
+ * the finding below survived -- every test in this file advertises by hand and so never runs it.
+ */
+static void test_the_readvertise_cadence_glue(void) {
+    printf("\nthe cadence glue: due -> advertise -> originate, which is what the apps run on a tick\n");
+    setup();
+    node_t *const gw = &node[0];
+    (void)plant(gw, GW_IMAGE, 448u, 0x11u);
+    CHECK(iotdata_node_content_manifest_author(&gw->offers, &gw->content, GW_IMAGE, "image", 0u, IOTDATA_CONTENT_EXPIRY_INDEFINITE, GW_SIG, now_ms) == IOTDATA_NODE_CONTENT_OK, "an indefinite offer, authored");
+
+    /* NO RADIO BOUND AT ALL is the first of the two guards, and it is not a theoretical state: an
+       app that mounted its store but has not finished binding its transport is in it, and so is a
+       build with content enabled and no radio. It must not be an assert. */
+    control_at(gw);
+    CHECK(iotdata_node_content_control_readvertise(now_ms) == 0u, "with no originate bound it says nothing, rather than asserting");
+
+    /* THE HAPPY PATH. A freshly authored offer has advertised_ms == 0, which due() reads as "never
+       originated: due now, and ahead of anything merely overdue" -- so the first tick after an
+       author always airs, with no wait. */
+    control_at_with_radio(gw, true);
+    const uint32_t said = iotdata_node_content_control_readvertise(now_ms);
+    CHECK(said == GW_IMAGE, "a never-originated offer is due at once, and the return names what went");
+    CHECK(air_calls == 1u, "the radio was handed exactly one frame");
+    CHECK(air_audience == (uint16_t)IOTDATA_STATION_BROADCAST, "addressed to the whole fleet: an advertisement names no one");
+    iotdata_content_manifest_t heard = { 0 };
+    CHECK(air_last_len > 0u && iotdata_content_manifest_decode(air_last, air_last_len, &heard) && heard.id == GW_IMAGE, "and what it was handed is a decodable manifest for that id");
+
+    /* AND NOT AGAIN ON THE NEXT TICK. A tick runs every few seconds; the cadence is twelve hours.
+       The return is 0 for the overwhelming majority of calls, which is why the callers log only
+       the other case. */
+    CHECK(iotdata_node_content_control_readvertise(now_ms) == 0u, "the very next tick says nothing: the cadence is 12h, the tick is seconds");
+    CHECK(air_calls == 1u, "and the radio was not troubled a second time");
+
+    /* THE BYTES WENT AWAY UNDER IT. advertise() verifies against the store before building, drops
+       the row and returns 0 -- so the glue returns 0 having aired nothing, and the offer is gone
+       rather than wrong. This is the third of readvertise()'s four ways to return 0. */
+    now_ms += (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u + 1000u;
+    CHECK(filestore_ram_plant(&gw->fs, GW_IMAGE, (const uint8_t *)"different", 9u), "the bytes are replaced underneath the offer");
+    CHECK(iotdata_node_content_control_readvertise(now_ms) == 0u, "the glue airs nothing for an offer whose bytes changed");
+    CHECK(air_calls == 1u, "nothing reached the radio");
+    CHECK(iotdata_node_content_manifest_find(&gw->offers, GW_IMAGE) == NULL, "and the row is dropped, not left describing bytes we no longer hold");
+}
+
+/*
+ * A FRAME THE RADIO REFUSED COSTS A GENERATION AND NOTHING ELSE -- I.34, and this is the test that
+ * found it and now holds the fix down.
+ *
+ * WHAT THE DEFECT WAS. iotdata_node_content_manifest_advertise() commits the whole state change
+ * the moment the frame is BUILT -- generation++, advertised_ms = now, told++, stat_advertised++ and
+ * a sidecar write -- and only then does readvertise() hand the bytes to originate(). It has to
+ * commit at build time: the bump and the bytes must agree. But when originate() returned false the
+ * commit stood, so `told` advanced toward READVERTISE_MAX -- EIGHT, the cap after which due() skips
+ * the row for good ("a cap on SAYING is not a revocation"). Eight refusals twelve hours apart and
+ * the node stopped volunteering an object it was still holding and would still serve to anyone who
+ * asked -- except that nothing can ask, because an advertisement is not requestable
+ * (test_re_origination_is_what_keeps_an_offer_discoverable says why at length). Four days of
+ * calendar time, and the only trace was a counter saying all eight went out.
+ *
+ * THE FIX IS iotdata_node_content_manifest_untell(), called from the glue on a refusal. It takes
+ * back exactly the two things that claim an audience heard something -- `told` and stat_advertised
+ * -- and leaves the generation and the floor spent, because those bytes may already be half out of
+ * a buffer and re-using that value is the one outcome worth avoiding. The bump site reasoned about
+ * the same hazard one step in, which is what made this an oversight rather than a decision:
+ *
+ *     "Only once the frame is actually built: a bump spent on a manifest that would not fit the
+ *      buffer would make the next one look like a refresh of something nobody ever heard."
+ *
+ * The buffer case was carried through. The transmit case is the same sentence one layer out.
+ *
+ * SO THE SHAPE OF THE ASSERTIONS IS: the radio is asked EVERY turn (MAX+2 of them, the cap never
+ * reached), nothing is recorded as said, and the offer is still due -- a starved radio delays an
+ * advertisement, it cannot retire one.
+ */
+static void test_a_refused_transmission_does_not_spend_a_statement(void) {
+    printf("\na frame the radio refused: a generation spent, a statement not, and the offer still due\n");
+    setup();
+    node_t *const gw = &node[0];
+    (void)plant(gw, GW_IMAGE, 448u, 0x11u);
+    CHECK(iotdata_node_content_manifest_author(&gw->offers, &gw->content, GW_IMAGE, "image", 0u, IOTDATA_CONTENT_EXPIRY_INDEFINITE, GW_SIG, now_ms) == IOTDATA_NODE_CONTENT_OK, "an indefinite offer, authored");
+
+    /* A RADIO THAT REFUSES EVERYTHING, which is a buffer-starved relay mid-dump and nothing more
+       exotic than that. */
+    control_at_with_radio(gw, false);
+
+    const unsigned turns = (unsigned)IOTDATA_NODE_CONTENT_READVERTISE_MAX + 2u;
+    unsigned aired = 0u;
+    for (unsigned turn = 0; turn < turns; turn++) {
+        if (iotdata_node_content_control_readvertise(now_ms) != 0u)
+            aired++;
+        now_ms += (uint32_t)IOTDATA_NODE_CONTENT_READVERTISE_S * 1000u + 1000u; /* a whole cadence later */
+    }
+    CHECK(aired == 0u, "nothing ever went on the air, which the glue reported honestly every time");
+    CHECK(air_calls == turns, "and the radio was asked on EVERY one of MAX+2 turns: refusals do not accumulate toward the cap");
+
+    const iotdata_node_content_manifest_t *const row = iotdata_node_content_manifest_find(&gw->offers, GW_IMAGE);
+    CHECK(row != NULL, "the offer still stands: it is held, it is ours, and it has not expired");
+    CHECK(row != NULL && row->told == 0u, "and it is recorded as having been SAID no times at all, because it has not been");
+    CHECK(gw->offers.stat_advertised == 0u, "the counter an operator reads agrees: nothing was advertised");
+    CHECK(gw->offers.stat_toldEnough == 0u, "and nothing crossed the cap, so no fleet is reported as having stopped listening");
+    CHECK(row != NULL && row->generation == (uint8_t)(turns & 0x0Fu), "a generation per attempt IS spent -- those values went into bytes, and may not be re-used");
+
+    /* THE CONSEQUENCE, AND IT IS THE WHOLE POINT OF THE TEST. */
+    CHECK(iotdata_node_content_manifest_due(&gw->offers, now_ms) != 0u, "so the offer is still due: a starved radio delays an advertisement, it cannot retire one");
+
+    /* AND THE CORRECTION DOES NOT OVERSHOOT, which is the other half of a counter that goes both
+       ways: once the radio takes a frame, that one counts, exactly once. */
+    air_verdict = true;
+    CHECK(iotdata_node_content_control_readvertise(now_ms) == GW_IMAGE, "the first turn with a working radio airs it");
+    CHECK(row != NULL && row->told == 1u, "and NOW it has been said once -- not twice, and not eleven times");
+    CHECK(gw->offers.stat_advertised == 1u, "with one advertisement counted, the one that happened");
+}
+
 int main(void) {
     printf("test_node_content_lifecycle\n");
     test_an_offer_reaches_everyone_who_can_hear_it();
@@ -967,6 +1122,8 @@ int main(void) {
     test_the_fleet_as_status_rows();
     test_a_node_is_told_over_the_air_to_offer_what_it_holds();
     test_a_manifest_set_over_the_air_is_refused_for_the_right_reasons();
+    test_the_readvertise_cadence_glue();
+    test_a_refused_transmission_does_not_spend_a_statement();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

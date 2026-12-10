@@ -69,6 +69,11 @@ typedef struct {
 
     FILE *rd; /* the most recently read file, kept open for the next range of it */
     uint32_t rd_id;
+    /* WHICH FILE THAT HANDLE IS ACTUALLY ON, recorded when it was opened. The id is not enough: a
+       store that is a plain DIRECTORY can have the file under an id replaced by anything with write
+       access to it, and an open handle goes on serving what it was opened on. See read(). */
+    dev_t rd_dev;
+    ino_t rd_ino;
 
     DIR *walk; /* a walk in progress, and the cursor it is positioned at */
     uint32_t walk_at;
@@ -121,6 +126,8 @@ static inline void _filestore_linux_rd_close(filestore_linux_t *const fs) {
         (void)fclose(fs->rd);
         fs->rd = NULL;
         fs->rd_id = 0u;
+        fs->rd_dev = 0;
+        fs->rd_ino = 0;
     }
 }
 
@@ -222,11 +229,46 @@ static inline int _filestore_linux_read(void *const ctx, const uint32_t id, cons
         (void)fflush(fs->wr);
     if (fs->rd && fs->rd_id != id)
         _filestore_linux_rd_close(fs);
+    /* AND THE HANDLE WE KEPT MAY NOT BE ON THE STORE'S FILE ANY MORE. This store is a DIRECTORY, so
+       unlike every flash backend the bytes under an id can be replaced by anybody with write access
+       to it -- an operator's `scp`, a `cp` over the old bundle, a build script. That is not an abuse
+       of it; it is the reason a directory was chosen. Nothing in this module is called when it
+       happens, so a handle opened before it goes on answering from what it was opened on, and
+       everything above that reads bytes to decide something -- `content-validate`, advertise()'s
+       verify-before-pack, and in time the transfer that serves ranges to the fleet -- decides it
+       about an object the store no longer holds.
+       REPLACED BY RENAME is caught here: the old inode is unlinked but our fd keeps it alive, so the
+       path now names a different one and the comparison fails.
+       REPLACED IN PLACE is caught by the setvbuf below: same inode, so only stdio's own buffer could
+       hide it, and an unbuffered stream has none to hide it in. That was the measured case -- 96
+       bytes sat entirely inside a 4KB buffer, so every fseek(0) was served from RAM and the file
+       itself was never read a second time. */
+    if (fs->rd != NULL) {
+        char path[FILESTORE_LINUX_FULL_MAX];
+        struct stat now;
+        if (!_filestore_linux_path(fs, id, path, sizeof(path)) || stat(path, &now) != 0 || now.st_dev != fs->rd_dev || now.st_ino != fs->rd_ino)
+            _filestore_linux_rd_close(fs);
+    }
     if (fs->rd == NULL) {
         char path[FILESTORE_LINUX_FULL_MAX];
+        struct stat st;
         if (!_filestore_linux_path(fs, id, path, sizeof(path)) || !(fs->rd = fopen(path, "rb"))) {
             fs->stat_read_fail++;
             return -1;
+        }
+        /* UNBUFFERED, AND IT COSTS NOTHING HERE. Every caller reads in whole blocks, and an
+           unbuffered stream turns each of those into one read(2) -- which is what a buffered one
+           does for a block-sized read anyway. What it buys is that the bytes came from the file
+           on this call and not from a copy taken earlier. */
+        (void)setvbuf(fs->rd, NULL, _IONBF, 0);
+        if (fstat(fileno(fs->rd), &st) == 0) {
+            fs->rd_dev = st.st_dev;
+            fs->rd_ino = st.st_ino;
+        } else {
+            /* UNKNOWABLE IS NOT ASSUMED-GOOD: 0/0 cannot match a real file, so the comparison above
+               reopens on every call rather than trusting a handle we could not identify. */
+            fs->rd_dev = 0;
+            fs->rd_ino = 0;
         }
         fs->rd_id = id;
     }

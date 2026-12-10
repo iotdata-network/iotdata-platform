@@ -916,6 +916,41 @@ static inline bool iotdata_node_content_manifest_retell(iotdata_node_content_man
     return true;
 }
 
+/* THAT ONE NEVER LEFT, SO IT WAS NEVER SAID. The opposite of retell() and far narrower: retell()
+   clears a whole run on an operator's say-so, this reverses ONE statement that turned out not to
+   have happened. advertise() has to commit at BUILD time -- the bump and the bytes must agree, and
+   nothing below it knows whether a radio will take the frame -- so a caller that gets a refusal
+   from its transmit has no other way to tell the truth afterwards.
+   WHAT IT TAKES BACK, AND WHAT IT LEAVES SPENT. `told` and `stat_advertised` both claim an
+   audience heard something, and nobody did, so they come back. The GENERATION stays spent and so
+   does `advertised_ms`: that value was burned into bytes which may already be half out of a
+   buffer, and re-using it on the next tick is the one outcome actually worth avoiding. Four bits
+   wrapping at sixteen is cheap. Eight statements against a twelve-hour cadence is not, which is
+   why `told` is the one that may not be allowed to drift -- see I.34, which is what this is for.
+   NO STORE WRITE, because the sidecar holds the wire form, generation and expiry, and neither
+   moved. `told` has always been RAM-only: a restart starts the run from the top anyway. */
+static inline bool iotdata_node_content_manifest_untell(iotdata_node_content_manifests_t *const t, const uint32_t id) {
+    if (t == NULL)
+        return false;
+    iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, id);
+    if (row == NULL || row->id == 0u)
+        return false;
+    /* stat_advertised ALWAYS went up, so it always comes back down. `told` has two values where it
+       did not move: 0xFF, where advertise()'s own saturating guard skipped it, and 0, which cannot
+       follow an origination but can follow a re-description that reset the row underneath us. */
+    if (t->stat_advertised > 0u)
+        t->stat_advertised--;
+#if IOTDATA_NODE_CONTENT_READVERTISE_MAX > 0u
+    /* THE CROSSING FIRES ONCE, so stepping back over it has to un-fire it, or an offer refused at
+       the cap and later re-stated would report two fleets that stopped listening where there is one. */
+    if (row->told == (uint8_t)IOTDATA_NODE_CONTENT_READVERTISE_MAX && t->stat_toldEnough > 0u)
+        t->stat_toldEnough--;
+#endif
+    if (row->told > 0u && row->told < 0xFFu)
+        row->told--;
+    return true;
+}
+
 /*
  * WHICH OF OUR OWN OFFERS IS DUE TO BE SAID AGAIN, or 0 if none is. The caller originates it --
  * only the layer holding the originate callback can -- and this is the half that can be decided

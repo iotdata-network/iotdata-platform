@@ -154,6 +154,84 @@ static void test_roundtrip(void) {
 
 /* ------------------------------------------------------------------------------------------- */
 
+/*
+ * BYTES REPLACED BEHIND THE BACKEND'S BACK ARE SEEN, which every other store gets for free and this
+ * one had to be told. Found on the bench (2026-12-10): the gateway was asked to re-check an object
+ * whose file had been overwritten with 96 different bytes of the same length, computed the OLD
+ * crc64, said it agreed, and went on advertising a description of bytes it no longer held.
+ *
+ * WHY ONLY HERE. read() keeps the last file open so that a chunked download does not pay an open
+ * per range, and closes it only when a DIFFERENT id is asked for. Every write path the module owns
+ * calls _release() first, so an insert through create() was always safe. A plain directory, though,
+ * can be written to by anything with access -- an operator's scp, a cp over the old bundle -- and
+ * nothing in here is called when that happens. That is not an abuse of this store: being an
+ * ordinary directory is the reason it was chosen over a flash image.
+ *
+ * TWO WAYS IT HAPPENS AND THEY FAIL DIFFERENTLY, so both are below. IN PLACE keeps the inode, so
+ * only stdio could hide it -- and it did: 96 bytes sat wholly inside a 4KB buffer, so every
+ * fseek(0) was answered from RAM and the file was never read again. BY RENAME replaces the inode,
+ * our fd keeps the old one alive with its contents intact, and no amount of unbuffering helps.
+ */
+static void test_bytes_replaced_underneath_it(void) {
+    printf("\na file replaced behind this store's back is READ, not remembered\n");
+    filestore_linux_t fs;
+    const d_filestore_t *const be = rig(&fs, 0u);
+    uint8_t first[96], second[96], back[96];
+    fill(first, sizeof(first), 0x73u);
+    fill(second, sizeof(second), 0x74u);
+    CHECK(memcmp(first, second, sizeof(first)) != 0, "two different objects of the SAME LENGTH -- the case a size check cannot see");
+
+    CHECK(plant(be, 0x0537a2u, first, sizeof(first)), "the first object is inserted through the module");
+    CHECK(be->read(be->ctx, 0x0537a2u, 0u, back, sizeof(back)) == (int)sizeof(back), "and read back, which is what leaves a handle open on it");
+    CHECK(memcmp(first, back, sizeof(first)) == 0, "byte for byte, as it should be");
+
+    /* REPLACED IN PLACE, exactly as a shell redirection does it: same path, same inode, truncated
+       and rewritten. Nothing in the module is called. */
+    char path[512];
+    (void)snprintf(path, sizeof(path), "%s/0537a2", g_dir);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "somebody with write access opens the file directly");
+    if (f != NULL) {
+        CHECK(fwrite(second, 1u, sizeof(second), f) == sizeof(second), "and overwrites it with the other object");
+        (void)fclose(f);
+    }
+
+    memset(back, 0, sizeof(back));
+    CHECK(be->read(be->ctx, 0x0537a2u, 0u, back, sizeof(back)) == (int)sizeof(back), "the store still reads it");
+    CHECK(memcmp(second, back, sizeof(second)) == 0, "AND GIVES BACK WHAT IS THERE NOW -- not what was there when the handle was opened");
+
+    /* AND THE OTHER WAY: a new file moved over the top, which is how a careful operator does it
+       precisely so a reader never sees a half-written object. The inode changes under us. */
+    uint8_t third[96];
+    fill(third, sizeof(third), 0x75u);
+    char tmp[512];
+    (void)snprintf(tmp, sizeof(tmp), "%s/incoming", g_dir);
+    f = fopen(tmp, "wb");
+    CHECK(f != NULL, "a replacement is staged beside it");
+    if (f != NULL) {
+        CHECK(fwrite(third, 1u, sizeof(third), f) == sizeof(third), "written in full");
+        (void)fclose(f);
+        CHECK(rename(tmp, path) == 0, "and renamed over the old one, atomically");
+    }
+
+    memset(back, 0, sizeof(back));
+    CHECK(be->read(be->ctx, 0x0537a2u, 0u, back, sizeof(back)) == (int)sizeof(back), "the store reads the id again");
+    CHECK(memcmp(third, back, sizeof(third)) == 0, "and follows the RENAME too: an open fd on an unlinked inode is not the store's file");
+
+    /* THE COST OF ALL THAT IS NOT A LOST OPTIMISATION. A sequential walk of one object -- which is
+       what a transfer does -- must still be served by one handle, so the check has to be cheap
+       rather than absent. */
+    CHECK(be->read(be->ctx, 0x0537a2u, 0u, back, 32u) == 32, "a range read still works");
+    CHECK(be->read(be->ctx, 0x0537a2u, 32u, back, 32u) == 32, "and so does the next one, from the same handle");
+    CHECK(memcmp(third + 32, back, 32u) == 0, "at the right offset");
+    CHECK(fs.stat_read_fail == 0u, "with nothing counted as a read failure along the way");
+
+    filestore_linux_close(&fs);
+    rmrf(g_dir);
+}
+
+/* ------------------------------------------------------------------------------------------- */
+
 static void test_append_only(void) {
     printf("\na write is an append, and anything else is refused\n");
     filestore_linux_t fs;
@@ -527,6 +605,7 @@ int main(void) {
     printf("test_node_filestore_linux: a content store in a directory\n");
     test_open();
     test_roundtrip();
+    test_bytes_replaced_underneath_it();
     test_append_only();
     test_rename_is_atomic();
     test_walk();
