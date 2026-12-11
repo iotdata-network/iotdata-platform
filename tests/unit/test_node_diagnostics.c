@@ -182,7 +182,9 @@ int main(void) {
     }
     CHECK(!iotdata_node_diagnostics_control(IOTDATA_NODE_SUBJECT_NODE, IOTDATA_NODE_ACTION_NODE_REBOOT, NULL, 0), "and refuses what is not its own");
 #if IOTDATA_NODE_DIAGNOSTICS
-    CHECK(IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTIONS_COUNT == 3, "enable, clear and dump");
+    /* FOUR SINCE 2026-12-10: inject joined them -- raw bytes at the radio, which a SENSOR can only
+       be asked for this way because it sleeps and has no console to stand at. */
+    CHECK(IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTIONS_COUNT == 4, "enable, clear, dump and inject");
     CHECK(IOTDATA_NODE_DIAGNOSTICS_PULL != NULL && IOTDATA_NODE_DIAGNOSTICS_CONTROL != NULL, "hooks a node can install");
 #else
     CHECK(IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTIONS_COUNT == 0, "it advertises nothing");

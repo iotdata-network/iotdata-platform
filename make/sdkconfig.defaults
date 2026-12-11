@@ -54,3 +54,20 @@ CONFIG_ESP_SLEEP_POWER_DOWN_FLASH=y
 # --- reproducible build: strip absolute build paths and timestamps so identical sources
 #     produce a byte-identical binary. ---
 CONFIG_APP_REPRODUCIBLE_BUILD=y
+
+# --- UART ISR IN IRAM: the receiver must stay deaf-proof while flash is being written. ---
+#
+# MEASURED 2026-12-10. An ESP32 SPI flash write disables the instruction cache, and any ISR living
+# in flash-backed cache cannot run while it does. The UART ISR was one of those, so every flash
+# write blinded the receiver for the duration: the 128-byte hardware FIFO filled and the rest of a
+# frame was lost with no error anywhere. A 206-byte frame does not fit in that FIFO, so it only ever
+# survived because the ISR was draining it.
+#
+# The relay writes to flash constantly -- the blackbox recorder files every frame it hears, and a
+# content transfer writes each chunk -- so it went deaf exactly when the next frame of a burst
+# arrived. Flood-tested with the recorder on: 50% of frames lost. With the recorder off: 8%.
+# That is not a recorder bug, it is this: the recorder was simply the most frequent flash writer.
+#
+# Needs BOTH halves -- this symbol AND ESP_INTR_FLAG_IRAM at uart_driver_install (see
+# d_hardware_uart.h). Either alone does nothing.
+CONFIG_UART_ISR_IN_IRAM=y

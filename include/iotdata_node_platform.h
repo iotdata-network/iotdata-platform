@@ -40,11 +40,21 @@
 #include "iotdata_node_console_report.h"
 #include "iotdata_node_console_subject.h"
 #include "iotdata_node_console_settings.h"
+/* THE DELIBERATE-LOSS INSTRUMENT, AND IT MUST COME BEFORE THE DIAGNOSTICS CONSOLE. The console's
+   `diag drop` verb is guarded on this header's own guard macro, so the order is not cosmetic: with
+   these two lines swapped the module would still compile and the verb would silently not exist.
+   That is the include-order-is-the-dependency-graph rule doing its job, and the reason the guard is
+   the module's own macro rather than a platform #if. */
+#include "iotdata_node_drop.h"
 #include "iotdata_node_console_diagnostics.h"
 #include "iotdata_node_console_content.h"
 
 // content
 #include "iotdata_node_content_control.h"
+/* THE BYTES-MOVING HALF, beside content_control.h for the same reason it is there rather than in
+   the store: both need to see the protocol as well as the store, which the store itself deliberately
+   cannot. */
+#include "iotdata_node_content_transfer.h"
 
 // modules
 #define IOTDATA_NODE_HPATCH_IMPLEMENTATION

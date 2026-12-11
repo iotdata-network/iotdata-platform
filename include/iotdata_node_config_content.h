@@ -57,6 +57,60 @@
 #define IOTDATA_NODE_CONFIG_CONTENT_OTA_ENABLED true /* a node built with the consumer is meant to take one */
 #endif
 
+/* THE OFFERS DEFAULTS, AND THEY ARE WRITTEN OUT HERE RATHER THAN NAMED FROM THE MODULE.
+ *
+ * The first version of these rows referenced IOTDATA_NODE_CONTENT_OFFERS_* and
+ * IOTDATA_NODE_CONTENT_MANIFESTS_MAX directly, which is the obvious way to keep one number in one
+ * place -- and it broke the gateway's unit build, because THIS HEADER IS A ROW-DEFINITION HEADER
+ * WITH NO INCLUDES. The rows are expanded by the application at a point of its own choosing, and
+ * the gateway expands them BEFORE it includes the content module (which has a three-header REQUIRES
+ * chain of its own and cannot be pulled in from here). A macro that resolves only in the apps that
+ * happen to include things in the other order is a latent break in every future one.
+ *
+ * SO THE NUMBERS ARE LITERALS, AND THE AGREEMENT IS ASSERTED. The bottom of
+ * iotdata_node_content_manifest.h -- the one place that can see both sets -- carries a
+ * _Static_assert per value, guarded on this header having been included. The reasoning for each
+ * number lives there, with the constant it is a copy of; what is here is the copy and the way it is
+ * kept honest. */
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT 8 /* == IOTDATA_NODE_CONTENT_MANIFESTS_MAX */
+#endif
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_MAX
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_MAX IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT
+#endif
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_ORIGIN_PCT
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_ORIGIN_PCT 75 /* == IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_PCT */
+#endif
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_EXPIRE_M
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_EXPIRE_M 0 /* off; == IOTDATA_NODE_CONTENT_OFFERS_EXPIRE_M */
+#endif
+/* 0x31 == OLDEST (0x1) | PROTECT_CLAIMED (0x10) | PROTECT_HELD (0x20). Written as the number
+   because the three names it is made of are in the module this header cannot include. */
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_FULL
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_FULL 0x31
+#endif
+
+/* 0 == KEEP_ALL: hold every packing of a file and choose at fetch, which is what this module did
+   before the rule existed and what a RELAY must go on doing. The number rather than the name, for
+   the reason above. */
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_OFFERS_DUP
+#define IOTDATA_NODE_CONFIG_CONTENT_OFFERS_DUP 0
+#endif
+
+/* THE TRANSFER TIMINGS. Copies of iotdata_node_content_transfer.h's constants, asserted against
+   them in the one place that sees both -- the same arrangement, and the same reason, as the offers
+   defaults above. The relationship BETWEEN them is what matters and is enforced twice: a
+   _Static_assert for the build, and a clamp at the policy seam for whatever an operator types. */
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_REASK_S
+#define IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_REASK_S 25 /* == IOTDATA_NODE_CONTENT_TRANSFER_REASK_S */
+#endif
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_ROUNDTRIP_S
+#define IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_ROUNDTRIP_S 20 /* == IOTDATA_NODE_CONTENT_TRANSFER_ROUNDTRIP_S */
+#endif
+#ifndef IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_STALL_S
+#define IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_STALL_S 90 /* == IOTDATA_NODE_CONTENT_TRANSFER_STALL_S */
+#endif
+
 #ifndef IOTDATA_NODE_CONFIG_CONTENT_FILE_DIRECTORY
 #define IOTDATA_NODE_CONFIG_CONTENT_FILE_DIRECTORY "."
 #endif
@@ -81,14 +135,64 @@ static inline bool iotdata_node_config_content_changed(__attribute__((unused)) c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_CONTENT_ENABLED        0x68
-#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED    0x69
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY 0x6A
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES 0x6B
+#define IOTDATA_NODE_CFGID_CONTENT_ENABLED           0x68
+#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED       0x69
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY    0x6A
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES    0x6B
+/* THE OFFERS POLICY, and it fills content's block exactly: 0x68-0x6F is eight ids and these are the
+   last four of them. */
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_MAX        0x6C
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_ORIGIN_PCT 0x6D
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_EXPIRE_M   0x6E
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_FULL       0x6F
+/* AND CONTENT SPILLS INTO A SECOND BLOCK AT 0x70, which is the next free sixteen -- the shared
+   blocks have been marching up in sixteens since 0x020 and nothing had reached 0x70 yet. It is
+   deliberately not squeezed into BATT's spare three (0x65-0x67): a row in another subject's block
+   is a row nobody will find, and the blocks are the only index this space has.
+ *
+ * IT IS ALSO KNOWN TO BE TEMPORARY. These ids are being refactored into SETTINGS with a recursive
+ * KVR, which re-keys the whole space; until then a subject that outgrows its sixteen takes the next
+ * free one rather than holding up the work that needed the row. (Matt, 2026-12-11.) */
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_DUP        0x70
+/* AND THE TRANSFER HALF TAKES THE NEXT THREE. Content's second block (0x70) now carries the offers
+   duplicate rule and the transfer timings together, which is a sixteen shared by two subjects -- it
+   is the honest grouping until the SETTINGS/KVR refactor re-keys the space, and holding the work up
+   for a tidier geometry would be the wrong trade (Matt, 2026-12-11). */
+#define IOTDATA_NODE_CFGID_CONTENT_TRANSFER_REASK_S     0x71
+#define IOTDATA_NODE_CFGID_CONTENT_TRANSFER_ROUNDTRIP_S 0x72
+#define IOTDATA_NODE_CFGID_CONTENT_TRANSFER_STALL_S     0x73
 
-/* 0x0F0-0x0FF -- every content store, whatever backend it writes to */
+/* 0x0F0-0x0FF -- every content store, whatever backend it writes to
+ *
+ * THE OFFERS ROWS, AND WHY THEY ARE ROWS. An offer is a statement by somebody else that costs this
+ * node table space, airtime and -- once a transfer follows -- flash and battery, and how much of
+ * that it is willing to spend depends on the SITE rather than on the build. A star where one
+ * gateway is the only holder anybody hears from wants one answer; a mesh with four advertisers
+ * wants another; and the node that needs its answer changed is the one in the field that cannot be
+ * reflashed. These were build constants until 2026-12-11, and the per-origin share being half the
+ * table meant a node could be told about four of its gateway's objects at a time -- which cost a
+ * bench run and was nobody's bug.
+ *
+ * NONE OF THEM TAKES EFFECT AT A REBOOT. The application re-applies the policy on the content tick,
+ * so a change bites on the next pass -- which is the whole point of a row over a constant. */
 #define IOTDATA_NODE_CONFIG_ENTRIES_CONTENT(X) \
-    X(CONTENT_ENABLED, IOTDATA_NODE_CFGID_CONTENT_ENABLED, BOOL, 0, 1, IOTDATA_NODE_CONFIG_CONTENT_ENABLED, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "accept new content (what is held is kept either way)")
+    X(CONTENT_ENABLED, IOTDATA_NODE_CFGID_CONTENT_ENABLED, BOOL, 0, 1, IOTDATA_NODE_CONFIG_CONTENT_ENABLED, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "accept new content (what is held is kept either way)") \
+    X(CONTENT_OFFERS_MAX, IOTDATA_NODE_CFGID_CONTENT_OFFERS_MAX, U8, 0, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_MAX, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "offer rows this node will fill (0 = hold none, NOT the whole table)") \
+    X(CONTENT_OFFERS_ORIGIN_PCT, IOTDATA_NODE_CFGID_CONTENT_OFFERS_ORIGIN_PCT, U8, 0, 100, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_ORIGIN_PCT, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "one station's share of that, percent (100 = all, 0 = refuse every foreign offer)") \
+    X(CONTENT_OFFERS_EXPIRE_M, IOTDATA_NODE_CFGID_CONTENT_OFFERS_EXPIRE_M, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_EXPIRE_M, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "forget a HEARD offer older than this, whatever it claimed (0 = off)") \
+    X(CONTENT_OFFERS_FULL, IOTDATA_NODE_CFGID_CONTENT_OFFERS_FULL, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_FULL, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "when a cap bites: rule in the low nibble (0 refuse, 1 oldest, 2 newest) | 0x10 keep claimed | 0x20 keep held") \
+    X(CONTENT_OFFERS_DUP, IOTDATA_NODE_CFGID_CONTENT_OFFERS_DUP, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_DUP, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "one file offered in several encodings: which packing to keep (0 all, 1 smallest, 2 largest, 3 first heard, 4 last heard)") \
+    X(CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_REASK_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
+      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "ask a holder again after this much quiet, seconds (0 = the build's)") \
+    X(CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_ROUNDTRIP_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
+      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "what one exchange needs, seconds -- the holder's drain tick, not the air (0 = the build's)") \
+    X(CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_STALL_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
+      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "abandon a transfer after this much quiet, seconds -- raised if it cannot admit two re-asks (0 = the build's)")
 
 /* TWO SWITCHES AND NOT ONE, because holding a bundle and running it are different risks. A relay is
    a useful place to park a firmware image for the nodes behind it, and whether it HOLDS one is a

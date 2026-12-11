@@ -78,7 +78,7 @@
     IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_LIST, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, IOTDATA_NODE_SUBJECT_STORE, \
         IOTDATA_NODE_ACTION_CONTENT_VALIDATE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_STATUS, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_APPLY, IOTDATA_NODE_SUBJECT_STORE, \
         IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, IOTDATA_NODE_SUBJECT_STORE, \
-        IOTDATA_NODE_ACTION_CONTENT_REVOKE,
+        IOTDATA_NODE_ACTION_CONTENT_REVOKE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FORGET,
 
 static const uint8_t iotdata_node_content_control_actions[] = { IOTDATA_NODE_CONTENT_CONTROL_ACTION_PAIRS };
 #define IOTDATA_NODE_CONTENT_CONTROL_ACTIONS_COUNT ((uint8_t)(sizeof(iotdata_node_content_control_actions) / (2 * sizeof(iotdata_node_content_control_actions[0]))))
@@ -313,8 +313,45 @@ static inline void _iotdata_node_content_control_manifests(iotdata_node_content_
         offers++;
     }
     /* The totals last, for the reason the file listing gives: the line that says how many there
-       were is the line that proves the walk finished. */
-    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %" PRIu8 " offer%s of %" PRIu8 " tracked", offers, (offers == 1u) ? "" : "s", (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX);
+       were is the line that proves the walk finished.
+     *
+     * AND THE CAP IS THE CONFIGURED ONE, NOT THE TABLE'S. "of 8" was true while 8 was the only
+       answer there was; since the policy became configurable (2026-12-11) a node held to three rows
+       would have reported three offers "of 8" and read as having five free. The array size stays on
+       the line because the difference between the two is exactly what an operator who narrowed it
+       wants to confirm, and the share says whose rows those are. */
+    _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %" PRIu8 " offer%s of %" PRIu8 " held (table %" PRIu8 ", %" PRIu8 " per station)", offers, (offers == 1u) ? "" : "s", iotdata_node_content_offers_max(t),
+                                      (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, iotdata_node_content_offers_origin_max(t));
+    /* THE COUNTERS, WHICH UNTIL NOW NOTHING COULD READ. Every one of these was incremented and never
+     * looked at -- and that is why a correct per-origin refusal on the bench presented as a lost
+     * frame and cost an afternoon. Their own comment said they existed so that "is a thing to be
+     * able to read off a node"; these are the lines that make that true.
+     *
+     * TWO LINES, BECAUSE THEY ANSWER TWO DIFFERENT QUESTIONS. "Why has this node not got the offer"
+     * is a question about REFUSALS; "what happened to the one it had" is a question about LOSSES,
+     * and three of those destroy bytes. Sixteen figures on one line is a line nobody reads.
+     *
+     * EACH ONLY WHEN THERE IS SOMETHING TO SAY. A row of zeros on every listing is noise that
+     * trains a reader to skip the line, which is how a non-zero one gets missed.
+     *
+     * `foreign` IS FIRST, AND LEAVING IT OFF WAS THE MISTAKE IN THE FIRST VERSION OF THIS. It is
+     * §8's refusal -- a frame off the air naming an id that belongs to THIS station, which is
+     * either our own advertisement coming back off a relay or somebody else claiming our content,
+     * and a down frame carries no sender so the two are indistinguishable. It is the one figure
+     * here that can mean the node is under attack rather than merely busy or misdimensioned, and it
+     * was the one I omitted. */
+    if ((t->stat_foreign | t->stat_refused | t->stat_stale | t->stat_crowded | t->stat_full | t->stat_busy | t->stat_capped | t->stat_redundant | t->stat_contradicted) != 0u)
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: refused -- foreign %" PRIu32 ", malformed %" PRIu32 ", stale %" PRIu32 ", crowded %" PRIu32 ", full %" PRIu32 ", busy %" PRIu32 ", capped %" PRIu32 ", redundant %" PRIu32
+                                          ", contradicted %" PRIu32,
+                                          t->stat_foreign, t->stat_refused, t->stat_stale, t->stat_crowded, t->stat_full, t->stat_busy, t->stat_capped, t->stat_redundant, t->stat_contradicted);
+    /* `displaced` IS ON THE LOSS LINE AND IS THE ONE LOSS THAT COST NOTHING, which is why the
+       parenthetical names which figures destroyed bytes rather than leaving a reader to assume they
+       all did: a displaced row is one this node had invested nothing in -- that is the veto in the
+       duplicate rule -- so it is a description given up and never an object. */
+    if ((t->stat_expired | t->stat_swept | t->stat_evicted | t->stat_revoked | t->stat_superseded | t->stat_displaced | t->stat_forgotten) != 0u)
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: lost -- expired %" PRIu32 ", swept %" PRIu32 ", evicted %" PRIu32 ", displaced %" PRIu32 ", forgotten %" PRIu32 ", revoked %" PRIu32 ", superseded %" PRIu32
+                                          "   (the last two destroyed bytes)",
+                                          t->stat_expired, t->stat_swept, t->stat_evicted, t->stat_displaced, t->stat_forgotten, t->stat_revoked, t->stat_superseded);
 }
 
 /* AUTHORING SAYS WHAT IT WROTE DOWN, and that is not politeness: the size and the hash are the
@@ -513,6 +550,50 @@ static inline iotdata_node_control_result_t iotdata_node_content_control(const u
             aired = _iotdata_node_content_control_originate(_iotdata_node_content_control_originate_ctx, (uint16_t)IOTDATA_STATION_BROADCAST, val, n);
         const iotdata_node_content_status_t st = iotdata_node_content_manifest_revoke(_iotdata_node_content_control_offers, c, id, now_ms);
         _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " revoked here%s -- %s", id, aired ? " and announced" : " only (nothing was put on the air)", iotdata_node_content_status_name(st));
+        return IOTDATA_NODE_CONTROL_RESULT_DONE;
+    }
+    /* FORGET AN OFFER AND KEEP WHAT IT DESCRIBED. See the action's own note for why the three ways
+       an offer can go are three and not two.
+     *
+     * NOTHING IS PUT ON THE AIR, deliberately, and it is the whole difference from the case above.
+     * A revocation is a STATEMENT ABOUT THE OBJECT and the fleet needs it; this is a statement about
+     * THIS NODE'S TABLE -- "I am no longer carrying that description" -- which is nobody else's
+     * business and which this node has no standing to make on the advertiser's behalf anyway. An
+     * operator who wanted the fleet told is asking the advertiser for a revocation, not us.
+     *
+     * AND IT WORKS ON AN OFFER WE MERELY HEARD, which is the point of it: §8's rule keeps a frame
+     * off the air from touching our rows, and says nothing about an operator at our own console
+     * touching somebody else's. The reverse of revoke, which is ours only. */
+    case IOTDATA_NODE_ACTION_CONTENT_FORGET: {
+        if (_iotdata_node_content_control_offers == NULL) {
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: no offers table -- this build tracks none");
+            _REFUSE("this build tracks no offers");
+        }
+        if (!_iotdata_node_content_control_id(args, arglen, &id)) {
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: no id given");
+            _REFUSE("no id given");
+        }
+        const int was = iotdata_node_content_manifest_forget(_iotdata_node_content_control_offers, c, id);
+        if (was < 0) {
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " -- no offer here to forget", id);
+            _REFUSE("no offer for that id");
+        }
+        /* SAYING WHETHER THE BYTES ARE STILL THERE is what stops this reading as a delete. The two
+           verbs are one letter apart in a log and could not be further apart in effect. */
+        uint32_t total = 0u, held = 0u;
+        const bool bytes = iotdata_node_content_stat(c, id, &total, &held);
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " offer forgotten%s -- %s", id, (was == 1) ? " (ours; its sidecar too, so a restart will not bring it back)" : "",
+                                          bytes ? "the bytes are KEPT" : "nothing was held under it");
+        /* AND IT DOES NOT STOP A TRANSFER, WHICH AN OPERATOR WOULD REASONABLY ASSUME IT DID. Nothing
+           breaks -- `transfer_begin` COPIES the size and hash it was given, so a fetch in flight
+           verifies against its own copy and completes whatever happens to the row -- but it then
+           completes with no description, and the operator who typed `forget` is the last person
+           expecting bytes to keep arriving. Said rather than prevented: there is no verb to stop a
+           transfer yet, so refusing here would leave an operator with a fetch they can neither stop
+           nor forget. When that verb exists this is where the two should meet. */
+        uint32_t ins_id = 0u, have = 0u, want = 0u;
+        if (iotdata_node_content_insert_active(c) && (iotdata_node_content_insert_progress(c, &ins_id, &have, &want), ins_id == id))
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " -- NOTE a transfer is still running against it (%" PRIu32 "/%" PRIu32 " bytes); forgetting the offer does not stop it", id, have, want);
         return IOTDATA_NODE_CONTROL_RESULT_DONE;
     }
     default:

@@ -142,6 +142,11 @@ static bool _iapp_on_batt_changed(const iotdata_node_config_row_t *row, __attrib
 #include "iotdata_node_config_content.h"
 
 #include "iotdata_node_console_config.h"
+/* ONE `diag`, MEANING WHAT IT MEANS ON EVERY OTHER NODE: bare is the DIAGNOSTICS report, a
+   subcommand is the recorder. Without this header a template app got the report ONLY -- so the
+   recorder on a sensor could not be asked for `diag stat`, let alone `diag send`, while the relay
+   had both. See iotdata_node_console_tlv.h. */
+#include "iotdata_node_console_tlv.h"
 #include "iotdata_node_console_runtime.h" /* the node layer's own counters on `node stat` -- I.28 */
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -523,13 +528,21 @@ static int _iapp_console_subject_build(const uint8_t subject, uint8_t *const buf
     return iotdata_node_build(&_iapp_operating.node, subject, buf, size, NULL, 0, NULL);
 }
 
+/* THE RADIO AND NOTHING ELSE, for `diag send`. lora_write_complete with wait_complete, which is
+   what this template's own transmits use -- a sleepy node must not begin powering down with a frame
+   still going out, and a measurement that raced the sleep would be measuring the sleep. */
+static bool _iapp_diag_inject(const uint8_t *const raw, const size_t len) {
+    return lora_write_complete(raw, len, /*wait_complete=*/true) == ESP_OK;
+}
+
 static void _iapp_console_build(const iotdata_node_console_t *const app, const size_t app_count) {
     static const iotdata_node_console_t platform[] = {
-        IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND, IOTDATA_NODE_CONFIG_CONSOLE_COMMAND, IOTDATA_NODE_REPORT_CONSOLE_COMMAND, IOTDATA_NODE_RUNTIME_CONSOLE_COMMAND, IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS,
+        IOTDATA_NODE_SETTINGS_CONSOLE_COMMAND, IOTDATA_NODE_CONFIG_CONSOLE_COMMAND, IOTDATA_NODE_REPORT_CONSOLE_COMMAND, IOTDATA_NODE_RUNTIME_CONSOLE_COMMAND, IOTDATA_NODE_DIAGNOSTICS_CONSOLE_COMMAND, IOTDATA_NODE_SUBJECT_CONSOLE_COMMANDS,
     };
     /* ATTACHED HERE AND NOT AT INIT, because here is where the node is already known: this is the
        template, so every application built on it gets `node stat` without writing a line. */
     iotdata_node_console_runtime_attach(&_iapp_operating.node);
+    iotdata_node_diagnostics_inject_set(_iapp_diag_inject); /* `diag send`: bytes straight at the radio, for measuring what crosses */
     _iapp_console_count = 0;
     for (size_t i = 0; i < sizeof platform / sizeof platform[0] && _iapp_console_count < IAPP_CONSOLE_MAX; i++)
         _iapp_console[_iapp_console_count++] = platform[i];
@@ -695,7 +708,11 @@ static void iapp_node_receive(iapp_state_t *const as) {
     iotdata_node_diagnostics_event(IOTDATA_NODE_BB_LC_WAKE, 0);
     bool reboot = false;
     unsigned frames = 0, acted = 0;
-    for (uint32_t now_ms = (uint32_t)hw_time_ms(); iotdata_node_window_active(n, now_ms); now_ms = (uint32_t)hw_time_ms()) {
+    /* THE WINDOW, OR ANYTHING THAT FORBIDS SLEEP, WHICHEVER OUTLASTS THE OTHER. Staying in THIS loop
+       rather than spinning somewhere else is the point: every pass still ticks diagnostics, still
+       reads the radio, still advances a content transfer. A node held awake by a transfer that then
+       could not progress that transfer would be held awake for nothing. */
+    for (uint32_t now_ms = (uint32_t)hw_time_ms(); iotdata_node_window_active(n, now_ms) || iotdata_node_sleep_inhibited(now_ms, NULL); now_ms = (uint32_t)hw_time_ms()) {
         iotdata_node_diagnostics_tick(now_ms); /* clock + canary, and a DUMP that arrived in this window drains inside it */
         if (as->running->console_up)
             iotdata_node_console_tick(now_ms); /* a line typed at the console is read HERE, like any other input */
@@ -912,10 +929,29 @@ static bool iapp_init(iapp_state_t *const as) {
            run early because early is when anybody is listening. A line that arrives is dispatched
            through the ordinary table, so `sett`, `conf`, `vers` and an app's own commands all work
            without knowing they were typed at boot. */
+        /* THIS WINDOW ENDS ON ITS CLOCK AND NOTHING EXTENDS IT -- which is a correction, made after
+           the first version of the lock did extend it (2026-12-10). Holding the node HERE looks like
+           the obvious place to honour a lock, and it is the wrong one: THE RADIO IS NOT UP YET at
+           this point in the boot sequence, and this loop services nothing but the console. A node
+           held here is awake, reachable, and deaf -- proved twice over on the bench, once when a
+           locked sensor recorded no frame of ten fired at it, and once when `diag send` from a
+           locked sensor came back `uart driver error` because it was writing to a UART that did not
+           exist yet.
+           THAT WOULD HAVE BROKEN THE CASE THE FACILITY IS FOR. The reasons to forbid sleep that are
+           coming -- an OTA image being pulled, a content transfer in flight -- all need the RADIO,
+           so a hold that excludes the radio holds the node awake for precisely nothing.
+           SO THE LOCK IS HONOURED DOWNSTREAM INSTEAD, in the receive-window loop and at the sleep
+           decision, both of which run with everything initialised. A lock taken here survives: it is
+           a deadline in RAM, and the loop that can act on it is reached a few seconds later. The
+           cost is that the console is unpolled across those seconds, which is a real gap and is why
+           the system item polls for the console to come back rather than assuming it never left. */
         for (uint32_t until_ms = (uint32_t)hw_time_ms() + (uint32_t)IOTDATA_CONSOLE_STARTUP_MS; (int32_t)(until_ms - (uint32_t)hw_time_ms()) > 0;) {
             iotdata_node_console_tick((uint32_t)hw_time_ms());
             hw_delay_ms_yieldable(10);
         }
+        if (iotdata_node_sleep_inhibited((uint32_t)hw_time_ms(), NULL))
+            ESP_LOGI(__tag_iapp, "console: held by a lock taken at boot -- it takes effect at the receive window, where the radio is up");
+
     } else
         ESP_LOGD(__tag_iapp, "console: not brought up -- release image, and this was a deep-sleep wake");
 
@@ -969,6 +1005,36 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
         hw_delay_ms_yieldable(CONSOLE_DRAIN_MS);
         hw_delay_ms_yieldable(iapp_sleep_remaining(as, start_ms, awake_ms + sleep_ms));
     } else {
+        /* THE LOCK IS CONSULTED AT THE DECISION TO SLEEP, and not only by the loops that lead here.
+           Those loops extend while a lock is held, which is what keeps a conversation alive -- but a
+           guard placed only there is a guard that the NEXT path to sleep will not have. This is the
+           one place every ordinary sleep passes through, so this is where "am I blocked?" belongs.
+           Asked BEFORE func_sleep so the cycle's arithmetic is computed once the node is actually
+           free to go, rather than against an instant the lock then invalidated.
+
+           NOT ON THE BROWNOUT PATH, DELIBERATELY. The other esp_deep_sleep() in this file is the
+           brownout guard, and that sleep means the supply is already failing. Honouring a console
+           lock there would hold a node awake precisely when staying awake is what harms it -- so a
+           brownout sleeps through a lock, and the lock expires on its own while it does. */
+        {
+            const char *why = NULL;
+            bool waited = false;
+            while (iotdata_node_sleep_inhibited((uint32_t)hw_time_ms(), &why)) {
+                if (!waited) {
+                    ESP_LOGW(__tag_iapp, "sleep: NOT ALLOWED (%s) -- deferring", (why != NULL) ? why : "unnamed");
+                    waited = true;
+                }
+                /* THE SAME WORK THE AWAKE LOOP DOES, for the reason in the note on that loop: held
+                   awake and doing nothing is the one outcome nobody wants. */
+                iotdata_node_diagnostics_tick((uint32_t)hw_time_ms());
+                if (as->running->console_up)
+                    iotdata_node_console_tick((uint32_t)hw_time_ms());
+                (void)iotdata_node_content_tick(&_iapp_content, (uint32_t)hw_time_ms());
+                hw_delay_ms_yieldable(10);
+            }
+            if (waited)
+                ESP_LOGI(__tag_iapp, "sleep: allowed again -- sleeping as normal");
+        }
         if (ad->func_sleep && ad->func_sleep(&app_state, node, &sleep_ms, start_ms, awake_ms, true) != IAPP_EV_OK)
             return false;
         iapp_cycle_elapsed(as, awake_ms, sleep_ms);
@@ -1146,6 +1212,7 @@ void app_main(void) {
         ESP_LOGI(__tag_iapp, "task watchdog: subscribed (timeout=%ds)", CONFIG_ESP_TASK_WDT_TIMEOUT_S);
 
     iapp_state_t *const as = &iapp_state;
+
     if (!iapp_init(as) || !iapp_exec(as))
         iapp_fail(as);
 }

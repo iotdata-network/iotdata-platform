@@ -623,7 +623,7 @@ static void test_download_refusals(void) {
        refusing: half a file is sometimes exactly what is wanted when working out why. */
     uint8_t data[400];
     fill(data, sizeof(data), 41u);
-    (void)iotdata_node_content_insert_begin(&store, 0x0537e1u, sizeof(data), 0u, clock_ms);
+    (void)iotdata_node_content_insert_begin(&store, 0x0537e1u, sizeof(data), 0u, 0u, clock_ms);
     (void)iotdata_node_content_insert_write(&store, 0u, data, 192u, clock_ms);
     cap_begin();
     (void)verb("content download 000001"); /* the scratch the insert is writing to */
@@ -728,7 +728,11 @@ static void test_offer_words(void) {
 
     said_reset();
     CHECK(iotdata_node_content_control(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, NULL, 0u, 1000u, NULL) == IOTDATA_NODE_CONTROL_RESULT_DONE, "the offers list");
-    CHECK(said_has("0537A1"), "naming the id");
+    /* LOWERCASE, AND IT WAS THE ONLY UPPERCASE ID IN THIS FILE -- every other mention here writes
+       0x0537a1u. This assertion pinned manifest_str's %06X, the one place in nine files that
+       printed a content id in a different case from all the rest, so it was holding the defect in
+       place rather than catching it. Changed with manifest_str on 2026-12-10. */
+    CHECK(said_has("0537a1"), "naming the id");
     CHECK(said_has("1 offer of"), "and how many of the table is in use");
 
     /* ADVERTISING: the audience is the second field, and the bytes handed to the down path have to

@@ -261,6 +261,11 @@ void _lora_pins_disable(void) {
  * 400ms is the spacing that was never observed to fail; tune it against a log, not against the
  * bit rate.
  */
+/* Slack over the computed air time: LBT's listen window, the preamble, and the module's own
+   turnaround, none of which scale with the payload. */
+#ifndef _LORA_TX_GUARD_USB_SLACK_MS
+#define _LORA_TX_GUARD_USB_SLACK_MS 700
+#endif
 #ifndef _LORA_TX_GUARD_USB_MS
 #define _LORA_TX_GUARD_USB_MS 400
 #endif
@@ -547,7 +552,20 @@ esp_err_t lora_setup(const lora_config_t *const config) {
 
     _lora_pins_enable();
 
-    ESP_RETURN_ON_ERROR(hw_uart_start(E22_UART_PORT, PIN_DEVICE_UART_TX, PIN_DEVICE_UART_RX, UART_BAUD_DEFAULT, UART_RX_BUF_SIZE_MIN, UART_TX_BUF_SIZE_DEFAULT), __tag_device_e22900t22, "setup: uart start");
+    /* RX_BUF_SIZE_DEFAULT (512) AND NOT _MIN (129), WHICH WAS A REAL BUG AND NOT A TUNING CHOICE.
+       _MIN is the hardware FIFO plus one -- 129 bytes on this part -- and this driver carries frames
+       up to IOTDATA_MAX_PACKET_SIZE (256) plus the module's appended RSSI byte. A ring that cannot
+       hold one frame means any delivery arriving faster than the reader drains it is split, and the
+       split lands at the same byte every time rather than wherever a timing wobble puts it.
+       MEASURED 2026-12-10: a 206-byte frame arrived as 119 + 86 and a 174-byte frame as 119 + 54 --
+       always 119, which is what gave the structural cause away, because a gap-timing tear would
+       vary. The tail is then read as a frame in its own right and spells a station that does not
+       exist, which is the phantom-station damage _LORA_RX_GAP_MS already documents.
+       NOTHING SMALLER THAN THE RING HAD EVER BEEN EXCEEDED: reports and beacons are tens of bytes,
+       so a 129-byte ring was sufficient for fifteen months and content transfer is the first thing
+       to fill a frame. _MIN is the right size for a config exchange, which is all the module needed
+       when this was written. */
+    ESP_RETURN_ON_ERROR(hw_uart_start(E22_UART_PORT, PIN_DEVICE_UART_TX, PIN_DEVICE_UART_RX, UART_BAUD_DEFAULT, UART_RX_BUF_SIZE_DEFAULT, UART_TX_BUF_SIZE_DEFAULT), __tag_device_e22900t22, "setup: uart start");
 
     ESP_GOTO_ON_ERROR(_lora_mode_set(LORA_MODE_CONFIG), lora_setup_exit, __tag_device_e22900t22, "setup: config mode");
 
@@ -583,7 +601,7 @@ esp_err_t lora_start(void) {
 
     _lora_pins_enable();
 
-    ESP_RETURN_ON_ERROR(hw_uart_start(E22_UART_PORT, PIN_DEVICE_UART_TX, PIN_DEVICE_UART_RX, UART_BAUD_DEFAULT, UART_RX_BUF_SIZE_MIN, UART_TX_BUF_SIZE_DEFAULT), __tag_device_e22900t22, "start: uart start");
+    ESP_RETURN_ON_ERROR(hw_uart_start(E22_UART_PORT, PIN_DEVICE_UART_TX, PIN_DEVICE_UART_RX, UART_BAUD_DEFAULT, UART_RX_BUF_SIZE_DEFAULT, UART_TX_BUF_SIZE_DEFAULT), __tag_device_e22900t22, "start: uart start");
 
     ESP_GOTO_ON_ERROR(_lora_mode_set(LORA_MODE_NORMAL), lora_start_failed, __tag_device_e22900t22, "start: mode normal");
 
@@ -662,6 +680,28 @@ esp_err_t lora_read_channel_rssi(int *const rssi_dbm) {
  * read waits the gap out after its last byte, so a received frame costs the gap in loop time --
  * which is the other reason not to raise this without evidence: it is paid on every frame, by a
  * loop that has to keep reading.
+ */
+/*
+ * 2026-12-10: 50ms WAS TRIED AT 100ms AND PUT BACK. Recorded because the negative result is the
+ * useful part, and because the paragraph above invites exactly this mistake a third time.
+ *
+ * The symptom was a long frame arriving in two pieces -- a 206-byte frame as 119 + 86, a 174-byte
+ * frame as 119 + 54 -- with the tail then read as a frame in its own right, spelling a MESH BEACON
+ * from station 1F8, which does not exist. That is precisely the phantom-station damage described
+ * above, so the gap looked like the answer and was raised to 100ms to match USB and the reference.
+ *
+ * IT CHANGED NOTHING, AND IT COST SOMETHING. The tear continued at 119 bytes, and a tail came back
+ * at 125 bytes where the arithmetic demands 86 -- two real frames merged into one read, which is the
+ * exact cost this comment warns a longer gap carries. Both effects at once.
+ *
+ * WHAT GAVE IT AWAY WAS THE CONSTANT. A gap-timing tear lands wherever the wobble puts it; this one
+ * landed on byte 119 every single time, whatever the frame's length. That is a structure, not a
+ * timing, and the structure was the UART RX RING: the E22 installed its port with
+ * UART_RX_BUF_SIZE_MIN, the hardware FIFO plus one, 129 bytes, for frames up to 257. See the note
+ * at hw_uart_start() in this file. The ring, not the gap, is the fix.
+ *
+ * SO THE RULE THIS LEAVES: before reaching for this number again, check that the tear point MOVES.
+ * If it does not, the cause is a size somewhere and not a time.
  */
 #define _LORA_RX_GAP_DIP_MS 50
 #define _LORA_RX_GAP_USB_MS 100
@@ -821,7 +861,33 @@ esp_err_t lora_write(const uint8_t *const data, const size_t len) {
         /* AND THE GUARD IS NEVER STORED AS 0, which would read as "unset" above. One instant
            in 2^32 lands there and the hole is a single skipped guard, but closing it costs a
            line and leaves nothing to reason about later. */
-        const uint32_t until_ms = hw_time_ms() + _LORA_TX_GUARD_USB_MS;
+        /* THE FLOOR IS EMPIRICAL, THE SCALING IS PHYSICS, AND IT TAKES BOTH (2026-12-10).
+           The note on _LORA_TX_GUARD_USB_MS is right that LBT makes the module's busy period not a
+           function of frame length -- but AIR TIME is a lower bound that unarguably does scale, and
+           400ms flat is below it for any frame past ~150 bytes at 2400bps. Measured: the gateway
+           answered a kilobyte with four 206-byte frames spaced ~580ms, where one frame alone needs
+           206*8/2400 = 687ms on the air. It transmitted over itself, and the relay received exactly
+           ONE of the four (192 of 1024 bytes, chunks=6, nothing torn -- so this is loss, not the
+           FIFO tear that was fixed earlier today).
+           SO: the greater of the observed floor and the frame's own air time plus slack for LBT,
+           preamble and the module's own turnaround. A short frame still waits 400ms, which is what
+           the log that produced that number was measuring. */
+        const uint32_t air_bps = (uint32_t)_LORA_CONFIG(air_data_rate);
+        const uint32_t air_ms = (air_bps > 0u) ? (((uint32_t)len * 8u * 1000u) / air_bps) + _LORA_TX_GUARD_USB_SLACK_MS : (uint32_t)_LORA_TX_GUARD_USB_MS;
+        uint32_t guard_ms = (air_ms > (uint32_t)_LORA_TX_GUARD_USB_MS) ? air_ms : (uint32_t)_LORA_TX_GUARD_USB_MS;
+        /* AND CLAMPED BELOW THE BUSY WAIT, WHICH IS NOT A DETAIL -- it is the regression this very
+           line was added to stop repeating. lora_write() waits `_lora_transmit_wait_ms()` for
+           lora_is_ready(), and on USB that readiness IS this guard. So a guard LONGER than the wait
+           does not pace the radio, it REFUSES the write: `write: wait ready (1600ms at 2400bps --
+           module still busy)`, and the frame is never sent at all. Measured 2026-12-10 by setting
+           the slack to 2500ms and watching a kilobyte deliver ZERO frames where 937ms had delivered
+           one -- a longer gap appearing to make reception WORSE, which is impossible and was the
+           clue. The two numbers are derived from the same bit rate and have to stay ordered. */
+        const uint32_t wait_ms = (uint32_t)_lora_transmit_wait_ms();
+        const uint32_t ceiling_ms = (wait_ms > 200u) ? (wait_ms - 200u) : wait_ms;
+        if (guard_ms > ceiling_ms)
+            guard_ms = ceiling_ms;
+        const uint32_t until_ms = hw_time_ms() + guard_ms;
         _lora_tx_guard_until_ms = until_ms ? until_ms : 1u;
     }
 #if LORA_RX_FORENSICS

@@ -40,6 +40,8 @@
 #include <stddef.h>
 #include <assert.h>
 
+#include "iotdata_node_sleep.h"
+
 // ------------------------------------------------------------------------------------------------------------------------
 // ------------------------------------------------------------------------------------------------------------------------
 
@@ -265,6 +267,107 @@ static void iotdata_node_con_cmd_stat(const iotdata_node_console_emit_fn emit, _
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/*
+ * THE CONSOLE LOCK -- HOLD A SLEEPY NODE AWAKE SO A PERSON CAN FINISH A SENTENCE.
+ *
+ * WHY IT EXISTS (agreed with Matt 2026-11-26, built 2026-12-10). A duty-cycled node brings its
+ * console up only after an EXTERNAL reset and polls it for IOTDATA_CONSOLE_STARTUP_MS -- two
+ * seconds -- and after that only inside a receive window. That is enough to ask ONE question, which
+ * is why the lab's `_console` resets the board for every single command. It is not enough to
+ * configure anything: a sequence of `conf` writes, or reading `diag stat` and then acting on it,
+ * needs the node to still be there for the second command. The lock is how you say "stay".
+ *
+ * IT EXPIRES, AND THAT IS THE WHOLE SAFETY ARGUMENT. A sensor held awake indefinitely is a flat
+ * battery and, on a solar node, a dead node by morning -- so there is no indefinite form. The
+ * ceiling is IOTDATA_CONSOLE_LOCK_MAX_S and a value above it is CLAMPED rather than refused, for
+ * the same reason the content codec clamps maxframes: a ceiling too generous to state is a request
+ * to be held as long as possible, not an error. `lock 0` releases immediately.
+ *
+ * NO `held` FLAG BESIDE THE DEADLINE, BECAUSE TICK 0 IS NOT AN INSTANT. The 24.855-day wrap means a
+ * zeroed deadline cannot mean "not locked" -- it is a real instant the clock passes through. So the
+ * state is a boolean AND a deadline, and the boolean is what "not locked" means.
+ *
+ * IT IS THE PLATFORM'S STATE AND THE APP'S DECISION. This header owns the lock and the verb; what
+ * an application does about it is the application's business, because only it knows what sleeping
+ * means for it. An always-on node can ignore the lock entirely and nothing here changes.
+ */
+/* AN HOUR, AND IT IS A SAFETY MECHANISM RATHER THAN A CAPABILITY. Matt, 2026-12-10: a hold should
+   last "for the life of the device or until we remove it ... and maybe we put a safety mechanism in
+   there that it automatically disables after 1hr". So there is deliberately NO indefinite form. The
+   ceiling went from 5 minutes to an hour because a real holder needs it -- a concurrent content
+   transfer across several objects at 2400bps is tens of minutes of air, and a hold that expires
+   mid-transfer strands the thing it was taken for -- but it stays FINITE because the failure mode
+   is a solar sensor that never sleeps again and flattens its battery in the field.
+   THREE INDEPENDENT NETS, no one of which is trusted alone:
+     - this ceiling, which bounds the worst case even if a caller asks for a year
+     - the predicate shape (iotdata_node_sleep.h): a crashed holder stops objecting, where a FLAG
+       would have had to be cleared by whatever just died
+     - RAM state: a reset releases the hold, and on a sensor a reset is how the console is reached
+       anyway, so the act of taking a new lock clears any stale one */
+#ifndef IOTDATA_CONSOLE_LOCK_MAX_S
+#define IOTDATA_CONSOLE_LOCK_MAX_S 3600u
+#endif
+#ifndef IOTDATA_CONSOLE_LOCK_DEFAULT_S
+#define IOTDATA_CONSOLE_LOCK_DEFAULT_S 60u
+#endif
+
+static bool _iotdata_node_console_lock_held = false;
+static uint32_t _iotdata_node_console_lock_until_ms = 0u;
+
+/* IS THE CONSOLE HELD OPEN? Asked by an application before it sleeps. Also RELEASES the lock the
+   moment it has expired, so the answer and the state never disagree -- a caller that only ever asks
+   this question is enough to keep the lock honest, with no tick of its own to forget to call. */
+static inline bool iotdata_node_console_locked(const uint32_t now_ms) {
+    if (!_iotdata_node_console_lock_held)
+        return false;
+    if ((int32_t)(_iotdata_node_console_lock_until_ms - now_ms) <= 0) {
+        _iotdata_node_console_lock_held = false;
+        return false;
+    }
+    return true;
+}
+
+static inline uint32_t iotdata_node_console_lock_remaining_s(const uint32_t now_ms) {
+    return iotdata_node_console_locked(now_ms) ? ((_iotdata_node_console_lock_until_ms - now_ms) + 999u) / 1000u : 0u;
+}
+
+/* THE CONSOLE'S ANSWER TO "may I sleep?", and the only thing that ties the lock to sleeping. The
+   sleep path does not know this function exists -- it asks iotdata_node_sleep_inhibited() and this
+   is one of the voices that may say no. A second reason (a transfer in flight, an image being
+   written) is another function of this shape and no edit to the sleep path at all. */
+static bool iotdata_node_console_sleep_inhibit(const uint32_t now_ms, const char **const why) {
+    if (!iotdata_node_console_locked(now_ms))
+        return false;
+    *why = "console lock";
+    return true;
+}
+
+static void iotdata_node_con_cmd_lock(const iotdata_node_console_emit_fn emit, const uint32_t now_ms, int argc, char **argv) {
+    assert(emit);
+    if (argc < 2) {
+        if (iotdata_node_console_locked(now_ms))
+            emit("lock = held, %" PRIu32 "s remaining (max %us)\n", iotdata_node_console_lock_remaining_s(now_ms), (unsigned)IOTDATA_CONSOLE_LOCK_MAX_S);
+        else
+            emit("lock = released (lock <seconds>, up to %us; default %us)\n", (unsigned)IOTDATA_CONSOLE_LOCK_MAX_S, (unsigned)IOTDATA_CONSOLE_LOCK_DEFAULT_S);
+        return;
+    }
+    char *end = NULL;
+    const unsigned long want = strtoul(argv[1], &end, 10);
+    if (end == argv[1] || (end != NULL && *end != '\0')) {
+        emit("lock: <seconds>, 0 to release, up to %us\n", (unsigned)IOTDATA_CONSOLE_LOCK_MAX_S);
+        return;
+    }
+    if (want == 0u) {
+        _iotdata_node_console_lock_held = false;
+        emit("lock = released\n");
+        return;
+    }
+    const uint32_t secs = (want > (unsigned long)IOTDATA_CONSOLE_LOCK_MAX_S) ? (uint32_t)IOTDATA_CONSOLE_LOCK_MAX_S : (uint32_t)want;
+    _iotdata_node_console_lock_until_ms = now_ms + secs * 1000u;
+    _iotdata_node_console_lock_held = true;
+    emit("lock = held, %" PRIu32 "s%s\n", secs, (secs != (uint32_t)want) ? " (clamped to the ceiling)" : "");
+}
+
 static void iotdata_node_con_cmd_logl(const iotdata_node_console_emit_fn emit, __attribute__((unused)) const uint32_t now_ms, int argc, char **argv) {
     assert(emit);
     if (argc < 2) {
@@ -297,6 +400,7 @@ static const iotdata_node_console_t iotdata_node_con_builtin[] = {
     { "vers", iotdata_node_con_cmd_vers, "device firmware / platform / build version" },
     { "stat", iotdata_node_con_cmd_stat, "device uptime, reset reason, heap" },
     { "logl", iotdata_node_con_cmd_logl, "device loglevel — 'logl' shows, 'logl <lvl>' sets" },
+    { "lock", iotdata_node_con_cmd_lock, "hold a sleepy node awake for the console — 'lock <seconds>', 'lock 0' releases" },
     { "boot", iotdata_node_con_cmd_boot, "device restart" },
     { NULL, NULL, NULL },
 };
@@ -406,6 +510,10 @@ static void _iotdata_node_console_check_unique(void) {
 }
 
 void iotdata_node_console_init(const iotdata_node_console_t *cons, size_t count) {
+    /* REGISTERED HERE so that any app with a console gets the lock honoured without remembering to
+       wire it -- the same argument as the console table macros. An app that never sleeps simply
+       never asks the question, and nothing happens. */
+    iotdata_node_sleep_inhibit_register(iotdata_node_console_sleep_inhibit);
     iotdata_node_con_app = cons;
     iotdata_node_con_app_n = iotdata_node_con_app ? count : 0u;
     iotdata_node_con_len = 0;

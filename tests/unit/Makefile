@@ -174,6 +174,19 @@ test:
 # re-origination has its own tests in test_node_content_manifest.c, where the clock is explicit.
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device -DIOTDATA_NODE_CONTENT_READVERTISE_MIN_S=0 test_node_content_lifecycle.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_lifecycle -lm
 	@$(TEST_DIR)/test_node_content_lifecycle
+# THE BYTES MOVING: RANGES in, CHUNKS out, between two stores on a table. Needs the library for the
+# same reason the manifest suite does -- the codec is iotdata_node.h's -- and is the layer BELOW the
+# lifecycle suite, which puts real frames on a fake bus. Here the test is the bus.
+# FILESTORE_RAM_BYTES=16384: one range names at most 255 chunks (its count is a u8), and the only
+# way to reach that ceiling is an object bigger than 8160 bytes -- which the default 4096-byte RAM
+# store cannot hold, so the cap would go untested and a wrapped count would look like a slow link.
+	@$(TEST_CC) $(TEST_CFLAGS) -DFILESTORE_RAM_BYTES=16384 -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_content_transfer.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_content_transfer -lm
+	@$(TEST_DIR)/test_node_content_transfer
+# THE DELIBERATE-LOSS INSTRUMENT. No filestore and no store: this suite is the matcher alone, fed
+# content values built by the library's own encoders, because what it has to get right is which of a
+# stream of values to discard -- and every lossiness test built on it inherits that correctness.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_drop.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_drop -lm
+	@$(TEST_DIR)/test_node_drop
 # the console and CONTROL words over that same backend. The one suite here that catches stdout,
 # because for a download the reply IS the protocol that esp32-tool parses.
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_console_content.c -o $(TEST_DIR)/test_node_console_content -lm
@@ -197,6 +210,12 @@ test:
 	@$(TEST_DIR)/test_node_stations
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_console.c -o $(TEST_DIR)/test_node_console -lm
 	@$(TEST_DIR)/test_node_console
+## WHETHER THIS NODE MAY SLEEP -- the registry the sleep path trusts without being able to see it.
+## A wrong answer here is a node that sleeps through an OTA, or one that never sleeps again; neither
+## presents as a crash. It is also what caught the console's init registering its predicate afresh
+## on every call (2026-12-10).
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_sleep.c -o $(TEST_DIR)/test_node_sleep -lm
+	@$(TEST_DIR)/test_node_sleep
 ## ONE CONSOLE VERB PER NODE TLV, and group 1 is a DRIFT GUARD: add a subject to the protocol and
 ## this suite fails until the subject has a console door. That is the guarantee Matt asked for
 ## (2026-12-03) expressed as a test rather than a comment.

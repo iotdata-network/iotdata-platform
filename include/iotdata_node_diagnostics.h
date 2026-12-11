@@ -664,8 +664,16 @@ static inline void iotdata_node_diagnostics_tick(const uint32_t now_ms) {
  *
  * Spliced instead, the array is `static const`, the count is a sizeof, and there is nothing left to
  * forget. The trailing comma is deliberate and is what makes two of these sit next to each other. */
+/* AND INJECT, WHICH A NODE MUST ADVERTISE BEFORE IT CAN BE ASKED. A word in the control table and a
+   handler in the app are NOT enough: an action absent from these pairs is counted unknown by the
+   node layer and the handler is never reached. Measured the hard way -- the gateway logged
+   `ctrl{req=1, bad=0}` for a diag-inject it then did nothing about, which is the worst shape of
+   failure available: accepted, not refused, and not done. Four places have to agree for a control
+   word to work (this list, the C vocabulary table, the JS tool's table, and the handler), and only
+   two of them have a guard. */
 #define IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS \
-    IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE, IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP
+    IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE, IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR, IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_INJECT, \
+        _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP
 
 #if IOTDATA_NODE_DIAGNOSTICS_DUMP
 #define _IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTION_PAIRS_DUMP IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP,
@@ -678,14 +686,42 @@ static const uint8_t iotdata_node_diagnostics_control_actions[] = { IOTDATA_NODE
 #define IOTDATA_NODE_DIAGNOSTICS_CONTROL_ACTIONS_COUNT ((uint8_t)(sizeof(iotdata_node_diagnostics_control_actions) / (2 * sizeof(iotdata_node_diagnostics_control_actions[0]))))
 
 /*
+ * RAW BYTES AT THE RADIO -- the seam, shared by a console verb and a control action.
+ *
+ * A measuring instrument, not a feature. The frame-length fault this exists for is in a TRANSPORT,
+ * and a transport cannot be tested through a protocol that rides on it: a content transfer needs
+ * offers, a manifest, a store and a working radio, so when it fails it has implicated all five. One
+ * known byte count written straight to the radio implicates exactly one thing.
+ *
+ * THE MODULE OWNS IT, not either caller. `diag send` reaches it at a console; the DIAG_INJECT
+ * control action reaches it over the air, which is the only way to ask a SENSOR, since a sensor
+ * sleeps and has no console to stand at.
+ *
+ * IT IS NOT A FRAME. The bytes are whatever was asked for, so the far end will usually fail to
+ * decode them -- which is correct and is the point. The question is "how many bytes crossed", and a
+ * frame that decoded would answer a different and easier one.
+ */
+typedef bool (*iotdata_node_diagnostics_inject_fn)(const uint8_t *raw, size_t len);
+static iotdata_node_diagnostics_inject_fn _iotdata_node_diagnostics_inject = NULL;
+static inline void iotdata_node_diagnostics_inject_set(const iotdata_node_diagnostics_inject_fn fn) {
+    _iotdata_node_diagnostics_inject = fn;
+}
+
+/* The generated pattern: a function of the offset, so a torn or reordered delivery is visible in a
+   hex dump rather than merely wrong. The same shape the content fixtures use. */
+static inline uint8_t _iotdata_node_diagnostics_fill(const size_t i) {
+    return (uint8_t)((i * 7u + 11u) & 0xFFu);
+}
+
+/*
  * What to put in a node's config. These are the FUNCTIONS when the recorder is compiled in and
  * NULL when it is not, which is the distinction the node layer reads: a NULL diag hook means this
  * device keeps no diagnostics at all and its report is empty, while a present one that returns
  * nothing means it keeps a blackbox that happens to be empty. Passing the function unconditionally
  * would make every node claim a recorder. Both are usable with no #if at the call site.
  */
-#define IOTDATA_NODE_DIAGNOSTICS_PULL                  iotdata_node_diagnostics_pull
-#define IOTDATA_NODE_DIAGNOSTICS_CONTROL               iotdata_node_diagnostics_node_control
+#define IOTDATA_NODE_DIAGNOSTICS_PULL    iotdata_node_diagnostics_pull
+#define IOTDATA_NODE_DIAGNOSTICS_CONTROL iotdata_node_diagnostics_node_control
 
 static inline bool iotdata_node_diagnostics_control(const uint8_t subject, const uint8_t action, const uint8_t *const args, const uint8_t arglen) {
     /* ENABLE ahead of the ready test: a recorder that is off from boot was never started, and enabling
@@ -694,6 +730,35 @@ static inline bool iotdata_node_diagnostics_control(const uint8_t subject, const
         const bool on = (arglen >= 1) ? (args[0] != 0u) : true;
         iotdata_node_diagnostics_enable(on);
         _iotdata_node_diagnostics_say(!on ? "diag: disabled" : _iotdata_node_diagnostics_ready ? "diag: enabled" : "diag: enable failed -- the store would not open");
+        return true;
+    }
+    /* INJECT, AND AHEAD OF THE READY TEST TOO -- for a different reason than ENABLE's. Putting raw
+       bytes on the radio has nothing to do with whether a recorder opened: it is a transport
+       measurement, and a node whose blackbox failed to mount is exactly a node somebody may still
+       need to ask this of. Gated on the SEAM instead: a build that registered no inject function
+       does not service this and says so by returning false, which is the honest answer.
+       WHY IT IS HERE AT ALL (Matt, 2026-12-10): *"while we don't have an over the air path, we could
+       ultimately set an over the air command for diag to ask a specific node to inject a frame."*
+       This is that path -- and it is the only way to ask a SENSOR, which has no console to type at
+       because it sleeps. The console verb `diag send` and this action are two doors on one seam. */
+    if (subject == IOTDATA_NODE_SUBJECT_RECORDER && action == IOTDATA_NODE_ACTION_DIAG_INJECT) {
+        /* SERVICED EVEN WITH NO RADIO WIRED, and `true` is the honest answer rather than the
+           convenient one. This verb is ADVERTISED unconditionally, and the contract the unit suite
+           enforces is that a node services exactly what it advertises -- a verb advertised and then
+           called unknown sends a manager on a wild goose chase. Recognising the command and saying
+           why it cannot be carried out IS servicing it; `false` here would mean "no such verb",
+           which is false. */
+        if (_iotdata_node_diagnostics_inject == NULL) {
+            _iotdata_node_diagnostics_say("diag: inject -- this build wired no radio to inject into");
+            return true;
+        }
+        const size_t want = (arglen >= 1 && args[0] != 0u) ? (size_t)args[0] : (size_t)240;
+        uint8_t raw[256];
+        const size_t n = (want > sizeof(raw)) ? sizeof(raw) : want;
+        for (size_t i = 0; i < n; i++)
+            raw[i] = _iotdata_node_diagnostics_fill(i);
+        const bool sent = _iotdata_node_diagnostics_inject(raw, n);
+        _iotdata_node_diagnostics_say(sent ? "diag: inject -- handed to the radio" : "diag: inject -- REFUSED by the radio");
         return true;
     }
     if (_iotdata_node_diagnostics_ready)

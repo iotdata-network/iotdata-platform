@@ -236,20 +236,236 @@
 #define IOTDATA_NODE_CONTENT_EXPIRY_MAX_M (7u * 24u * 60u) /* a week */
 #endif
 
-/* HOW MANY ROWS ONE ORIGINATOR MAY OCCUPY. §4's allocation puts the originating station in the top
-   twelve bits of a content id, so this costs nothing to work out -- and without it one chatty or
-   broken node mints ids until the table is full and a legitimate offer from the gateway cannot get
-   in at all. Our OWN rows are exempt: the table is ours, and a node is not its own attacker.
-   0 means no limit. */
-/* AND IT IS NEVER LESS THAN TWO, which is not a rounding convenience. §3 has one advertiser
-   offering SEVERAL FLAVOURS of the same thing at once -- a whole image and a patch against it, each
-   its own content-id -- and the endpoint choosing between them. A share below two would stop a node
-   holding both halves of that offer and the choice would never be available. Four, on the default
-   eight-row table, is also what §3's own arithmetic puts in one frame. */
-#define _IOTDATA_NODE_CONTENT_PER_ORIGIN_HALF ((IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 1u) / 2u)
-#ifndef IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX
-#define IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX ((_IOTDATA_NODE_CONTENT_PER_ORIGIN_HALF < 2u) ? 2u : _IOTDATA_NODE_CONTENT_PER_ORIGIN_HALF)
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE OFFERS POLICY -- the caps and what to do when they bite
+//
+// WHAT CHANGED AND WHY (2026-12-11). These were build constants, and one of them -- the per-origin
+// share -- was a HALF of the table, which on the default eight rows is four. That is the right
+// shape against the threat it was written for (one chatty or broken node must not lock the gateway
+// out) and the wrong number for the topology this fleet actually has: in a star where the GATEWAY
+// is the only holder anybody hears from, half the table is reserved for origins that will never
+// use it, and a node can be told about four of its gateway's objects at a time. It cost a bench
+// run: a suite using exactly four offers from the gateway could never be given a fifth, and the
+// refusal was correct.
+//
+// SO THEY ARE A POLICY NOW, carried in the table, defaulted from the constants below and settable
+// by the application from CONFIG. The module still includes nothing -- the caller passes values in,
+// exactly as it passes `persistent` and `station` -- which is what keeps this testable on a host
+// with no config framework, and what lets a unit test exercise a configuration rather than a build.
+//
+// THE SHARE IS A PERCENTAGE OF THE CONFIGURED MAX, not of the table. Two reasons: an operator who
+// narrows the total expects the share to narrow with it, and a percentage is the only form in which
+// one default is right for a two-row node and a sixteen-row one.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* HOW MANY ROWS THIS NODE WILL FILL, of the MANIFESTS_MAX it was dimensioned for. Lower is a real
+   thing to want -- a node that should only ever be told about one or two objects -- and the table
+   is the cheap part, so this bounds the POLICY rather than the memory.
+ *
+ * ZERO MEANS HOLD NONE, AND NOT "THE WHOLE TABLE". That is the one decision in here worth arguing
+ * about, because the other convention is used three times in this file (0 turns off the cadence,
+ * the floor, the count). The difference is what a MISTAKE costs: if 0 meant "the maximum", an
+ * operator who typed 0 intending "accept nothing" would get the widest setting there is, silently,
+ * on the node they were trying to restrict. Wrong in the permissive direction is the expensive
+ * direction -- the same shape as a scope parser answering an unknown word with the default three
+ * groups, WIDER than asked (I.26). Refusing every offer is a legible state; quietly accepting
+ * eight is not. */
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_MAX
+#define IOTDATA_NODE_CONTENT_OFFERS_MAX IOTDATA_NODE_CONTENT_MANIFESTS_MAX
 #endif
+
+/* ONE ORIGINATING STATION'S SHARE, as a percentage of the configured max. §4's allocation puts the
+   originating station in the top twelve bits of a content id, so this costs nothing to work out --
+   and without it one chatty or broken node mints ids until the table is full and a legitimate offer
+   from the gateway cannot get in at all. Our OWN rows are exempt: the table is ours, and a node is
+   not its own attacker.
+ *
+ * MONOTONE, WITH NO MAGIC VALUE: 100 lets one origin fill the table, 0 refuses every foreign offer,
+ * and everything between is a share. The old constant used 0 for "no limit", which is a value that
+ * reads as the most restrictive setting and means the least restrictive one -- impossible to get
+ * right from the name alone. Nothing in a config file carries this row yet, so the convention is
+ * free to be the clearer one.
+ *
+ * SEVENTY-FIVE, AND THE NUMBER IS DERIVED RATHER THAN ROUND. On the default eight rows it is six,
+ * which leaves exactly TWO for everybody else -- and two is §3's own floor: one advertiser offering
+ * SEVERAL FLAVOURS of the same thing (a whole image and a patch against it, each its own
+ * content-id) needs two rows for the endpoint to have the choice at all. So the default gives one
+ * holder as much as it can while still leaving a second advertiser the minimum it needs to say one
+ * complete thing. */
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_PCT
+#define IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_PCT 75u
+#endif
+
+/* AND THE SHARE IS NEVER LESS THAN TWO, for the §3 reason above -- a share below two would stop a
+   node holding both halves of one offer and the choice would never be available. Applied after the
+   percentage, so a small table or a small percentage cannot round the choice away. NOT applied when
+   the percentage is 0, which is the deliberate "refuse every foreign offer" setting: a floor that
+   overrode that would make the restrictive end of the range unreachable. */
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_MIN
+#define IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_MIN 2u
+#endif
+
+/* FORGET A HEARD OFFER OLDER THAN THIS, in minutes, WHATEVER IT CLAIMED. 0 is off, which is the
+   behaviour this file had.
+ *
+ * IT IS NOT THE SAME THING AS IOTDATA_NODE_CONTENT_EXPIRY_MAX_M, which clamps an arriving expiry at
+ * RECEIPT and is a build constant. That one decides what we are willing to WRITE DOWN; this one is
+ * an operator's broom, applied on every look, so shortening it takes effect on rows already held
+ * instead of only on the next thing to arrive. Both exist because they answer different questions:
+ * "how long an expiry will I honour from a stranger" and "how stale is the oldest thing I am
+ * prepared to still be holding".
+ *
+ * HEARD OFFERS ONLY. What we author is what we put on the wire, and an indefinite offer of our own
+ * is a value the protocol has; sweeping it away here would be this node protecting itself from
+ * itself -- the same reasoning, and the same exemption, as the receipt clamp. */
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_EXPIRE_M
+#define IOTDATA_NODE_CONTENT_OFFERS_EXPIRE_M 0u
+#endif
+
+/* WHAT TO DO WHEN A CAP BITES: a victim RULE in the low nibble, modifiers above it.
+ *
+ * THE RULE IS AN ENUM AND NOT INDEPENDENT BITS, which is the whole reason the field is laid out
+ * this way. OLDEST and NEWEST are mutually exclusive choices of victim, so as two bits they admit
+ * 0x3 -- a value that cannot be obeyed and would have to be given an invented meaning. Four bits of
+ * enum plus modifier flags above is the same shape as the VARIANT key ([flavour:3][variant:4]) and
+ * leaves thirteen rules and ten modifiers spare.
+ *
+ * AN UNRECOGNISED RULE READS AS REFUSE. A config value is operator input and the conservative
+ * answer to "I do not know what you asked for" is to keep what we have -- never to evict by a rule
+ * we guessed at.
+ *
+ * WHAT REPLACED "NO EVICTION POLICY, DELIBERATELY" (the comment that used to sit at the refusal
+ * below). It said §9 gives the module the choice by least-recent DEMAND, that demand is a signal
+ * the requester supplies, that nothing supplied one, and that inventing an order would be inventing
+ * the wrong one. That was right, and it is still right: neither rule here is demand. What changed is
+ * that doing NOTHING turned out to have its own cost -- a table that fills with offers nobody has
+ * restated and then refuses the one that matters -- and that re-origination gives us a signal that
+ * is not demand but is not nothing either. §3 REQUIRES an advertiser to re-state a live offer, so
+ * `stated_ms` is "when somebody last took the trouble to say this is still true". OLDEST evicts
+ * what nobody has restated, which is self-maintaining and needs no new signal. Demand-ordering
+ * remains the better rule and remains unbuilt; this is a rule we can defend, not the ideal one. */
+#define IOTDATA_NODE_CONTENT_FULL_RULE_MASK       0x000Fu
+#define IOTDATA_NODE_CONTENT_FULL_REFUSE          0x0000u /* keep what we have; refuse the arrival */
+#define IOTDATA_NODE_CONTENT_FULL_OLDEST          0x0001u /* victim = least recently stated */
+#define IOTDATA_NODE_CONTENT_FULL_NEWEST          0x0002u /* victim = most recently stated: stability over freshness */
+/* NEVER CHOOSE A ROW A CONSUMER OWNS. The expensive thing on a node is a firmware bundle it has
+   already spent hours of airtime fetching, and ownership is how the store says a consumer has
+   claimed one.
+ *
+ * IT IS NOT THE SAME AS PROTECTING AN OTA *OFFER*, AND THAT IS BY DESIGN AND NOT A GAP. A MANIFEST
+ * deliberately does not state what an object is FOR: the moment a kind field exists on the wire
+ * there are too many kinds for one enum to hold, and every application that ever wants a new one
+ * needs a protocol revision to get it. So what an object IS, and how much it matters, is left to
+ * the APPLICATION to read off the manifest's NAME -- which is the field it already carries, costs
+ * nothing to extend, and needs nobody's agreement. (Matt, 2026-12-11, confirming the original
+ * decision. An earlier version of this comment called it a protocol gap; it is not one.)
+ *
+ * WHICH MEANS A KIND-AWARE PROTECTION BELONGS ABOVE THIS MODULE, not beside these bits. This file
+ * cannot know what a name means and must not start guessing: if an application wants its firmware
+ * offers preferred, the shape is a predicate IT supplies -- it reads the name, it knows its own
+ * conventions -- and the policy consults it. Deliberately not built yet (see I.39). */
+#define IOTDATA_NODE_CONTENT_FULL_PROTECT_CLAIMED 0x0010u
+/* NEVER CHOOSE A ROW WE HOLD BYTES FOR. The store tolerates bytes nothing describes -- a file put
+   there by cable is exactly that -- but throwing away the manifest for bytes we fetched loses the
+   size and hash they were fetched AGAINST, so nothing can verify them afterwards. */
+#define IOTDATA_NODE_CONTENT_FULL_PROTECT_HELD    0x0020u
+/* BOTH PROTECTIONS ARE PREFERENCES AND NOT VETOES: if every candidate is protected the rule falls
+   back to choosing among them, because the alternative is a table that can never make room again
+   and a node that quietly stops hearing about anything new. A protection that can deadlock the
+   mechanism it guards is worse than no protection. */
+
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_FULL
+#define IOTDATA_NODE_CONTENT_OFFERS_FULL (IOTDATA_NODE_CONTENT_FULL_OLDEST | IOTDATA_NODE_CONTENT_FULL_PROTECT_CLAIMED | IOTDATA_NODE_CONTENT_FULL_PROTECT_HELD)
+#endif
+
+/* THE RULE AS THE TWO CALLERS ASK FOR IT.
+ *
+ * ADMISSION asks the policy and takes REFUSE for an answer: "may I give up a row to let this new
+ * offer in" is a question an operator is entitled to say no to.
+ *
+ * A TRIM IS NOT ADMISSION AND REFUSE IS NOT AN ANSWER TO IT. If the configured total is three and
+ * the table holds eight, nothing is being let in -- the node is holding more than it was told to.
+ * Refusing to trim would mean a narrowed cap that takes effect only on offers that have not arrived
+ * yet, which is not a cap; a node restricted to three rows would sit on eight indefinitely and the
+ * operator's instruction would read as having done nothing. So a trim always has an order, and
+ * where the policy gives none it is OLDEST -- the same least-recently-restated signal eviction uses,
+ * and the only one this module has a defensible claim to. */
+#define _IOTDATA_NODE_CONTENT_FULL_RULE(full)      ((uint16_t)((full) & (uint16_t)IOTDATA_NODE_CONTENT_FULL_RULE_MASK))
+#define _IOTDATA_NODE_CONTENT_FULL_TRIM_RULE(full) ((_IOTDATA_NODE_CONTENT_FULL_RULE(full) == (uint16_t)IOTDATA_NODE_CONTENT_FULL_NEWEST) ? (uint16_t)IOTDATA_NODE_CONTENT_FULL_NEWEST : (uint16_t)IOTDATA_NODE_CONTENT_FULL_OLDEST)
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE DUPLICATE RULE -- SEVERAL PACKINGS OF ONE FILE, AND WHICH OF THEM THIS NODE KEEPS
+//
+// §3 makes `encoding` ONE type and ONE compression per manifest, so an advertiser offering the same
+// object as xz AND gzip is offering TWO content-ids -- two manifests, two signature streams, two of
+// everything on the air, because over the air the bytes genuinely are wholly different things. That
+// is the right answer on the wire, and it arrives here looking like a sizing problem: an endpoint
+// told about one object in five packings spends five rows on one file, against a per-origin share
+// that is six of eight.
+//
+// IT IS NOT A SIZING PROBLEM. It is a CHOICE that nothing was making. There should only ever be one
+// offer for one file; several may well arrive, and the endpoint keeps the one it would rather
+// FETCH and discards the rest. The file is the NAME -- the field §3 already carries and the one an
+// application already reads to decide what an object is -- and the packings are the ids.
+// (Matt, 2026-12-11, settling what the encoding rule implies for the offers table.)
+//
+// SO THE KEY IS (ORIGINATING STATION, NAME) AND NEVER THE NAME ALONE. §4 puts the originator in the
+// top twelve bits of the id, so it costs nothing to read, and two stations that each offer a
+// "firmware.bin" are offering two different files -- one of which may be §8's advertiser of
+// garbage. A rule keyed on the name alone would let anybody displace the gateway's offer by
+// guessing what it is called, which is the same door "nothing off the air may touch an offer of
+// ours" was closed against.
+//
+// A RELAY MUST NOT HAVE THIS TURNED ON, which is why the default is KEEP_ALL and why this is a row.
+// A relay's whole job is to hold descriptions it cannot itself use -- see the `encoding` note in
+// apply() -- so an intermediary that discarded four of five packings would be deciding, on behalf
+// of every sensor behind it, which one they are allowed to have. The node that gets to choose is
+// the one that PAYS for the choice: the endpoint spending the airtime. That is the same split §7
+// makes for the signature stream -- mandatory to provide, optional to use.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#define IOTDATA_NODE_CONTENT_DUP_RULE_MASK 0x000Fu
+#define IOTDATA_NODE_CONTENT_DUP_KEEP_ALL  0x0000u /* hold every packing and choose at fetch: a relay, and the old behaviour */
+#define IOTDATA_NODE_CONTENT_DUP_SMALLEST  0x0001u /* the fewest bytes on the air */
+#define IOTDATA_NODE_CONTENT_DUP_LARGEST   0x0002u /* the fewest bytes to UNPACK: a plain image needs no inflate, no scratch and no second buffer */
+#define IOTDATA_NODE_CONTENT_DUP_FIRST     0x0003u /* whichever we heard first: no churn, and the same answer every time */
+#define IOTDATA_NODE_CONTENT_DUP_LAST      0x0004u /* whichever we heard last: the advertiser's latest word wins */
+
+/* AN UNRECOGNISED RULE READS AS KEEP_ALL, WHICH IS THE OPPOSITE OF WHAT THE FULL POLICY DOES WITH
+   ONE -- and the two are worth telling apart, because they look like the same question asked twice.
+   For FULL the only destructive outcome is EVICTING, so the conservative answer to "I do not know
+   what you asked for" is REFUSE: keep what we have. HERE BOTH OUTCOMES DESTROY SOMETHING -- either
+   a row we are holding or an offer somebody just made us -- so the conservative answer is the one
+   that destroys neither, which is the feature being off. Conservative means "change nothing", and
+   only sometimes does that mean "say no to the newcomer".
+
+   A FUNCTION AND NOT A MASK, so adding a rule later cannot accidentally make a reserved value
+   legal: every known rule is named here, and anything else is off. */
+static inline uint16_t _iotdata_node_content_dup_rule(const uint16_t dup) {
+    switch ((uint16_t)(dup & (uint16_t)IOTDATA_NODE_CONTENT_DUP_RULE_MASK)) {
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST:
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_LARGEST:
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_FIRST:
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_LAST:
+        return (uint16_t)(dup & (uint16_t)IOTDATA_NODE_CONTENT_DUP_RULE_MASK);
+    default:
+        return (uint16_t)IOTDATA_NODE_CONTENT_DUP_KEEP_ALL;
+    }
+}
+
+#ifndef IOTDATA_NODE_CONTENT_OFFERS_DUP
+#define IOTDATA_NODE_CONTENT_OFFERS_DUP IOTDATA_NODE_CONTENT_DUP_KEEP_ALL
+#endif
+
+/* THE POLICY ITSELF, which an application fills from CONFIG and hands over. Held by value in the
+   table so that reading it costs nothing on the path that matters -- every arriving manifest. */
+typedef struct {
+    uint8_t offers_max;  /* rows this node will fill; 0 = hold none */
+    uint8_t origin_pct;  /* one station's share of that, 0..100 */
+    uint16_t expire_m;   /* forget a heard offer older than this; 0 = off */
+    uint16_t full;       /* the rule and its modifiers */
+    uint16_t dup;        /* which packing of one file to keep; 0 = keep every one */
+} iotdata_node_content_offers_policy_t;
 
 /* Long enough for every field a describe() states, with the name at its full width. */
 #define IOTDATA_NODE_CONTENT_MANIFEST_STR_MAX (96 + IOTDATA_NODE_CONTENT_NAME_MAX)
@@ -307,6 +523,14 @@ typedef struct {
        or an advertiser in a loop, and that is a thing to be able to read off a node. */
     uint32_t stat_capped;     /* an arriving expiry clamped to what this node will honour */
     uint32_t stat_crowded;    /* refused: that originator already has its share of the table */
+    uint32_t stat_evicted;    /* a row given up to make room, by the full policy's rule */
+    uint32_t stat_busy;       /* refused: the bytes it contradicts are in use, so the description cannot be made true */
+    uint32_t stat_disowned;   /* an offer of ours dropped because this node was re-stationed out from under it */
+    uint32_t stat_redundant;  /* refused: another packing of a file we already describe, and not the packing we want */
+    uint32_t stat_contradicted; /* refused: a re-statement that disagreed about the bytes it was re-stating */
+    uint32_t stat_forgotten;  /* an offer an operator dropped by hand, bytes kept */
+    uint32_t stat_displaced;  /* a row given up for a better packing of the same file -- the only one of these that destroys no bytes */
+    uint32_t stat_swept;      /* a heard offer forgotten for age alone, whatever it claimed */
     uint32_t stat_tooSoon;    /* an origination refused for coming round again too fast */
     uint32_t stat_stale;      /* an offer dropped because the bytes under it had been replaced */
     uint32_t stat_foreign;    /* an id claimed by the wrong station -- either way round */
@@ -315,6 +539,10 @@ typedef struct {
     /* Both mean the node is misdimensioned or is being told nonsense, rather than that something
        went wrong, so they are counted and visible instead of logged once and lost. */
     uint32_t stat_full, stat_refused;
+    /* THE CAPS AND WHAT TO DO WHEN THEY BITE. Build defaults at init, replaced by the application
+       from CONFIG -- see iotdata_node_content_manifests_policy_set. By value because every arriving
+       manifest reads it. */
+    iotdata_node_content_offers_policy_t policy;
 } iotdata_node_content_manifests_t;
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -346,7 +574,70 @@ static inline void iotdata_node_content_manifests_init(iotdata_node_content_mani
         *t = (iotdata_node_content_manifests_t){ 0 };
         t->persistent = store_is_persistent;
         t->station = station;
+        /* THE BUILD DEFAULTS, so a node that never mentions config behaves exactly as the constants
+           say -- and so a host unit test gets a sane policy without wiring one. An application that
+           has config calls policy_set() afterwards. */
+        t->policy = (iotdata_node_content_offers_policy_t){
+            .offers_max = (uint8_t)IOTDATA_NODE_CONTENT_OFFERS_MAX,
+            .origin_pct = (uint8_t)IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_PCT,
+            .expire_m = (uint16_t)IOTDATA_NODE_CONTENT_OFFERS_EXPIRE_M,
+            .full = (uint16_t)IOTDATA_NODE_CONTENT_OFFERS_FULL,
+            .dup = (uint16_t)IOTDATA_NODE_CONTENT_OFFERS_DUP,
+        };
     }
+}
+
+/* REPLACE THE POLICY, clamped to what this build can actually honour. Called by an application
+   from CONFIG -- at startup, and again from the config NOTIFY hook so a change bites without a
+   reboot, which is the whole point of these being rows rather than constants.
+ *
+ * CLAMPED HERE AND NOT TRUSTED FROM THE CALLER, because a config row's bounds are checked against
+ * the row's own MIN/MAX and nothing there knows IOTDATA_NODE_CONTENT_MANIFESTS_MAX: a value of 12
+ * on an eight-row build is a legal row and an impossible policy. Clamping at the seam means the
+ * rest of this file can treat the policy as true. */
+static inline void iotdata_node_content_manifests_policy_set(iotdata_node_content_manifests_t *const t, const iotdata_node_content_offers_policy_t *const p) {
+    if (t == NULL || p == NULL)
+        return;
+    t->policy = *p;
+    if (t->policy.offers_max > (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX)
+        t->policy.offers_max = (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX;
+    if (t->policy.origin_pct > 100u)
+        t->policy.origin_pct = 100u;
+    /* `full` AND `dup` NEED NO CLAMP, which is what the enum-in-a-nibble shape buys: an unknown
+       rule is resolved to a defined answer at every point of use (REFUSE for one, KEEP_ALL for the
+       other) rather than being corrected here into a rule the operator did not ask for. */
+}
+
+/* HOW MANY ROWS WE WILL FILL. A question rather than a field for §9's reason -- the policy may
+   change under us, and a mirrored copy would be a second thing to keep in step. */
+static inline uint8_t iotdata_node_content_offers_max(const iotdata_node_content_manifests_t *const t) {
+    if (t == NULL)
+        return 0u;
+    return (t->policy.offers_max > (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX) ? (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX : t->policy.offers_max;
+}
+
+/* ONE FOREIGN STATION'S SHARE OF THAT, in rows.
+ *
+ * TRUNCATING AND NOT ROUNDING, because this is a CAP: 66% of eight is 5.28 rows and the honest
+ * reading of a cap is five. Rounding up would make a share slightly larger than the operator asked
+ * for, which is the permissive direction and the one worth avoiding.
+ *
+ * THEN FLOORED AT §3's TWO -- except at 0, which is the deliberate "refuse every foreign offer"
+ * setting and must stay reachable. A floor that overrode it would make the restrictive end of the
+ * range impossible to ask for, which is exactly the trap the old `0 means no limit` was. */
+static inline uint8_t iotdata_node_content_offers_origin_max(const iotdata_node_content_manifests_t *const t) {
+    if (t == NULL)
+        return 0u;
+    if (t->policy.origin_pct == 0u)
+        return 0u;
+    const uint8_t total = iotdata_node_content_offers_max(t);
+    uint32_t share = ((uint32_t)total * (uint32_t)t->policy.origin_pct) / 100u;
+    if (share < (uint32_t)IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_MIN)
+        share = (uint32_t)IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_MIN;
+    /* AND NEVER MORE THAN THE TOTAL, which the floor can otherwise breach on a table of one. */
+    if (share > (uint32_t)total)
+        share = (uint32_t)total;
+    return (uint8_t)share;
 }
 
 /* True if this id belongs to the station we are. */
@@ -415,6 +706,36 @@ static inline uint16_t iotdata_node_content_manifest_remaining_m(const iotdata_n
     return (elapsed_m >= (uint32_t)m->expiry_m) ? 0u : (uint16_t)((uint32_t)m->expiry_m - elapsed_m);
 }
 
+/* THE OFFER'S OWN REMAINING, NARROWED BY THE BROOM. Everything a human or a listing reads goes
+ * through this; the pure function above stays pure and answers only what the offer CLAIMED.
+ *
+ * WHY TWO FUNCTIONS RATHER THAN ONE WITH A TABLE ARGUMENT. `remaining_m` is a question about a row
+ * and is asked as one in a dozen places including every unit test; widening it would turn a pure
+ * accessor into a policy call at each of them for the sake of a bound that applies to heard offers
+ * only. Keeping both means the name says which question is being asked -- and the tick, the
+ * description and the listing all ask this one, so the figure an operator sees is the effective one
+ * and not a claim the broom is about to overrule.
+ *
+ * LOCAL ROWS ARE UNTOUCHED: see the policy constant for why what we author is ours to keep. */
+static inline uint16_t iotdata_node_content_manifest_remaining_effective_m(const iotdata_node_content_manifests_t *const t, const iotdata_node_content_manifest_t *const m, const uint32_t now_ms) {
+    const uint16_t own = iotdata_node_content_manifest_remaining_m(m, now_ms);
+    if (t == NULL || m == NULL || m->local || t->policy.expire_m == 0u)
+        return own;
+    /* Signed, for remaining_m's reason: these are tick counts that wrap at 24.855 days and a clock
+       that has not reached stated_ms yet must read as no age rather than as forty-nine days of it. */
+    const int32_t since_ms = (int32_t)(now_ms - m->stated_ms);
+    const uint32_t age_m = (since_ms <= 0) ? 0u : ((uint32_t)since_ms / 60000u);
+    if (age_m >= (uint32_t)t->policy.expire_m)
+        return 0u;
+    const uint16_t left = (uint16_t)((uint32_t)t->policy.expire_m - age_m);
+    /* INDEFINITE IS NOT A NUMBER, so it cannot be compared with one -- it is the sentinel 0xFFFF
+       and would win every minimum. An indefinite offer under a broom has exactly the broom's
+       remaining, which is the case the broom was added for. */
+    if (own == (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE)
+        return left;
+    return (left < own) ? left : own;
+}
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE ONE CODE PATH
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -438,6 +759,229 @@ static inline void _iotdata_node_content_manifest_name(char *const dst, const ch
     if (n > 0u)
         memcpy(dst, src, n);
     dst[n] = '\0';
+}
+
+/* CHOOSE A ROW TO GIVE UP, clear it, and hand it back -- or NULL, which means refuse the arrival.
+ *
+ * `origin` NARROWS IT TO ONE STATION'S ROWS, and that is not an optimisation: when the PER-ORIGIN
+ * share is what bit, evicting somebody else's row makes no room at all under the share that
+ * refused us, so the arrival would be refused a second time having destroyed an innocent row. The
+ * total cap passes 0 and may take any evictable row.
+ *
+ * OUR OWN ROWS ARE NEVER CANDIDATES. The table is ours; a node is not its own attacker; and a local
+ * row is something an operator typed. It is also why nothing here touches a sidecar: only local
+ * rows have one (see the tick, which forgets a local row's sidecar and not a heard row's), so a
+ * victim never has a file behind it.
+ *
+ * TWO PASSES, PROTECTIONS FIRST AS A PREFERENCE. Pass one ignores protected rows; pass two
+ * considers everything. A protection that could leave no candidate would be a table that can never
+ * make room again -- a node that quietly stops hearing about anything new, which is the failure the
+ * whole policy exists to end.
+ *
+ * AGE AND NOT `stated_ms` ITSELF, for the 24.855-day reason: a tick count wraps, so "oldest" is the
+ * largest `now - stated` as a signed difference and never the smallest absolute value. */
+static inline iotdata_node_content_manifest_t *_iotdata_node_content_manifest_evict(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const uint16_t origin, const uint16_t rule, const uint32_t now_ms) {
+    if (t == NULL)
+        return NULL;
+    if (rule != (uint16_t)IOTDATA_NODE_CONTENT_FULL_OLDEST && rule != (uint16_t)IOTDATA_NODE_CONTENT_FULL_NEWEST)
+        return NULL; /* REFUSE, and so is any rule this build does not know */
+
+    for (uint8_t pass = 0; pass < 2u; pass++) {
+        iotdata_node_content_manifest_t *best = NULL;
+        int32_t best_age = 0;
+        for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+            iotdata_node_content_manifest_t *const m = &t->m[i];
+            if (m->id == 0u || m->local)
+                continue;
+            if (origin != 0u && (uint16_t)(m->id >> 12) != origin)
+                continue;
+            if (pass == 0u) {
+                if ((t->policy.full & (uint16_t)IOTDATA_NODE_CONTENT_FULL_PROTECT_CLAIMED) != 0u && c != NULL && iotdata_node_content_owner(c, m->id) != NULL)
+                    continue;
+                if ((t->policy.full & (uint16_t)IOTDATA_NODE_CONTENT_FULL_PROTECT_HELD) != 0u && c != NULL) {
+                    uint32_t total = 0u, held = 0u;
+                    if (iotdata_node_content_stat(c, m->id, &total, &held) && held > 0u)
+                        continue;
+                }
+            }
+            const int32_t age = (int32_t)(now_ms - m->stated_ms);
+            if (best == NULL || (rule == (uint16_t)IOTDATA_NODE_CONTENT_FULL_OLDEST ? (age > best_age) : (age < best_age))) {
+                best = m;
+                best_age = age;
+            }
+        }
+        if (best != NULL) {
+            *best = (iotdata_node_content_manifest_t){ 0 };
+            t->stat_evicted++;
+            return best;
+        }
+    }
+    return NULL;
+}
+
+/* -----------------------------------------------------------------------------------------------
+ * ONE FILE, SEVERAL PACKINGS. See THE DUPLICATE RULE above for what this is for and why the key is
+ * the originating station and the name.
+ * -------------------------------------------------------------------------------------------- */
+
+/* TWO ROWS THAT ARE THE SAME FILE PACKED DIFFERENT WAYS: a different id, the same originator, the
+ * same non-empty name, and neither of them ours.
+ *
+ * AN EMPTY NAME IS NEVER A MATCH. The name is optional on the wire and a row can legitimately hold
+ * "", so without this two unnamed offers from one station would collapse into one -- an offer lost
+ * on the strength of a field that neither of them stated. Nameless is "no opinion", not "the same
+ * file as that other nameless thing".
+ *
+ * AND A LOCAL ROW IS NEVER A MATCH EITHER, IN EITHER DIRECTION -- the exemption the share, the
+ * broom and the chooser all make. An ADVERTISER authoring one object five ways is doing it ON
+ * PURPOSE: that is the mechanism this whole rule sits downstream of, and a gateway that
+ * deduplicated its own table would publish one packing and keep the other four to itself.
+ *
+ * IT IS DEFENCE IN DEPTH AND NOT THE PROTECTION THAT ACTUALLY HOLDS, which is worth stating
+ * because the first version of this comment claimed the opposite and a mutation proved it wrong:
+ * removing this guard changed no behaviour any test could see. `author()` refuses to describe an
+ * object this node is not holding IN FULL, so a local row ALWAYS has bytes behind it -- and the
+ * invested veto below already spares every row that does. The guard is what keeps that true when
+ * there is no store to ask: `c == NULL` is a supported state (a host harness; the chooser checks
+ * for it too) and the veto silently answers "nothing invested" in it. So this is the only thing
+ * standing between a storeless table and a collapsed advertiser.
+ *
+ * THE NAME IS COMPARED AS STORED, SO AT 32 CHARACTERS. Two files from one station whose first 32
+ * characters agree read as one file here; the case to know about is a long shared prefix with the
+ * distinguishing part at the END. That is the cost of a bounded row, it is the same cost the
+ * listing already pays, and the answer is a shorter name rather than a wider table. */
+static inline bool _iotdata_node_content_manifest_dup_same(const iotdata_node_content_manifest_t *const a, const iotdata_node_content_manifest_t *const b) {
+    return a != NULL && b != NULL && a->id != 0u && b->id != 0u && a->id != b->id && !a->local && !b->local && (a->id >> 12) == (b->id >> 12) && a->name[0] != '\0' &&
+           strcmp(a->name, b->name) == 0;
+}
+
+/* WHICH OF THE TWO TO KEEP: true to keep `a` and drop `b`.
+ *
+ * `b_is_later` IS AN ARGUMENT RATHER THAN A COMPARISON OF `stated_ms`, because one of the two
+ * callers is holding an ARRIVAL that has no `stated_ms` yet -- apply() stamps it after this
+ * decision, so reading the field here would make every arriving manifest look infinitely old and
+ * FIRST and LAST would both answer backwards.
+ *
+ * A TIE FALLS BACK TO THE ESTABLISHED ROW, and that is not a detail. Two packings of equal size
+ * under SMALLEST is an ordinary case -- a tarball and a zipfile of the same payload land within
+ * bytes of each other -- and a rule that churned the row on each re-statement would give a node
+ * that never settles and a transfer that starts again every time the advertiser repeats itself. */
+static inline bool _iotdata_node_content_manifest_dup_keep(const uint16_t rule, const iotdata_node_content_manifest_t *const a, const iotdata_node_content_manifest_t *const b, const bool b_is_later) {
+    switch (rule) {
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST:
+        return (a->size != b->size) ? (a->size < b->size) : b_is_later;
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_LARGEST:
+        return (a->size != b->size) ? (a->size > b->size) : b_is_later;
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_LAST:
+        return !b_is_later;
+    case (uint16_t)IOTDATA_NODE_CONTENT_DUP_FIRST:
+    default: /* unreachable: the caller resolves an unknown rule to KEEP_ALL and never gets here */
+        return b_is_later;
+    }
+}
+
+/* HAS THIS NODE ALREADY SPENT SOMETHING ON THIS ID -- bytes received, or a consumer that claimed it.
+ *
+ * A ROW WITH ANYTHING INVESTED IN IT IS NOT DISPLACED, AND THAT IS A VETO AND NOT A PREFERENCE.
+ * The rule exists to SAVE airtime; giving up a row for an object this node has already spent
+ * airtime fetching would spend more to save less, and if a consumer owns it then the bytes are in
+ * use and this row is the size and hash that verify them.
+ *
+ * WHEN THE LOSER CANNOT BE DROPPED, BOTH ARE KEPT. The pair degrades to KEEP_ALL: the arrival goes
+ * on to face the ordinary caps, where being refused for want of a row is counted as crowding and
+ * not as redundancy. Refusing the arrival instead would have been one line shorter and loses the
+ * information for good -- where keeping both leaves the choice available and lets a later TICK
+ * collapse the pair, once whatever was invested in the loser has been finished with or deleted.
+ *
+ * AND UNLIKE THE FULL POLICY'S PROTECTIONS, WHICH ARE TWO-PASS PREFERENCES, this one cannot
+ * deadlock what it guards: no room is being made here, so refusing to displace costs one row and
+ * never the ability to admit anything ever again. That asymmetry is the whole reason one is a
+ * preference and this is a veto.
+ *
+ * A CONSEQUENCE WORTH NAMING: a displaced row never has bytes behind it, so displacement is a pure
+ * table operation and touches the store not at all. No delete to have refused, nothing orphaned,
+ * and nothing for I.40's ordering rule to be careful about. */
+static inline bool _iotdata_node_content_manifest_dup_invested(iotdata_node_content_t *const c, const uint32_t id) {
+    uint32_t total = 0u, held = 0u;
+    if (c == NULL)
+        return false;
+    if (iotdata_node_content_owner(c, id) != NULL)
+        return true;
+    return iotdata_node_content_stat(c, id, &total, &held) && held > 0u;
+}
+
+/* THE ARRIVAL AGAINST THE TABLE.
+ *
+ *    0   no duplicate, or the loser is spared by the veto: carry on as if the rule were off
+ *   +1   `*victim` is a row of this same originator, given up for the arrival, cleared and ready
+ *   -1   the arrival is the packing we would rather not have, and is not recorded at all
+ *
+ * IT RUNS BEFORE THE CAPS, which is I.40's ordering and matters here for I.40's reason: a redundant
+ * arrival refused AFTER the cap block would have evicted an innocent row to make space for a
+ * statement this module then threw away. Every refusal comes before anything is given up.
+ *
+ * AND A DISPLACEMENT MAKES ROOM EXACTLY WHERE THE ARRIVAL NEEDS IT, which is why neither cap has to
+ * run afterwards: the freed row belonged to the same originator, so that station's share has one
+ * more in it and the table's total has one more in it, by construction. */
+static inline int _iotdata_node_content_manifest_dup(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const iotdata_node_content_manifest_t *const in,
+                                                     iotdata_node_content_manifest_t **const victim) {
+    if (t == NULL || in == NULL || victim == NULL)
+        return 0;
+    *victim = NULL;
+    const uint16_t rule = _iotdata_node_content_dup_rule(t->policy.dup);
+    if (rule == (uint16_t)IOTDATA_NODE_CONTENT_DUP_KEEP_ALL || in->local)
+        return 0;
+    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        iotdata_node_content_manifest_t *const m = &t->m[i];
+        if (!_iotdata_node_content_manifest_dup_same(m, in))
+            continue;
+        /* `in` IS THE LATER OF THE TWO BY CONSTRUCTION: it is arriving now, and `m` is already here. */
+        if (_iotdata_node_content_manifest_dup_keep(rule, m, in, true)) {
+            t->stat_redundant++;
+            return -1;
+        }
+        if (_iotdata_node_content_manifest_dup_invested(c, m->id))
+            return 0;
+        *victim = m;
+        *m = (iotdata_node_content_manifest_t){ 0 };
+        t->stat_displaced++;
+        return 1;
+    }
+    return 0;
+}
+
+/* COLLAPSE PACKINGS THE TABLE IS ALREADY HOLDING, which is what makes this a POLICY rather than
+ * merely an admission test -- the same argument the trim makes, and the same failure without it. A
+ * rule that bit only on offers that have not arrived yet would read as having done nothing on the
+ * node whose five rows the operator was looking at when they set it, and the five would sit there
+ * until they aged out on their own.
+ *
+ * ONE PASS IS ENOUGH FOR ANY NUMBER OF PACKINGS OF ONE FILE, because a loser is cleared before the
+ * next comparison is made and the comparison is a total order with ties broken by age: three rows
+ * collapse to one in the same sweep, and a cleared row stops matching anything. A pair the veto
+ * spares stays a pair, deliberately, and the next tick tries again. */
+static inline int _iotdata_node_content_manifest_dup_reconcile(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const uint32_t now_ms) {
+    int gone = 0;
+    const uint16_t rule = _iotdata_node_content_dup_rule(t->policy.dup);
+    if (rule == (uint16_t)IOTDATA_NODE_CONTENT_DUP_KEEP_ALL)
+        return 0;
+    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
+        for (uint8_t j = (uint8_t)(i + 1u); j < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; j++) {
+            iotdata_node_content_manifest_t *const a = &t->m[i];
+            iotdata_node_content_manifest_t *const b = &t->m[j];
+            if (!_iotdata_node_content_manifest_dup_same(a, b))
+                continue;
+            /* WHICH OF THEM WE HEARD LAST, as a signed difference for the 24.855-day reason: the
+               LARGER age is the older row, so `b` is the later one when its age is the smaller. */
+            const bool b_is_later = (int32_t)(now_ms - b->stated_ms) < (int32_t)(now_ms - a->stated_ms);
+            iotdata_node_content_manifest_t *const loser = _iotdata_node_content_manifest_dup_keep(rule, a, b, b_is_later) ? b : a;
+            if (_iotdata_node_content_manifest_dup_invested(c, loser->id))
+                continue;
+            *loser = (iotdata_node_content_manifest_t){ 0 };
+            t->stat_displaced++;
+            gone++;
+        }
+    return gone;
 }
 
 static inline iotdata_node_content_manifest_t *_iotdata_node_content_manifest_slot(iotdata_node_content_manifests_t *const t, const uint32_t id) {
@@ -469,6 +1013,12 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
     }
 
     iotdata_node_content_manifest_t *row = _iotdata_node_content_manifest_slot(t, in->id);
+    /* SNAPSHOT BEFORE THE CAP BLOCK CAN MOVE `row`. The supersede check below asks whether the
+       PREVIOUS description's hash disagrees with the arriving one, and by then `row` may point at a
+       slot the cap block chose -- a freshly evicted one, or an empty one -- which is a different
+       question with the same spelling. These two are the row as it was when we walked in. */
+    const iotdata_node_content_manifest_t *const was_row = row;
+    const uint64_t was_hash = (row != NULL) ? row->hash : 0u;
 
     /*
      * NOTHING OFF THE AIR MAY TOUCH AN OFFER OF OURS. This is first because everything below it
@@ -502,13 +1052,98 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
         return IOTDATA_NODE_CONTENT_ERR_STATE;
     }
 
+    /* -------------------------------------------------------------------------------------------
+     * ONE MANIFEST PER CONTENT ID, AND A MANIFEST MAY SUPERSEDE ITSELF.
+     *
+     * The table gives the first half structurally: every write goes through `_slot(t, in->id)`, so
+     * an id has one row or none and a second description of it REPLACES the first rather than
+     * joining it. That is what makes the second half safe to allow -- and allowing it is what gives
+     * an advertiser a way to CHANGE a live offer, the expiry included, without a second mechanism:
+     * re-state it with a shorter one and it lapses; re-state it with 0 and it is revoked outright.
+     * (Matt, 2026-12-11.)
+     *
+     * BUT WHAT MAY CHANGE IS WHAT THE OFFER SAYS, NOT WHAT THE BYTES ARE. Two of these fields are
+     * facts about the object itself and one is a claim about how it is packed:
+     *
+     *     size, hash     what the bytes ARE. A disagreement is not a correction, it is a DIFFERENT
+     *                    OBJECT under a recycled id -- §3's case, since the recommended allocation
+     *                    wraps after 4096 -- and it is handled below by destroying what we hold.
+     *                    Refusing it instead would be the worse bug: a node would sit on stale
+     *                    bytes for ever and refuse every description of what actually replaced them.
+     *
+     *     encoding       HOW they are packed, and it is fixed by the bytes just as firmly, because
+     *                    the hash is of the ON-AIR object. The same bytes cannot be both xz and
+     *                    gzip, so a re-statement that keeps the size and the hash and changes the
+     *                    encoding is a statement that CANNOT BE TRUE -- one of the two labels is
+     *                    wrong, and nothing on the air can tell us which (§8). So it is refused,
+     *                    and §3 already says what an advertiser with a second encoding should do:
+     *                    use a second content id. This is the check the rule needed and did not have.
+     *
+     * AND THE REST IS THE ADVERTISER'S TO RESTATE: the expiry (clamped as ever), the name, the
+     * generation, and the SIGNATURE STREAM ID -- that last one deliberately, and it is the only
+     * judgement call here. The stream's CONTENTS are fixed by the content, but which id carries
+     * them is an allocation choice, so an advertiser that republishes the stream elsewhere is
+     * saying something true. A fetcher holding the old id still holds valid bytes either way.
+     *
+     * NOT APPLIED TO WHAT WE AUTHOR. The encoding is precisely the field `author()` exists to
+     * supply -- "what no amount of reading the file would reveal" -- so an operator correcting a
+     * mislabel on their own offer is the authority on it.
+     *
+     * AND `!in->local` IS NOT WHAT MAKES THAT TRUE, which is worth writing down because a mutation
+     * removing it changed nothing any test could see. `author()` CLEARS a local slot before calling
+     * this, so `was_row` is already NULL on the authoring path and the condition cannot be reached
+     * there at all -- the operator's freedom to re-label comes from that clear, not from this term.
+     * The term is kept as belt-and-braces: it is what would still hold if the clear ever went, and
+     * one word is a cheap way to make an intention survive a refactor of somebody else's function.
+     * (Same shape, and the same mutation finding, as the `local` guard in `_dup_same`.)
+     * ---------------------------------------------------------------------------------------- */
+    if (!in->local && was_row != NULL && in->size == was_row->size && in->hash == was_row->hash && in->encoding != was_row->encoding) {
+        t->stat_contradicted++;
+        return IOTDATA_NODE_CONTENT_ERR_STATE;
+    }
+
     /* A REVOCATION IS NOT A ROW. Destroy the bytes, drop whatever we knew, and keep no trace: a
-       stored "this was revoked" is the live flag §3 warns against. */
+       stored "this was revoked" is the live flag §3 warns against.
+     *
+     * AND AN INSERT IN FLIGHT FOR THIS VERY ID IS ABANDONED FIRST, which this path did not do until
+     * 2026-12-11 (I.48). `iotdata_node_content_delete()` refuses while a writer is open --
+     *
+     *     if (c->rx.active && c->rx.id == id) return ERR_STATE;
+     *
+     * -- correct on its own terms, since bytes being written must not be destroyed under the
+     * writer. But the refusal was DISCARDED here, so a revocation arriving mid-transfer took the
+     * offer, left the revoked object's partial bytes on disk, held the store's single insert slot
+     * until the insert timed out on its own, and counted `stat_revoked` as though all of it had
+     * worked. §3 defines a revocation as stopping the offer AND destroying the bytes; this managed
+     * only the first, while reporting both.
+     *
+     * REFUSING IS NOT AVAILABLE HERE, which is what makes this different from the supersede path
+     * below. A supersession is re-stated by §3's cadence and will come round again, so that path can
+     * decline a description it cannot make true and wait. A DESTROY ORDER MAY NEVER BE REPEATED, so
+     * it has to take effect on the one frame that carries it.
+     *
+     * ABORT RATHER THAN A SYNCHRONOUS TEARDOWN, deliberately: abort marks the insert, and the very
+     * next store tick destroys the scratch and frees the slot -- seconds, against the stall
+     * tolerance it used to wait. Tearing the insert down from inside this function would mean this
+     * module reaching into the insert lifecycle, and that state machine has one owner. */
     if (in->expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_REVOKED) {
-        (void)iotdata_node_content_delete(c, in->id);
+        if (iotdata_node_content_insert_active(c)) {
+            uint32_t open_id = 0u;
+            iotdata_node_content_insert_progress(c, &open_id, NULL, NULL);
+            if (open_id == in->id)
+                iotdata_node_content_insert_abort(c, IOTDATA_NODE_CONTENT_ERR_STATE);
+        }
+        /* AND THE COUNTER TELLS THE TRUTH ABOUT THE BYTES, which is the half that cost a debugging
+           session the last time it was got wrong (I.34: an advertisement the radio refused counted
+           as an origination). `stat_revoked` says the bytes went; if the store still has them, the
+           offer went and they did not, and those are different events. */
+        const bool deleted = (iotdata_node_content_delete(c, in->id) == IOTDATA_NODE_CONTENT_OK);
         if (row != NULL)
             *row = (iotdata_node_content_manifest_t){ 0 };
-        t->stat_revoked++;
+        if (deleted || !iotdata_node_content_stat(c, in->id, NULL, NULL))
+            t->stat_revoked++;
+        else
+            t->stat_busy++;
         return IOTDATA_NODE_CONTENT_OK;
     }
 
@@ -517,54 +1152,143 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
         return IOTDATA_NODE_CONTENT_ERR_SIZE;
     }
 
+    /* AND NOTHING SCREENS THE `encoding`, WHICH IS A DECISION AND NOT AN OVERSIGHT. It is a wire
+     * field ([type:4][compression:4]) and it is stored and re-emitted verbatim, so a node ends up
+     * holding rows for objects it could not itself decode -- which looks like a hole, especially
+     * next to the RECEIVE mask where a node states what it accepts.
+     *
+     * A RELAY MUST HOLD WHAT IT CANNOT DECODE. That is its whole job: it keeps a description so the
+     * sensors behind it can discover an object, and it may have no inflate of its own at all.
+     * Screening arrivals by what THIS node can decode would make a relay silently useless for
+     * exactly the content that most needs relaying.
+     *
+     * SO THE DECODABILITY QUESTION BELONGS TO WHOEVER DECIDES TO FETCH, not to reception. Holding a
+     * row costs one slot; fetching costs airtime, battery and flash, and that is the decision worth
+     * screening. Written down here because this is where it looks missing, and because the transfer
+     * work is where getting it wrong in either direction will be expensive. */
+
     /* THE CAPS, on what ARRIVES. See THE SAFETY CAPS above for why each one is here and why none
        of them touches a row we authored ourselves. */
+    /* ONE CEILING, FROM TWO SOURCES, AND ONE COUNTER BUMP. The two answer different questions --
+       the BUILD cap is how long an expiry we will honour from a stranger at all, the POLICY broom is
+       how stale a thing this operator is prepared to go on holding -- and the narrower governs.
+       Written as a single clamp because the first version applied them in sequence and billed one
+       arriving value to `stat_capped` TWICE when both bit (indefinite, to a week, to ten minutes),
+       which makes the counter mean something other than "arrivals we narrowed".
+     *
+     * INDEFINITE BECOMES THE CEILING rather than being refused: the offer is honoured, for as long
+     * as this node is willing to honour one, and the advertiser keeps it alive by saying so again --
+     * which §3 requires of it anyway. It cannot be compared with a number, so it is tested for.
+     *
+     * CLAMPING AT RECEIPT IS WHAT MAKES EVERY REPORTED FIGURE THE EFFECTIVE ONE, because
+     * `remaining_m` -- which the description, the listing and four applications' log lines all ask
+     * -- is then narrowed in the row itself rather than needing a table it has no access to. The
+     * tick's own effective check is the other half: it is what makes a SHORTENED policy bite rows
+     * already held. Together they leave exactly one window in which a reported figure can exceed
+     * the policy: a row that arrived under a longer broom, between the change and the next tick. */
+    uint16_t ceiling = (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M;
+    if (t->policy.expire_m != 0u && t->policy.expire_m < ceiling)
+        ceiling = t->policy.expire_m;
     uint16_t expiry_m = in->expiry_m;
-    if (!in->local && expiry_m > (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M && expiry_m != (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE) {
-        expiry_m = (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M;
+    if (!in->local && (expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE || expiry_m > ceiling)) {
+        expiry_m = ceiling;
         t->stat_capped++;
-    } else if (!in->local && expiry_m == (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE) {
-        /* INDEFINITE BECOMES THE CAP rather than being refused: the offer is honoured, for as long
-           as this node is willing to honour one, and the advertiser keeps it alive by saying so
-           again -- which §3 requires of it anyway. */
-        expiry_m = (uint16_t)IOTDATA_NODE_CONTENT_EXPIRY_MAX_M;
-        t->stat_capped++;
-    }
-
-    uint32_t total = 0u, held = 0u;
-    const bool holds = iotdata_node_content_stat(c, in->id, &total, &held);
-    const bool size_differs = holds && total != in->size;
-    const bool hash_differs = (row != NULL) && row->hash != in->hash;
-    if (holds && (size_differs || hash_differs)) {
-        (void)iotdata_node_content_delete(c, in->id);
-        t->stat_superseded++;
     }
 
     if (row == NULL) {
+        /* ANOTHER PACKING OF A FILE WE ALREADY DESCRIBE, and decided before either cap can give a
+           row up for it. A duplicate that LOSES is refused with nothing yet touched; one that WINS
+           comes back with a slot of its own originator's already freed, which is why neither cap
+           below needs to run in that case. */
+        iotdata_node_content_manifest_t *victim = NULL;
+        const int dup = _iotdata_node_content_manifest_dup(t, c, in, &victim);
+        if (dup < 0)
+            /* NOT AN ERROR, AND THERE IS NO STATUS FOR "DID NOT WANT IT". What ERR_STATE says is
+               that the state of this table is why the statement was not recorded, which is exactly
+               true, and `stat_redundant` is what tells this apart from the other refusals on a
+               node. Adding a status would have reached the control vocabulary and four callers to
+               say something only this counter needs to distinguish. */
+            return IOTDATA_NODE_CONTENT_ERR_STATE;
+        if (dup > 0)
+            row = victim;
         /* ONE ORIGINATOR'S SHARE, counted before a slot is taken: §4 puts the originating station
            in the top twelve bits, so this is free to work out, and without it one broken node
-           fills the table and locks everybody else out. */
-        if (!in->local && (uint32_t)IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX > 0u) {
+           fills the table and locks everybody else out. A SHARE OF 0 is the deliberate "refuse
+           every foreign offer" setting and needs no count to answer. */
+        if (row == NULL && !in->local) {
+            const uint8_t share = iotdata_node_content_offers_origin_max(t);
             uint32_t mine = 0u;
             for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
                 if (t->m[i].id != 0u && !t->m[i].local && (t->m[i].id >> 12) == (in->id >> 12))
                     mine++;
-            if (mine >= (uint32_t)IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX) {
-                t->stat_crowded++;
+            if (mine >= (uint32_t)share) {
+                /* WITHIN THAT ORIGIN'S OWN ROWS, because evicting anybody else's makes no room
+                   under the share that just refused us -- see the chooser's `origin` argument. */
+                row = (share == 0u) ? NULL : _iotdata_node_content_manifest_evict(t, c, (uint16_t)(in->id >> 12), _IOTDATA_NODE_CONTENT_FULL_RULE(t->policy.full), now_ms);
+                if (row == NULL) {
+                    t->stat_crowded++;
+                    return IOTDATA_NODE_CONTENT_ERR_FULL;
+                }
+            }
+        }
+        /* THE TOTAL CAP, WHICH IS NOT THE TABLE'S SIZE. An operator may hold this node to fewer
+           rows than it was dimensioned for, so a free slot in the array is not permission to use
+           it: what counts is how many rows are OCCUPIED against the configured maximum. */
+        if (row == NULL) {
+            if ((uint32_t)iotdata_node_content_manifests_count(t) >= (uint32_t)iotdata_node_content_offers_max(t))
+                row = _iotdata_node_content_manifest_evict(t, c, 0u, _IOTDATA_NODE_CONTENT_FULL_RULE(t->policy.full), now_ms);
+            else
+                row = _iotdata_node_content_manifest_slot(t, 0u);
+            if (row == NULL) {
+                t->stat_full++;
                 return IOTDATA_NODE_CONTENT_ERR_FULL;
             }
         }
-        row = _iotdata_node_content_manifest_slot(t, 0u);
-        if (row == NULL) {
-            /* NO EVICTION POLICY, deliberately. §9 gives the module the choice of which content to
-               give up, by least-recent DEMAND -- and demand is a signal the requester supplies and
-               nothing here has yet. Refusing and counting is the honest answer until it does;
-               inventing an order now would be inventing the wrong one. */
-            t->stat_full++;
-            return IOTDATA_NODE_CONTENT_ERR_FULL;
-        }
     } else {
         t->stat_refreshed++;
+    }
+
+    /* -------------------------------------------------------------------------------------------
+     * SUPERSEDE: THE BYTES WE HOLD DISAGREE WITH WHAT IS NOW BEING SAID ABOUT THIS ID, so they are
+     * not the object this manifest describes and keeping them would mean holding bytes under a size
+     * and a hash they will never satisfy.
+     *
+     * IT IS DOWN HERE, AFTER EVERY REFUSAL, AND THAT IS THE WHOLE POINT. It used to sit above the
+     * caps, where it destroyed the bytes and the per-origin cap could then refuse the row -- so a
+     * single frame could take an object off a node and leave NOTHING describing what replaced it,
+     * on the strength of a statement this module went on to reject. Reachable: `row == NULL` is the
+     * only path that refuses, bytes with no row is an ordinary state (a cable insert, an expired
+     * description, and since 2026-12-11 an EVICTED one), and a size that disagrees is all it takes.
+     * The offers policy made that state routine, which made this worse. Same family as "nothing off
+     * the air may touch an offer of ours": destroy first, refuse afterwards.
+     *
+     * THE ORDERING COSTS ONE THING AND IT IS THE CHEAP ONE. A refusal below can now happen after
+     * the cap block has evicted a row to make space -- a heard offer given up for an arrival that
+     * did not land. That is a row the next arrival would have taken anyway, against BYTES that may
+     * have cost an hour of airtime. When only one of two things can be destroyed on a statement
+     * that might be refused, it must not be the bytes.
+     *
+     * AND THE DELETE'S ANSWER IS READ. It refuses while an insert is live on that id or a consumer
+     * is working on it, and the old code ignored that and counted `stat_superseded` anyway -- so a
+     * manifest arriving mid-transfer left the row describing a size and hash that the bytes on disk
+     * and the transfer in flight both contradicted, with a counter saying the opposite had happened.
+     * A description we cannot make true is not recorded: refuse, and let §3's re-statement bring it
+     * back when the transfer has finished. THIS IS THE ONE THE TRANSFER WORK WOULD HAVE HIT.
+     * ---------------------------------------------------------------------------------------- */
+    uint32_t total = 0u, held = 0u;
+    const bool holds = iotdata_node_content_stat(c, in->id, &total, &held);
+    /* `hash_differs` NEEDS THE ROW and silently reads false without one: with no previous
+       description there is nothing to compare an arriving hash against, and hashing what we hold to
+       find out would mean reading a whole object on every re-statement -- which arrives as often as
+       the holder cares to repeat itself. So a same-size, different-hash arrival for bytes we hold
+       but have no row for is taken at its word here, and the disagreement surfaces where it is
+       cheap: verify(), at the moment a consumer claims the object. Stated rather than fixed. */
+    if (holds && ((total != in->size) || ((was_row != NULL) && was_hash != in->hash))) {
+        if (iotdata_node_content_delete(c, in->id) != IOTDATA_NODE_CONTENT_OK) {
+            t->stat_busy++;
+            return IOTDATA_NODE_CONTENT_ERR_STATE;
+        }
+        t->stat_superseded++;
     }
 
     const uint32_t was_id = row->id;
@@ -643,12 +1367,91 @@ static inline void _iotdata_node_content_manifest_save(const iotdata_node_conten
    straight back from its sidecar on the next boot, so the SAME offer lived for ten minutes or
    forever depending on whether anybody power-cycled the node. Withdrawing has to be durable or it
    is not withdrawing. */
-static inline void _iotdata_node_content_manifest_forget(const iotdata_node_content_t *const c, const uint32_t id) {
+static inline void _iotdata_node_content_manifest_sidecar_forget(const iotdata_node_content_t *const c, const uint32_t id) {
     if (c != NULL && c->backend != NULL && c->backend->meta_write != NULL && id != 0u)
         (void)c->backend->meta_write(c->backend->ctx, id, NULL, 0u); /* a zero-length write clears it */
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* TELL THE TABLE WHO WE ARE, AGAIN. The station was taken once at init() and never afterwards, and
+ * it is a COPY of a value that lives in the node layer and CHANGES: `iotdata_node_station_adopt()`
+ * re-stations a node from a SETTINGS frame off the air (relay_node.h, and the gateway does the same),
+ * and `iotdata_node_station_restore()` does it from settings at boot. Boot order is fine -- the
+ * restore runs before content_begin -- but an adoption at RUNTIME left this table comparing against
+ * the station the node used to be, which is the worst direction for it to be wrong in:
+ *
+ *   - OUR OWN IDS UNDER THE NEW STATION STOP BEING PROTECTED. §8 has no authenticity in a manifest,
+ *     so "nothing off the air may touch an offer of ours" is the only thing standing between a
+ *     38-byte revocation and a gateway's image -- and with a stale station `_is_ours` answers false
+ *     for every one of them. A node that was just commissioned into a fleet is exactly the node
+ *     running with that guard pointed somewhere else.
+ *   - AND FOREIGN OFFERS IN THE OLD STATION'S RANGE GET REFUSED as ERR_STATION, counted as
+ *     `stat_foreign` -- which reads as somebody claiming our content when it is us holding the wrong
+ *     idea of who we are.
+ *   - author() REFUSES OUR OWN NEW IDS for the same reason, and would permit ids we no longer own.
+ *
+ * SO IT IS RE-ASSERTED ON THE TICK rather than pushed by a setter at each adoption site. Same
+ * reasoning as the offers policy: a value re-stated every pass cannot go stale, and cannot be
+ * forgotten by the third application to wire this up. 0 is accepted and means "not told", which is
+ * what init already meant by it -- a node that genuinely does not know its station yet must not have
+ * a guess written in.
+ *
+ * A CHANGE DROPS OUR OWN ROWS THAT ARE NO LONGER OURS, and that is not tidying. §4 gives an id's top
+ * twelve bits to its originating station, so after re-stationing, a `local` row under the OLD
+ * station's range describes content we are no longer entitled to advertise -- and advertising it
+ * would be this node claiming another station's ids, which is the exact thing author() above
+ * refuses. `station_adopt` already treats adoption as becoming a new node (it resets the sequence);
+ * this is the same thought applied to what we were offering. The BYTES stay: they are still on the
+ * disk and still ours to hand over by cable, and destroying content because a node was renumbered
+ * would be a far worse trade than leaving it undescribed. */
+/* FORGET AN OFFER AND KEEP WHAT IT DESCRIBED: -1 no such offer, 0 a heard one, 1 one of ours.
+ *
+ * THE THIRD WAY AN OFFER GOES, and the three differ only in what they take with them -- forget
+ * keeps the bytes and says nothing, expire does the same on a clock, revoke destroys them and tells
+ * everybody. See IOTDATA_NODE_ACTION_CONTENT_FORGET for why nothing else could do this: an offer a
+ * node was TOLD about by somebody else could previously only be got rid of by WAITING.
+ *
+ * IT IS EXACTLY WHAT AN EXPIRY DOES, which is the reason to trust it rather than a new path: the
+ * row goes, our own sidecar goes with it (or the next boot restores the very offer just dropped --
+ * the bug that made an offer's life depend on whether anybody power-cycled the node), and the bytes
+ * are left where they are. An operator who wants those gone has `delete`, and wanting both is two
+ * commands because they are two decisions.
+ *
+ * NO STATION CHECK, AND THAT IS THE POINT. §8's rule is about what a FRAME off the air may do to
+ * our rows; this is an operator at this node's own console saying what this node will carry, and a
+ * heard offer is the case it exists for. Nothing here can reach the content of another station --
+ * the bytes are untouched -- so there is nothing for that rule to protect. */
+static inline int iotdata_node_content_manifest_forget(iotdata_node_content_manifests_t *const t, const iotdata_node_content_t *const c, const uint32_t id) {
+    if (t == NULL || id == 0u)
+        return -1;
+    iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, id);
+    if (row == NULL)
+        return -1;
+    const bool ours = row->local;
+    if (ours)
+        _iotdata_node_content_manifest_sidecar_forget(c, id);
+    *row = (iotdata_node_content_manifest_t){ 0 };
+    t->stat_forgotten++;
+    return ours ? 1 : 0;
+}
+
+static inline int iotdata_node_content_manifests_station_set(iotdata_node_content_manifests_t *const t, const iotdata_node_content_t *const c, const uint16_t station) {
+    int gone = 0;
+    if (t == NULL || station == t->station)
+        return 0;
+    t->station = station;
+    if (station == 0u)
+        return 0; /* "not told" turns the checks off; it does not disown anything */
+    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
+        if (t->m[i].id != 0u && t->m[i].local && (uint16_t)(t->m[i].id >> 12) != station) {
+            _iotdata_node_content_manifest_sidecar_forget(c, t->m[i].id);
+            t->m[i] = (iotdata_node_content_manifest_t){ 0 };
+            t->stat_disowned++;
+            gone++;
+        }
+    return gone;
+}
 
 static inline iotdata_node_content_status_t iotdata_node_content_manifest_author(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const uint32_t id, const char *const name, const uint8_t encoding,
                                                                                  const uint16_t expiry_m, const uint32_t sig_id, const uint32_t now_ms) {
@@ -818,7 +1621,7 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
      */
     const iotdata_node_content_status_t fresh = iotdata_node_content_manifest_verify(t, c, id);
     if (fresh == IOTDATA_NODE_CONTENT_ERR_ABSENT || fresh == IOTDATA_NODE_CONTENT_ERR_SIZE || fresh == IOTDATA_NODE_CONTENT_ERR_CHECKSUM) {
-        _iotdata_node_content_manifest_forget(c, id);
+        _iotdata_node_content_manifest_sidecar_forget(c, id);
         *row = (iotdata_node_content_manifest_t){ 0 };
         t->stat_stale++;
         return 0u;
@@ -1016,18 +1819,73 @@ static inline uint32_t iotdata_node_content_manifest_due(const iotdata_node_cont
  * The bytes surviving both is deliberate: what we HOLD and what we OFFER are different questions,
  * and only revoke answers the first one.
  */
-static inline int iotdata_node_content_manifests_tick(iotdata_node_content_manifests_t *const t, const iotdata_node_content_t *const c, const uint32_t now_ms) {
+/* `c` IS NOT CONST ANY MORE, and the reason is the trim below: choosing a victim asks the store who
+   OWNS a row and whether it is holding bytes for one, and the store answers those through accessors
+   that take a mutable handle. Nothing here writes to it. */
+static inline int iotdata_node_content_manifests_tick(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const uint32_t now_ms) {
     int gone = 0;
     if (t == NULL)
         return 0;
     for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++)
-        if (t->m[i].id != 0u && iotdata_node_content_manifest_remaining_m(&t->m[i], now_ms) == 0u) {
+        if (t->m[i].id != 0u && iotdata_node_content_manifest_remaining_effective_m(t, &t->m[i], now_ms) == 0u) {
+            /* WHICH CLOCK TOOK IT, counted apart. An offer that ran out of its own stated life is
+               the protocol working; one swept for age alone is THIS NODE'S POLICY refusing to go on
+               holding it, and an operator who shortened the broom needs to see the difference
+               rather than infer it from a rising total. Asked of the offer's own figure, which is
+               the one the broom narrowed. */
+            if (!t->m[i].local && iotdata_node_content_manifest_remaining_m(&t->m[i], now_ms) != 0u)
+                t->stat_swept++;
+            else
+                t->stat_expired++;
             if (t->m[i].local)
-                _iotdata_node_content_manifest_forget(c, t->m[i].id);
+                _iotdata_node_content_manifest_sidecar_forget(c, t->m[i].id);
             t->m[i] = (iotdata_node_content_manifest_t){ 0 };
-            t->stat_expired++;
             gone++;
         }
+
+    /* AFTER EXPIRY AND BEFORE THE TRIMS, and both halves of that are deliberate. Expiry first
+       because a lapsed offer may be one of the duplicates and costs nothing to remove; the trims
+       afterwards because collapsing packings frees rows, and every row freed here is one the trim
+       does not have to take from somebody. See the reconcile for why it is in the tick at all. */
+    gone += _iotdata_node_content_manifest_dup_reconcile(t, c, now_ms);
+
+    /* TRIM TO THE CONFIGURED CAPS, which is the other half of making them configuration rather than
+     * a build. The caps in the admission path decide what gets IN; without this, narrowing one on a
+     * node that is already holding more than the new figure would do nothing at all until those
+     * rows aged out on their own -- a node told to hold three would sit on eight, and the operator's
+     * instruction would read as having been ignored. So the tick is where a cap catches up with a
+     * table that predates it.
+     *
+     * THE SHARE FIRST, THEN THE TOTAL. Trimming the total first could take a row from an origin that
+     * was within its share while leaving another over, which is the wrong row gone and the fault
+     * still there.
+     *
+     * AND NEVER OUR OWN ROWS: `_evict` will not choose one, so a node whose own authored offers
+     * exceed the cap keeps them and this loop stops. That is deliberate -- what we advertise is
+     * withdrawn by withdrawing it, not by an operator narrowing a cap meant for other people's
+     * offers. The break is what makes it terminate rather than spin. */
+    const uint16_t rule = _IOTDATA_NODE_CONTENT_FULL_TRIM_RULE(t->policy.full);
+    const uint8_t share = iotdata_node_content_offers_origin_max(t);
+    for (uint8_t i = 0; i < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        if (t->m[i].id == 0u || t->m[i].local)
+            continue;
+        const uint16_t origin = (uint16_t)(t->m[i].id >> 12);
+        for (;;) {
+            uint8_t mine = 0u;
+            for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; j++)
+                if (t->m[j].id != 0u && !t->m[j].local && (uint16_t)(t->m[j].id >> 12) == origin)
+                    mine++;
+            if (mine <= share || _iotdata_node_content_manifest_evict(t, c, origin, rule, now_ms) == NULL)
+                break;
+            gone++;
+        }
+    }
+    const uint8_t total = iotdata_node_content_offers_max(t);
+    while (iotdata_node_content_manifests_count(t) > total) {
+        if (_iotdata_node_content_manifest_evict(t, c, 0u, rule, now_ms) == NULL)
+            break;
+        gone++;
+    }
     return gone;
 }
 
@@ -1046,7 +1904,18 @@ static inline const char *iotdata_node_content_manifest_str(char *const out, con
         (void)snprintf(expiry, sizeof(expiry), "indefinite");
     else
         (void)snprintf(expiry, sizeof(expiry), "%" PRIu16 "m", left);
-    return snprintf_inline(out, size, "%06" PRIX32 " %" PRIu32 " bytes, %" PRIu32 " chunks, crc64 0x%016" PRIX64 ", enc %02" PRIX8 ", sig %06" PRIX32 ", gen %" PRIu8 ", %s, %s%s%s", m->id, m->size, iotdata_content_chunks_for(m->size),
+    /* LOWERCASE IDS, AND THIS LINE IS WHY THE RULE IS WRITTEN DOWN. A content id is printed %06x in
+       53 places across nine files -- every content control word, `content list`, the OTA lines, and
+       the names the store gives its own files -- and until 2026-12-10 it was printed %06X in exactly
+       one: here, the offer listing. One namespace printing two ways is the whole defect.
+       `sig` goes with it: sig_id is itself a content id (content_id_is_valid validates it), not a
+       station. STATION ids are a different namespace and stay uppercase (%04X, and 0x%03X in a
+       record, per I.13); hashes stay uppercase WITH an 0x prefix, matching `content validate`.
+       WHAT IT COST: the lab writes ids lowercase, shell matching is literal, and so an assertion
+       that an id was ABSENT from this listing could not fail -- it passed with the offer present
+       just as happily as without it. A test that reports ok while checking nothing is worse than
+       one that fails, so the case is now uniform and not merely worked around in the matcher. */
+    return snprintf_inline(out, size, "%06" PRIx32 " %" PRIu32 " bytes, %" PRIu32 " chunks, crc64 0x%016" PRIX64 ", enc %02" PRIX8 ", sig %06" PRIx32 ", gen %" PRIu8 ", %s, %s%s%s", m->id, m->size, iotdata_content_chunks_for(m->size),
                            m->hash, m->encoding, m->sig_id, m->generation, expiry, m->local ? "ours" : "heard", (m->name[0] != '\0') ? ", " : "", m->name);
 }
 
@@ -1371,6 +2240,33 @@ static inline void iotdata_node_content_summary(iotdata_node_content_t *const c,
     out->has_space = (c != NULL && c->backend != NULL && c->backend->space != NULL);
     out->space_free_bytes = iotdata_node_content_space(c);
 }
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE DUPLICATE THAT CANNOT SILENTLY DIVERGE
+//
+// iotdata_node_config_content.h carries a COPY of the four defaults and of the table size, because
+// it is a row-definition header with no includes and the applications expand its rows before this
+// module is in scope -- see the long note beside the copies for why naming these constants from
+// there broke the gateway's unit build. This is the one place that can see both sets, so this is
+// where they are made to agree.
+//
+// GUARDED, AND THAT IS NOT A WEAKNESS. In a translation unit that has the config header the check
+// runs; in one that does not, there is nothing to check. Every build in `make gates` has at least
+// one of the former, so a number changed in one place and not the other fails the gate rather than
+// shipping -- which is all the assertion is for.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+#ifdef IOTDATA_NODE_CONFIG_CONTENT_H
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT == (unsigned)IOTDATA_NODE_CONTENT_MANIFESTS_MAX,
+               "the CONFIG row's upper bound is a copy of the table size: a build that changes IOTDATA_NODE_CONTENT_MANIFESTS_MAX must change IOTDATA_NODE_CONFIG_CONTENT_OFFERS_LIMIT with it, or an operator "
+               "is offered rows this node does not have");
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_MAX == (unsigned)IOTDATA_NODE_CONTENT_OFFERS_MAX, "the config default and the build default for the offer total are one number in two places");
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_ORIGIN_PCT == (unsigned)IOTDATA_NODE_CONTENT_OFFERS_ORIGIN_PCT, "the config default and the build default for the per-station share are one number in two places");
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_EXPIRE_M == (unsigned)IOTDATA_NODE_CONTENT_OFFERS_EXPIRE_M, "the config default and the build default for the age broom are one number in two places");
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_FULL == (unsigned)IOTDATA_NODE_CONTENT_OFFERS_FULL,
+               "the config default for the full policy is a NUMBER where the build default is three named flags: change either and this is what says so");
+_Static_assert((unsigned)IOTDATA_NODE_CONFIG_CONTENT_OFFERS_DUP == (unsigned)IOTDATA_NODE_CONTENT_OFFERS_DUP, "the config default and the build default for the duplicate rule are one number in two places");
+#endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------

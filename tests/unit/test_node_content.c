@@ -92,7 +92,7 @@ static uint32_t fill(uint8_t *buf, uint32_t len) {
 
 /* Push a whole payload through the insert, in runs of `batch`, and return the module's event. */
 static iotdata_node_content_event_t upload(iotdata_node_content_t *c, uint32_t id, const uint8_t *data, uint32_t len, uint32_t batch, uint64_t crc, uint32_t *now_ms) {
-    if (iotdata_node_content_insert_begin(c, id, len, crc, *now_ms) != IOTDATA_NODE_CONTENT_OK)
+    if (iotdata_node_content_insert_begin(c, id, len, crc, 0u, *now_ms) != IOTDATA_NODE_CONTENT_OK)
         return IOTDATA_NODE_CONTENT_EVENT_NONE;
     for (uint32_t off = 0; off < len; off += batch) {
         const uint32_t n = ((len - off) < batch) ? (len - off) : batch;
@@ -187,7 +187,7 @@ static void test_insert_happy(void) {
     (void)fill(data, sizeof(data));
     const uint64_t crc = _iotdata_crc64(data, sizeof(data), _IOTDATA_CRC64_INIT);
 
-    CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, now) == IOTDATA_NODE_CONTENT_OK, "the insert is declared");
+    CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, 0u, now) == IOTDATA_NODE_CONTENT_OK, "the insert is declared");
     CHECK(iotdata_node_content_insert_active(&c), "and is in flight");
     uint32_t sid = 0u, cursor = 0u;
     CHECK(fs.backend.iterate(&fs, &cursor, &sid) && iotdata_node_content_id_is_scratch(sid), "the bytes are going to a SCRATCH id, not to 0x5BF001");
@@ -250,7 +250,7 @@ static void test_insert_refusals(void) {
         iotdata_node_content_init(&c, filestore_ram_init(&fs));
         uint32_t now = 1000u;
         (void)iotdata_node_content_begin(&c, now);
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, now) == IOTDATA_NODE_CONTENT_OK, "declared");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, 0u, now) == IOTDATA_NODE_CONTENT_OK, "declared");
         CHECK(iotdata_node_content_insert_write(&c, 0u, data, 64u, now) == IOTDATA_NODE_CONTENT_OK, "run 1");
         CHECK(iotdata_node_content_insert_write(&c, 128u, &data[128], 64u, now) == IOTDATA_NODE_CONTENT_ERR_OFFSET, "run 3 arrives where run 2 should be, and is refused");
         /* A REFUSAL STICKS, so the caller can keep feeding to the declared end -- which is what a
@@ -269,7 +269,7 @@ static void test_insert_refusals(void) {
         iotdata_node_content_init(&c, filestore_ram_init(&fs));
         uint32_t now = 1000u;
         (void)iotdata_node_content_begin(&c, now);
-        (void)iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, now);
+        (void)iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, 0u, now);
         (void)iotdata_node_content_insert_write(&c, 0u, data, 64u, now);
         CHECK(iotdata_node_content_tick(&c, now + 1000u) == IOTDATA_NODE_CONTENT_EVENT_NONE, "a second later it is simply still arriving");
         CHECK(iotdata_node_content_tick(&c, now + (IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S * 1000u)) == IOTDATA_NODE_CONTENT_EVENT_INSERT_FAILED, "at the timeout it is abandoned");
@@ -284,17 +284,17 @@ static void test_insert_refusals(void) {
         iotdata_node_content_init(&c, filestore_ram_init(&fs));
         uint32_t now = 1000u;
         (void)iotdata_node_content_begin(&c, now);
-        (void)iotdata_node_content_insert_begin(&c, 0x5BF001u, 100u, crc, now);
+        (void)iotdata_node_content_insert_begin(&c, 0x5BF001u, 100u, crc, 0u, now);
         CHECK(iotdata_node_content_insert_write(&c, 0u, data, 101u, now) == IOTDATA_NODE_CONTENT_ERR_SIZE, "more bytes than were declared is refused");
         (void)iotdata_node_content_tick(&c, now);
 
         fs.fail_write = true;
-        (void)iotdata_node_content_insert_begin(&c, 0x5BF002u, 100u, crc, now);
+        (void)iotdata_node_content_insert_begin(&c, 0x5BF002u, 100u, crc, 0u, now);
         CHECK(iotdata_node_content_insert_write(&c, 0u, data, 50u, now) == IOTDATA_NODE_CONTENT_ERR_STORE, "a store that refuses the write is reported as such");
         CHECK(iotdata_node_content_tick(&c, now) == IOTDATA_NODE_CONTENT_EVENT_INSERT_FAILED, "and the insert fails");
 
         fs.fail_create = true;
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF003u, 100u, crc, now) == IOTDATA_NODE_CONTENT_ERR_STORE, "a store that cannot create the scratch refuses at the start");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF003u, 100u, crc, 0u, now) == IOTDATA_NODE_CONTENT_ERR_STORE, "a store that cannot create the scratch refuses at the start");
     }
 
     /* --- declarations that are not worth starting --- */
@@ -304,12 +304,12 @@ static void test_insert_refusals(void) {
         iotdata_node_content_init(&c, filestore_ram_init(&fs));
         uint32_t now = 1000u;
         (void)iotdata_node_content_begin(&c, now);
-        CHECK(iotdata_node_content_insert_begin(&c, 0x000001u, 100u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "a scratch id is not somewhere a file can land");
-        CHECK(iotdata_node_content_insert_begin(&c, 0xFFF001u, 100u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "nor is the broadcast station");
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_SIZE, "a zero-length file is not a file");
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, FILESTORE_RAM_BYTES + 1u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_SIZE, "and one the store has no room for is refused before a byte moves");
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 100u, 0u, now) == IOTDATA_NODE_CONTENT_OK, "a sound declaration is accepted");
-        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF002u, 100u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_STATE, "and a SECOND one is not -- one active job");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x000001u, 100u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "a scratch id is not somewhere a file can land");
+        CHECK(iotdata_node_content_insert_begin(&c, 0xFFF001u, 100u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "nor is the broadcast station");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 0u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_SIZE, "a zero-length file is not a file");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, FILESTORE_RAM_BYTES + 1u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_SIZE, "and one the store has no room for is refused before a byte moves");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 100u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_OK, "a sound declaration is accepted");
+        CHECK(iotdata_node_content_insert_begin(&c, 0x5BF002u, 100u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_STATE, "and a SECOND one is not -- one active job");
     }
 }
 
@@ -607,14 +607,14 @@ static void test_list_delete_describe(void) {
         (void)iotdata_node_content_register(&c2, &kw);
         (void)iotdata_node_content_begin(&c2, 1000u);
         CHECK(iotdata_node_content_delete(&c2, 0x5BF001u) == IOTDATA_NODE_CONTENT_ERR_STATE, "a file its owner is working on will not be deleted");
-        CHECK(iotdata_node_content_insert_begin(&c2, 0x5BF002u, 64u, 0u, 1000u) == IOTDATA_NODE_CONTENT_ERR_STATE, "and no insert may start while it works -- one active job");
+        CHECK(iotdata_node_content_insert_begin(&c2, 0x5BF002u, 64u, 0u, 0u, 1000u) == IOTDATA_NODE_CONTENT_ERR_STATE, "and no insert may start while it works -- one active job");
 
         /* And the other way round: the target of an upload in flight is not deletable either. */
         iotdata_node_content_t c3;
         filestore_ram_t fs3;
         iotdata_node_content_init(&c3, filestore_ram_init(&fs3));
         (void)iotdata_node_content_begin(&c3, 1000u);
-        (void)iotdata_node_content_insert_begin(&c3, 0x5BF001u, 64u, 0u, 1000u);
+        (void)iotdata_node_content_insert_begin(&c3, 0x5BF001u, 64u, 0u, 0u, 1000u);
         CHECK(iotdata_node_content_delete(&c3, 0x5BF001u) == IOTDATA_NODE_CONTENT_ERR_STATE, "the destination of a running insert is not deletable");
     }
 }
@@ -665,7 +665,7 @@ static void test_degenerate(void) {
     iotdata_node_content_init(&c, NULL);
     CHECK(iotdata_node_content_begin(&c, 0u) == -1, "no backend: begin says so rather than crashing");
     CHECK(iotdata_node_content_tick(&c, 0u) == IOTDATA_NODE_CONTENT_EVENT_NONE, "and the tick does nothing");
-    CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 1u, 0u, 0u) == IOTDATA_NODE_CONTENT_ERR_STATE, "and no insert can start");
+    CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, 1u, 0u, 0u, 0u) == IOTDATA_NODE_CONTENT_ERR_STATE, "and no insert can start");
     iotdata_node_content_init(NULL, NULL);
     CHECK(!iotdata_node_content_register(NULL, NULL), "a NULL module registers nothing");
     CHECK(iotdata_node_content_announce(NULL, 1u, 0u) == IOTDATA_NODE_CONTENT_R_NONE, "and announces nothing");
@@ -681,7 +681,7 @@ static void test_degenerate(void) {
 
     /* end() during an upload must not leave the scratch behind. */
     (void)iotdata_node_content_begin(&c2, 1000u);
-    (void)iotdata_node_content_insert_begin(&c2, 0x5BF001u, 64u, 0u, 1000u);
+    (void)iotdata_node_content_insert_begin(&c2, 0x5BF001u, 64u, 0u, 0u, 1000u);
     CHECK(iotdata_node_content_count(&c2) == 1u, "an upload in flight has a scratch file");
     iotdata_node_content_end(&c2);
     CHECK(iotdata_node_content_count(&c2) == 0u, "and end() takes it with it");

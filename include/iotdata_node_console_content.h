@@ -318,10 +318,29 @@ static inline size_t _iotdata_node_console_content_sink(void *const ctx, const u
 // THE WORDS
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE VERB A USER ACTUALLY TYPES, which is NOT the word this module compares against.
+ *
+ * Every node TLV has one four-letter console verb (`recv`, `vari`, `ctrl`, `diag`, `cont`, `requ`)
+ * and an application translates its own verb into the CONTROL vocabulary's longer spelling before
+ * dispatching here -- see the relay's `cli_cmd_cont`, whose comment explains why: comparing against
+ * the console's word downstream is what made `cont fetch` fall through to the vocabulary, find no
+ * `content-fetch`, and answer with the help. So `argv[0]` here is legitimately "content" and this
+ * module cannot discover what was typed.
+ *
+ * WHICH MEANS THE USAGE TEXT HAD TO STATE IT, AND STATED THE WRONG ONE: it printed
+ * `content insert <id> <bytes> <crc64>`, a line that answers `unknown command 'content'` if you
+ * type it. Found 2026-12-11 beside the same drift in esp32-tool, which had been SENDING that word
+ * and failing with "the node did not accept it" -- a message that reads as a device fault. A help
+ * string that tells a user a word the parser rejects is a bug of the same kind as the tool's, and
+ * the only thing that makes it smaller is that nobody loses an afternoon to it twice. */
+#ifndef IOTDATA_NODE_CONSOLE_CONTENT_VERB
+#define IOTDATA_NODE_CONSOLE_CONTENT_VERB "cont"
+#endif
+
 static inline void _iotdata_node_console_content_insert(const uint32_t now_ms, const int argc, char **const argv) {
     iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
     if (argc < 5)
-        iotdata_node_console_reply("content insert <id> <bytes> <crc64>\n");
+        iotdata_node_console_reply(IOTDATA_NODE_CONSOLE_CONTENT_VERB " insert <id> <bytes> <crc64>\n");
     else {
         if (s->up || s->down || iotdata_node_console_sink_active())
             iotdata_node_console_reply("content: insert refused, the console is already busy\n");
@@ -329,7 +348,11 @@ static inline void _iotdata_node_console_content_insert(const uint32_t now_ms, c
             const uint32_t id = (uint32_t)(strtoul(argv[2], NULL, 16) & 0xFFFFFFuL);
             const uint32_t size = (uint32_t)strtoul(argv[3], NULL, 0);
             const uint64_t crc = (uint64_t)strtoull(argv[4], NULL, 16);
-            const iotdata_node_content_status_t st = iotdata_node_content_insert_begin(s->store, id, size, crc, now_ms);
+            /* 0 ASKS FOR THE CABLE DEFAULT, and this is the caller it was chosen for: an upload
+               over the console is a continuous paced stream, so a long silence means the far end
+               has gone and the slot should go back quickly enough that the uploader's own retry can
+               take it. An over-air transfer declares a much longer one -- see insert_begin. */
+            const iotdata_node_content_status_t st = iotdata_node_content_insert_begin(s->store, id, size, crc, 0u, now_ms);
             if (st == IOTDATA_NODE_CONTENT_OK) {
                 s->up = true;
                 s->up_id = id;
@@ -351,7 +374,7 @@ static inline void _iotdata_node_console_content_insert(const uint32_t now_ms, c
 static inline void _iotdata_node_console_content_download(__attribute__((unused)) const uint32_t now_ms, const int argc, char **const argv) {
     iotdata_node_console_content_t *const s = &_iotdata_node_console_content;
     if (argc < 3)
-        iotdata_node_console_reply("content download <id>\n");
+        iotdata_node_console_reply(IOTDATA_NODE_CONSOLE_CONTENT_VERB " download <id>\n");
     else {
         if (s->up || s->down || iotdata_node_console_sink_active())
             iotdata_node_console_reply("content: download refused, the console is already busy\n");

@@ -89,8 +89,11 @@
 #define IOTDATA_NODE_CONTENT_OWNED_MAX 8
 #endif
 
-/* An insert with nothing arriving is abandoned and its scratch destroyed. Engineering dimension,
-   not a site preference -- a stalled upload is a stalled cable. */
+/* An insert with nothing arriving is abandoned and its scratch destroyed. THE DEFAULT, AND IT IS
+   THE CABLE'S: a console upload is a continuous paced stream, so thirty seconds of silence means
+   the cable is dead and the single insert slot should go back -- short on purpose, so that the
+   uploader's own retry can start a fresh insert rather than being refused by the dead one.
+   AN OVER-AIR TRANSFER PASSES ITS OWN, and must: see insert_begin's `stall_s`. */
 #ifndef IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S
 #define IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S 30u
 #endif
@@ -270,6 +273,16 @@ typedef struct {
     uint32_t id, scratch, size, offset;
     uint64_t crc_want, crc_have;
     uint32_t started_ms, last_ms;
+    /* HOW LONG SILENCE IS ALLOWED TO LAST ON *THIS* INSERT, in ms. Per-insert and not one constant
+       for the store, because the answer depends entirely on WHO IS FEEDING IT and the two feeders
+       differ by an order of magnitude: a console upload is a continuous paced stream, so thirty
+       seconds of nothing means the cable is dead; an over-air transfer is a conversation, so thirty
+       seconds of nothing means one re-ask is in flight and the next frame has not landed yet.
+       MEASURED, 2026-12-11, on the one constant serving both: the relay re-asked at t=25s and the
+       store abandoned the insert at t=30s, giving the retry five seconds to be answered by a holder
+       whose own drain tick jitters 6-9s. The re-ask path could therefore never save a transfer --
+       and every counter read healthy while it failed (asked=2, skipped=0, stale=0, broken=0). */
+    uint32_t stall_ms;
 } iotdata_node_content_insert_t;
 
 typedef struct {
@@ -457,8 +470,16 @@ static inline bool _iotdata_node_content_busy(const iotdata_node_content_t *cons
 }
 
 /* Declare what is coming: where it will land, how many bytes, and what they must hash to. The bytes
-   go to a scratch id and only become `id` once the checksum agrees (see SCRATCH IDS). */
-static inline iotdata_node_content_status_t iotdata_node_content_insert_begin(iotdata_node_content_t *const c, const uint32_t id, const uint32_t size, const uint64_t crc, const uint32_t now_ms) {
+   go to a scratch id and only become `id` once the checksum agrees (see SCRATCH IDS).
+ *
+ * `stall_s` IS HOW LONG THIS FEEDER MAY GO QUIET, and 0 asks for the default -- which is the cable
+ * figure, because a caller that has not thought about it is a caller feeding from a cable. An
+ * over-air requester MUST pass its own, longer, value: see the field's note on the measurement
+ * that followed from the one constant serving both. It is a PARAMETER rather than a setter called
+ * afterwards for one reason: a setter can be forgotten, and the symptom of forgetting it is a
+ * transfer that dies quietly with every counter healthy, which is the hardest failure in this
+ * system to read. */
+static inline iotdata_node_content_status_t iotdata_node_content_insert_begin(iotdata_node_content_t *const c, const uint32_t id, const uint32_t size, const uint64_t crc, const uint32_t stall_s, const uint32_t now_ms) {
     if (c == NULL || c->backend == NULL || c->backend->create == NULL || c->backend->stat == NULL)
         return IOTDATA_NODE_CONTENT_ERR_STATE;
     if (c->rx.active || _iotdata_node_content_busy(c)) /* THE ONE ACTIVE JOB RULE */
@@ -488,6 +509,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_insert_begin(io
         .crc_have = _IOTDATA_CRC64_INIT,
         .started_ms = now_ms,
         .last_ms = now_ms,
+        .stall_ms = ((stall_s != 0u) ? stall_s : (uint32_t)IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S) * 1000u,
     };
     return IOTDATA_NODE_CONTENT_OK;
 }
@@ -565,7 +587,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_insert_why(cons
 
 static inline iotdata_node_content_event_t _iotdata_node_content_tick_insert(iotdata_node_content_t *const c, const uint32_t now_ms, bool *const resolved) {
     *resolved = false;
-    if (!c->rx.failed && !c->rx.ready && (now_ms - c->rx.last_ms) >= (uint32_t)IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S * 1000u) {
+    if (!c->rx.failed && !c->rx.ready && (now_ms - c->rx.last_ms) >= c->rx.stall_ms) {
         c->rx.failed = true;
         c->rx.why = IOTDATA_NODE_CONTENT_ERR_TIMEOUT;
     }

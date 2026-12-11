@@ -67,8 +67,40 @@ esp_err_t hw_uart_start(const uart_port_t port, const gpio_num_t tx, const gpio_
 
     _hw_uart_pins_enable();
 
-    ESP_ERROR_CHECK(uart_driver_install(port, rx_buf_size, tx_buf_size, 0, NULL, 0));
+    /* ESP_INTR_FLAG_IRAM is the OTHER HALF of CONFIG_UART_ISR_IN_IRAM, and neither works alone. It
+       asks for an interrupt that keeps running while the cache is disabled -- which is what a flash
+       write does. Without it a write to flash blinds this UART until it finishes, the 128-byte FIFO
+       overflows, and a frame vanishes with nothing logged: measured as 50% frame loss on a relay
+       whose recorder was writing every frame it heard. */
+    ESP_ERROR_CHECK(uart_driver_install(port, rx_buf_size, tx_buf_size, 0, NULL, ESP_INTR_FLAG_IRAM));
     s_uart_installed[port] = true;
+
+    /*
+     * WHEN THE DRIVER HANDS US WHAT THE FIFO ALREADY HAS -- and the defaults get this wrong for a
+     * device that is paced by something slower than the wire (EXPERIMENT 2026-12-10).
+     *
+     * ESP-IDF moves bytes out of the hardware FIFO into the ring buffer that uart_read_bytes()
+     * reads from on exactly two triggers: the FIFO reaching a FILL THRESHOLD
+     * (UART_FULL_THRESH_DEFAULT = 120 of the 128 bytes the FIFO holds), or the line going IDLE for
+     * an RX TIMEOUT (UART_TOUT_THRESH_DEFAULT = 10 symbol times). Until one of them fires, the
+     * bytes exist, sit in the FIFO, and are INVISIBLE to a reader.
+     *
+     * THE E22 TRIPS BOTH. It streams a received packet to us paced by the AIR rate, not the uart
+     * rate: at 2400bps air that is one byte every ~3.3ms, while a byte at 9600 baud takes ~1.04ms.
+     * So the line is idle ~2.2 symbol times between bytes -- under 10, so the timeout NEVER fires
+     * mid-packet -- and the FIFO therefore has to reach 120 before a reader sees anything at all.
+     * The reader then drains those 120 and waits for byte 121, which needs ANOTHER 120-byte fill:
+     * ~400ms away. Every frame-delimiting-by-silence read in this codebase calls that the end of a
+     * frame, and the remainder is read as a fresh one -- a tail that decodes to a station nobody
+     * owns. Exactly 119 payload bytes plus one RSSI byte. Constant, which is what gave it away:
+     * a timing fault moves, a threshold does not.
+     *
+     * SO BOTH COME DOWN. The threshold so a trickle becomes visible promptly, and the timeout so
+     * the gaps BETWEEN bytes are enough to flush rather than needing ten byte-times of silence.
+     * Neither costs throughput -- they cost interrupts, and only while bytes are actually arriving.
+     */
+    (void)uart_set_rx_full_threshold(port, 4);
+    (void)uart_set_rx_timeout(port, 1);
 
     ESP_GOTO_ON_ERROR(uart_param_config(port,
                                         &(const uart_config_t){

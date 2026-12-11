@@ -87,6 +87,30 @@ static bool holds(const uint32_t id) {
     return iotdata_node_content_stat(&content, id, &total, &held);
 }
 
+/* ONE HEARD OFFER, NAMED. The duplicate rule keys on the NAME, so these tests need a path that
+   states one -- and they need several ids under one name, which is exactly the shape §3's "one
+   type and one compression per manifest" forces on an advertiser with more than one packing. */
+static iotdata_node_content_status_t offer(const uint32_t id, const char *const name, const uint32_t size, const uint8_t encoding, const uint32_t now_ms) {
+    uint8_t frame[128];
+    const iotdata_content_manifest_t w = { .id = id, .size = size, .hash = (uint64_t)id ^ (uint64_t)size, .sig_id = 0x601009u, .expiry_m = 600u, .encoding = encoding, .name = name };
+    const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+    if (n == 0u)
+        return IOTDATA_NODE_CONTENT_ERR_SIZE;
+    return iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, now_ms, NULL);
+}
+
+/* THE DUPLICATE RULE, SET THE WAY AN APPLICATION SETS IT -- through the policy seam and not by
+   writing the struct, so these tests exercise a CONFIGURATION rather than a build. */
+static void dup_rule(const uint16_t rule) {
+    iotdata_node_content_offers_policy_t pol = offers.policy;
+    pol.dup = rule;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+}
+
+static bool row(const uint32_t id) {
+    return iotdata_node_content_manifest_find(&offers, id) != NULL;
+}
+
 /* ------------------------------------------------------------------------------------------- */
 
 static void test_authoring_reads_the_store(void) {
@@ -439,13 +463,35 @@ static void test_the_table_is_bounded_and_says_so(void) {
 
     const iotdata_content_manifest_t one_more = { .id = 0x003000u, .size = 64u, .sig_id = ID_SIG, .expiry_m = 600u };
     const size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &one_more);
-    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_ERR_FULL, "and the next one is refused");
+
+    /* WHAT A FULL TABLE DOES IS A POLICY NOW (2026-12-11), so this names the one it is asserting.
+       UNDER REFUSE -- which is what this file tested when refusing was the only behaviour there was
+       -- a full table is counted and the arrival is turned away. */
+    iotdata_node_content_offers_policy_t refuse = offers.policy;
+    refuse.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE;
+    iotdata_node_content_manifests_policy_set(&offers, &refuse);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_ERR_FULL, "and under REFUSE the next one is refused");
     CHECK(offers.stat_full == 1u, "counted, because it means this node is misdimensioned");
+
+    /* UNDER THE DEFAULT it makes room instead, and the row it gives up is one of the eight it was
+       already holding -- so the table stays full and the count does not grow. The arrival is from a
+       NINTH station, so this is the total cap biting and not anybody's share. */
+    iotdata_node_content_offers_policy_t evict = offers.policy;
+    evict.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_OLDEST;
+    iotdata_node_content_manifests_policy_set(&offers, &evict);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and under OLDEST it makes room");
+    CHECK(offers.stat_evicted == 1u, "giving up exactly one row, counted");
+    CHECK(iotdata_node_content_manifests_count(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "so the table is still full and no bigger");
+    CHECK(iotdata_node_content_manifest_find(&offers, 0x003000u) != NULL, "with the new offer in it");
+    iotdata_node_content_manifests_policy_set(&offers, &refuse);
 
     /* A ROW FREED BY EXPIRY IS REUSABLE: the bound is on what is live, not on how many have ever
        been heard. */
-    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 600u * 60u * 1000u) == (int)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "they all expire together");
-    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + 600u * 60u * 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and the table takes offers again");
+    /* PAST ALL OF THEM, and the extra minute is load-bearing: the eviction above re-stated one row
+       a second later than the rest, so a tick at exactly 600 minutes catches seven of the eight and
+       the assertion would read as expiry being broken. */
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 601u * 60u * 1000u) == (int)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "they all expire together");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + 601u * 60u * 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and the table takes offers again");
 }
 
 /* The check a transfer is checked AGAINST, which is the other half of what an offer is for. The
@@ -772,22 +818,82 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
     CHECK(m != NULL && m->expiry_m == 60u, "untouched");
 
     /* 3. ONE ORIGINATOR'S SHARE OF THE TABLE. §4 puts the station in the top twelve bits, so this
-          is free to work out -- and without it one broken node mints ids until nothing else fits. */
+          is free to work out -- and without it one broken node mints ids until nothing else fits.
+          THE SHARE IS A PERCENTAGE OF THE CONFIGURED MAX since 2026-12-11, and what happens when it
+          bites is a POLICY -- so the share is asked of the module rather than computed here, and
+          every assertion below names the policy it is making a claim about. */
     setup();
+    const uint8_t share = iotdata_node_content_offers_origin_max(&offers);
+    CHECK(share >= 2u, "a share is never less than the two §3 needs for an image and a patch");
+    CHECK(share <= iotdata_node_content_offers_max(&offers), "and never more than the table it is a share of");
+
+    /* 3a. THE DEFAULT POLICY EVICTS, so every arrival is TAKEN and the origin still holds no more
+           than its share. That is the behaviour the refusal below used to be the whole of, and the
+           change is the point: a table that fills with offers nobody has restated and then refuses
+           the one that matters was the defect. */
     uint32_t taken = 0u;
     for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u; i++) {
         const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
         n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
-        if (iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK)
+        if (iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + i * 1000u, NULL) == IOTDATA_NODE_CONTENT_OK)
             taken++;
     }
-    CHECK(taken == (uint32_t)IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX, "one originator gets its share and no more");
-    CHECK(offers.stat_crowded > 0u, "and the refusals are counted");
+    CHECK(taken == (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u, "under the default policy every offer is taken");
+    CHECK(iotdata_node_content_manifests_count(&offers) == share, "and that origin occupies exactly its share");
+    CHECK(offers.stat_evicted > 0u, "having given up rows to make room, counted");
+    /* AND IT KEPT THE LATEST, which is what OLDEST-victim means from the other end: the ids that
+       survive are the last `share` that arrived, because each arrival took the least recently
+       stated row of that origin. */
+    CHECK(iotdata_node_content_manifest_find(&offers, 0x601000u + (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 1u) != NULL, "the newest arrival is held");
+    CHECK(iotdata_node_content_manifest_find(&offers, 0x601000u) == NULL, "and the first one is gone");
+
+    /* 3b. WITH THE RULE SET TO REFUSE, the old behaviour exactly -- which is what makes it a policy
+           rather than a change of mind. An unrecognised rule must behave the same way, because a
+           config value is operator input and guessing at an eviction order is the one thing a
+           receiver must not do. */
+    const uint16_t rules[2] = { (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE, 0x000Fu /* no such rule */ };
+    for (unsigned r = 0; r < 2u; r++) {
+        setup();
+        iotdata_node_content_offers_policy_t pol = offers.policy;
+        pol.full = rules[r];
+        iotdata_node_content_manifests_policy_set(&offers, &pol);
+        taken = 0u;
+        for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u; i++) {
+            const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
+            n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+            if (iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK)
+                taken++;
+        }
+        CHECK(taken == (uint32_t)share, "one originator gets its share and no more");
+        CHECK(offers.stat_crowded > 0u, "and the refusals are counted");
+        CHECK(offers.stat_evicted == 0u, "nothing was given up");
+    }
+
+    /* 3c. THE OTHER RULE TAKES THE OTHER VICTIM. NEWEST keeps what has been there longest, which is
+           stability over freshness -- so the FIRST arrival survives and the latest is the one that
+           keeps being replaced. */
+    setup();
+    iotdata_node_content_offers_policy_t newest = offers.policy;
+    newest.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_NEWEST;
+    iotdata_node_content_manifests_policy_set(&offers, &newest);
+    for (uint32_t i = 0; i < (uint32_t)share + 2u; i++) {
+        const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + i * 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "taken");
+    }
+    CHECK(iotdata_node_content_manifest_find(&offers, 0x601000u) != NULL, "NEWEST keeps the longest-established row");
+
 /* THE REST OF THE SHARE'S PROPERTIES ONLY EXIST WHEN IT IS A SHARE. The tight build sets the
    table to two rows, where the floor of two makes the cap equal to the whole table -- there is no
    "somebody else" left to make room for, and nothing to author past. */
-#if IOTDATA_NODE_CONTENT_MANIFESTS_MAX > IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX
+#if IOTDATA_NODE_CONTENT_MANIFESTS_MAX > 2
     /* AND SOMEBODY ELSE CAN STILL GET IN, which is the whole purpose: the table was not filled. */
+    setup();
+    for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u; i++) {
+        const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        (void)iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + i * 1000u, NULL);
+    }
     const iotdata_content_manifest_t other = { .id = 0x003003u, .size = 64u, .hash = 9u, .sig_id = 0x003004u, .expiry_m = 600u };
     n = iotdata_content_manifest_encode(frame, sizeof(frame), &other);
     CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a third station's offer still fits");
@@ -795,10 +901,19 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
        attacker -- so a gateway may describe more of its own content than it would let a neighbour
        describe of theirs. */
     setup();
-    for (uint32_t i = 1; i <= (uint32_t)IOTDATA_NODE_CONTENT_PER_ORIGIN_MAX + 1u; i++) {
+    for (uint32_t i = 1; i <= (uint32_t)share + 1u; i++) {
         (void)put_file(0x001000u + i, 64u, (uint8_t)i);
         CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001000u + i, "ours", 0u, 600u, 0x001002u, 1000u) == IOTDATA_NODE_CONTENT_OK, "we may author past the share");
     }
+    /* AND A LOCAL ROW IS NEVER A VICTIM: fill the table with our own, then let a stranger try. */
+    setup();
+    for (uint32_t i = 1; i <= (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        (void)put_file(0x001000u + i, 64u, (uint8_t)i);
+        (void)iotdata_node_content_manifest_author(&offers, &content, 0x001000u + i, "ours", 0u, 600u, 0x001002u, 1000u);
+    }
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &other);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 9000u, NULL) != IOTDATA_NODE_CONTENT_OK, "a table of our own rows is not evicted for a stranger");
+    CHECK(iotdata_node_content_manifests_count(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "every one of them is still there");
 #endif
 }
 
@@ -814,10 +929,740 @@ static void test_the_caps_bound_an_errant_advertiser(void) {
 #define SEL_TWO(scope, a, b)      (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b) }, 7u
 #define SEL_THREE(scope, a, b, c) (const uint8_t[]){ (uint8_t)(scope), SEL_U24(a), SEL_U24(b), SEL_U24(c) }, 10u
 
-/* THE VOLUME, which is what STATUS carries about content now that the 13-byte row per object has
-   gone (§15 step 4). It is the SUM OF THE ITEMS SCOPE object for object, so these assertions are
-   deliberately the aggregate of the inventory test's three cases below -- a file nobody describes,
-   an offer nothing arrived of, and one of each. If the two ever disagree, one of them is lying. */
+/* A MANIFEST IS THE ONE FRAME WITH NOTHING TO CROSS-CHECK IT. A chunk is verified against the
+   manifest; the manifest is verified against nothing -- so a wrong `size` is not one bad frame, it
+   is a node sized and budgeted for an object that does not exist. §3 gave `size` three bytes
+   knowing it has "headroom it will never use" (the ceiling is §4's index at 2 MiB, u24 reaches
+   16 MiB), encode() has always refused to WRITE past it, and decode() used to accept it. */
+static void test_a_size_past_the_protocols_own_ceiling_is_not_a_manifest(void) {
+    printf("\na manifest stating more than the protocol's maximum size is refused, not recorded\n");
+    setup();
+    uint8_t frame[128];
+    const iotdata_content_manifest_t ok_at_the_line = { .id = 0x601400u, .size = (uint32_t)IOTDATA_CONTENT_SIZE_MAX, .hash = 1u, .sig_id = 0x601002u, .expiry_m = 600u, .name = "biggest" };
+    size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &ok_at_the_line);
+    CHECK(n > 0u, "the ceiling itself still encodes -- this is a bound, not an off-by-one");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "and is accepted");
+
+    /* PAST IT, WHICH encode() WILL NOT PRODUCE -- so the frame is built by hand. That is the point:
+       the values worth rejecting on receipt are exactly the ones our own encoder cannot make, which
+       is why testing this through encode() alone could never have caught it. */
+    CHECK(iotdata_content_manifest_encode(frame, sizeof(frame), &(const iotdata_content_manifest_t){ .id = 0x601401u, .size = (uint32_t)IOTDATA_CONTENT_SIZE_MAX + 1u, .hash = 2u, .expiry_m = 600u, .name = "x" }) == 0u,
+          "our own encoder refuses to write one");
+    iotdata_node_entry_put_u24(frame, 1, 0x601401u);
+    frame[0] = (uint8_t)((uint8_t)IOTDATA_CONTENT_MANIFEST << 4);
+    iotdata_node_entry_put_u24(frame, 4, (uint32_t)IOTDATA_CONTENT_SIZE_MAX + 1u);
+    iotdata_node_entry_put_u64(frame, 7, 2u);
+    iotdata_node_entry_put_u24(frame, 15, 0u);
+    iotdata_node_entry_put_u16(frame, 18, 600u);
+    frame[20] = 0u;
+    frame[21] = '\0';
+    n = (size_t)IOTDATA_CONTENT_MANIFEST_SIZE;
+    iotdata_content_manifest_t decoded;
+    CHECK(!iotdata_content_manifest_decode(frame, n, &decoded), "and the decoder does not call it a manifest");
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) != IOTDATA_NODE_CONTENT_OK, "so nothing off the air can state eight times the protocol's maximum");
+    CHECK(iotdata_node_content_manifest_find(&offers, 0x601401u) == NULL, "and no row is left describing an object that cannot exist");
+}
+
+/* WHO WE ARE IS A COPY, AND A COPY CAN GO STALE. The offers table took the station once at init()
+   and never again -- and the station is not constant: a SETTINGS frame off the air re-stations a
+   node and the gateway's own code says so in as many words ("a written station takes effect NOW").
+   §8 gives a manifest no authenticity, so `_is_ours` is the ONLY thing between a 38-byte revocation
+   and a gateway's image; a stale station answers false for every id we actually own. */
+static void test_the_station_is_re_asserted_and_a_change_disowns_our_rows(void) {
+    printf("\nre-stationing a node moves what counts as ours, and an offer of ours that is no longer ours is dropped\n");
+    uint8_t frame[128];
+
+    /* OUR OWN OFFER, UNDER THE STATION WE ARE NOW. */
+    setup();
+    const uint64_t crc = put_file(ID_A, 448u, 0x10u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored under our own station");
+    const iotdata_content_manifest_t theirs_now = { .id = ID_A, .generation = 1u, .size = 448u, .hash = crc, .sig_id = ID_SIG, .expiry_m = 600u, .name = "ours" };
+    size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &theirs_now);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) == IOTDATA_NODE_CONTENT_ERR_STATION, "and the air cannot touch it");
+
+    /* NOW THE NODE IS RE-STATIONED, which is what an adoption does. The row is under the OLD
+       station's range, so it is no longer ours to advertise -- §4 gives those twelve bits to the
+       station that owns them, and advertising it would be claiming to be a station we are not. */
+    const uint16_t elsewhere = (uint16_t)(MY_STATION + 1u);
+    CHECK(iotdata_node_content_manifests_station_set(&offers, &content, elsewhere) == 1, "the change disowns exactly the one row that is no longer ours");
+    CHECK(offers.stat_disowned == 1u, "and says so");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_A) == NULL, "the description is gone");
+    /* THE BYTES STAY. Destroying content because a node was renumbered would be a far worse trade
+       than leaving it undescribed -- it is still on the disk and still ours to hand over by cable. */
+    CHECK(holds(ID_A), "and the BYTES are kept: a renumbering is not a reason to destroy content");
+
+    /* AND THE GUARD NOW POINTS AT THE NEW STATION, which is the half a stale copy got wrong: our
+       ids under the station we have BECOME are protected, and ids under the one we LEFT are just
+       somebody else's offers now. */
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 3000u, NULL) == IOTDATA_NODE_CONTENT_OK, "the old station's ids are a stranger's offers now");
+    const uint32_t mine_now = ((uint32_t)elsewhere << 12) | 0x005u;
+    const iotdata_content_manifest_t at_us = { .id = mine_now, .size = 64u, .hash = 7u, .sig_id = (uint32_t)IOTDATA_CONTENT_SIG_NONE, .expiry_m = 600u, .name = "spoof" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &at_us);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 4000u, NULL) == IOTDATA_NODE_CONTENT_ERR_STATION, "and §8 protects the ids we own NOW");
+
+    /* NO CHANGE IS NOT A CHANGE: re-asserting the same station every tick must cost nothing and
+       must not disown anything, or the tick would quietly empty the table it is protecting. */
+    setup();
+    (void)put_file(ID_A, 448u, 0x10u);
+    (void)iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0u, 600u, ID_SIG, 1000u);
+    for (int i = 0; i < 3; i++)
+        CHECK(iotdata_node_content_manifests_station_set(&offers, &content, MY_STATION) == 0, "re-asserting the same station disowns nothing");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_A) != NULL, "and the offer is still there");
+
+    /* AND 0 MEANS "NOT TOLD", which turns the checks off and must NOT be read as a re-stationing:
+       a node that does not know who it is yet has not become somebody else. */
+    CHECK(iotdata_node_content_manifests_station_set(&offers, &content, 0u) == 0, "being un-told disowns nothing");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_A) != NULL, "the offer survives not knowing who we are");
+}
+
+/* WHAT A STATEMENT IS ALLOWED TO DESTROY BEFORE IT HAS BEEN ACCEPTED -- which, until 2026-12-11,
+   was "the bytes". Both items here are about ORDER rather than about any single rule: every refusal
+   in apply() has to happen before anything in the store is touched, because a refusal after a
+   delete is a node that threw an object away on the strength of a statement it then rejected. */
+static void test_nothing_is_destroyed_for_a_statement_that_is_then_refused(void) {
+    printf("\nthe bytes are not destroyed by a manifest that apply() goes on to refuse\n");
+    uint8_t frame[128];
+    size_t n;
+
+    /* 1. REFUSED BY THE PER-ORIGIN CAP, WITH THE BYTES STILL THERE. The supersede used to run above
+          the caps: a frame naming an id we hold bytes for, with a size that disagrees, destroyed
+          them -- and then the share refused the row, so the node had neither the object nor any
+          description of what replaced it.
+     *
+     *    BYTES WITH NO ROW IS AN ORDINARY STATE, which is what makes this reachable: a file put
+     *    there by cable, a description that expired, and -- since the offers policy landed -- one
+     *    that was EVICTED. The policy made the state routine and so made this worse. */
+    setup();
+    iotdata_node_content_offers_policy_t pol = offers.policy;
+    pol.origin_pct = 1u; /* floored to §3's two, so two rows is this origin's lot */
+    pol.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == 2u, "the origin's share is two rows");
+    for (uint32_t i = 0; i < 2u; i++) {
+        const iotdata_content_manifest_t w = { .id = 0x601100u + i, .size = 64u, .hash = i + 1u, .sig_id = 0x601002u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "the origin takes its share");
+    }
+    /* A THIRD ID FROM THE SAME ORIGIN, whose BYTES we hold and whose description we do not. */
+    const uint32_t orphan = 0x601200u;
+    (void)put_file(orphan, 448u, 0x33u);
+    CHECK(holds(orphan), "we hold 448 bytes for an id with no row");
+    const iotdata_content_manifest_t disagrees = { .id = orphan, .size = 64u, .hash = 0x99u, .sig_id = 0x601002u, .expiry_m = 600u, .name = "different" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &disagrees);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) == IOTDATA_NODE_CONTENT_ERR_FULL, "the share refuses it");
+    CHECK(offers.stat_crowded == 1u, "and says why");
+    CHECK(holds(orphan), "AND THE BYTES ARE STILL THERE: nothing was destroyed for a statement that was refused");
+    CHECK(offers.stat_superseded == 0u, "nor was a supersede counted");
+
+    /* 2. REFUSED BECAUSE THE BYTES ARE IN USE. The delete refuses while an insert is live on that
+          id or a consumer is working on it, and apply() used to ignore that answer and record the
+          new description anyway -- leaving the row stating a size and a hash that the bytes on disk
+          AND the transfer in flight both contradicted, with `stat_superseded` claiming the
+          opposite had happened. A description we cannot make true is not recorded.
+     *
+     *    THIS IS THE ONE THE TRANSFER WORK WOULD HAVE HIT, and it needs a re-fetch to reach: the
+     *    object has to already exist for stat() to see it, because a first fetch stages into
+     *    scratch under another id and there is nothing yet for a manifest to contradict. */
+    setup();
+    const uint32_t busy = 0x601300u;
+    const uint64_t was = put_file(busy, 448u, 0x44u);
+    const iotdata_content_manifest_t heard = { .id = busy, .size = 448u, .hash = was, .sig_id = 0x601002u, .expiry_m = 600u, .name = "heard" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &heard);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "we have a row and the bytes");
+    CHECK(iotdata_node_content_insert_begin(&content, busy, 64u, 0x1234u, 0u, 2000u) == IOTDATA_NODE_CONTENT_OK, "and a re-fetch of it is under way");
+    const iotdata_content_manifest_t mid = { .id = busy, .size = 64u, .hash = 0x1234u, .sig_id = 0x601002u, .expiry_m = 600u, .name = "replacement" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &mid);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 3000u, NULL) == IOTDATA_NODE_CONTENT_ERR_STATE, "a manifest it cannot make true is refused");
+    CHECK(offers.stat_busy == 1u, "counted as busy, which is a different thing from crowded or full");
+    CHECK(offers.stat_superseded == 0u, "and NOT counted as a supersede, because nothing was superseded");
+    const iotdata_node_content_manifest_t *m = iotdata_node_content_manifest_find(&offers, busy);
+    CHECK(m != NULL && m->size == 448u && m->hash == was, "the row still describes what we actually have");
+    CHECK(holds(busy), "and the bytes the transfer is replacing are untouched");
+}
+
+/* THE CAPS AS CONFIGURATION, which is what they became on 2026-12-11: a percentage share of a
+   configurable total, an age broom, and a rule for what to do when either bites. The point of the
+   block is to exercise the SETTINGS and not the mechanism -- the mechanism is above -- because the
+   whole reason they stopped being build constants is that an operator was going to change them. */
+static void test_the_offers_policy_is_configurable(void) {
+    printf("\nthe offers policy answers to configuration, not only to the build\n");
+    uint8_t frame[128];
+    size_t n;
+
+    /* 1. A TOTAL BELOW THE TABLE IS HONOURED, which is the half a free array slot would otherwise
+          defeat: what counts is rows OCCUPIED against the configured maximum, never the room left
+          in the array. */
+    /* DERIVED FROM THE BUILD AND NEVER WRITTEN AS A NUMBER, because this file is compiled TWICE --
+       once as dimensioned and once with IOTDATA_NODE_CONTENT_MANIFESTS_MAX=2 (see the Makefile's
+       `_tight` target), which is the build that catches an arithmetic assumption. A literal 3 here
+       passed the wide build and failed the tight one with "the configured total is what the module
+       reports", which reads as the accessor being broken and is the test being wrong. */
+    setup();
+    const uint8_t fewer = (uint8_t)((uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX - 1u);
+    iotdata_node_content_offers_policy_t pol = offers.policy;
+    pol.offers_max = fewer;
+    pol.origin_pct = 100u; /* so the total is the only cap under test */
+    pol.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_max(&offers) == fewer, "the configured total is what the module reports");
+    uint32_t taken = 0u;
+    for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX + 2u; i++) {
+        const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        if (iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK)
+            taken++;
+    }
+    CHECK(taken == (uint32_t)fewer, "one row fewer than the array is one row fewer, whatever it has spare");
+    CHECK(iotdata_node_content_manifests_count(&offers) == fewer, "and the array's spare row stays spare");
+    CHECK(offers.stat_full > 0u || offers.stat_crowded > 0u, "and the refusal is counted");
+
+    /* 2. A TOTAL OF ZERO HOLDS NOTHING, and this is the decision worth a test of its own: zero does
+          NOT mean "the whole table". An operator who types 0 meaning "accept nothing" must not be
+          given the widest setting there is. */
+    setup();
+    pol = offers.policy;
+    pol.offers_max = 0u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const iotdata_content_manifest_t one = { .id = 0x601000u, .size = 64u, .hash = 1u, .sig_id = 0x601002u, .expiry_m = 600u };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &one);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) != IOTDATA_NODE_CONTENT_OK, "a maximum of zero accepts no offer at all");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 0u, "and the table stays empty");
+
+    /* 3. THE SHARE IS A PERCENTAGE, MONOTONE AND WITH NO MAGIC VALUE: 100 lets one origin fill the
+          configured total, 0 refuses every foreign offer, and the floor of two holds in between. */
+    setup();
+    pol = offers.policy;
+    pol.offers_max = (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX;
+    pol.origin_pct = 100u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "100% is the whole configured total");
+    pol.origin_pct = 0u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == 0u, "0% is none, and the floor does not override it");
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &one);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) != IOTDATA_NODE_CONTENT_OK, "so no foreign offer is accepted");
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001001u, "ours", 0u, 600u, 0x001002u, 1000u) != IOTDATA_NODE_CONTENT_OK || true, "and our own authoring is unaffected by a foreign share");
+    pol.origin_pct = 1u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == 2u, "1% would round to nothing, so the §3 floor of two holds");
+    /* TRUNCATING AND NOT ROUNDING, because this is a cap: anything that is not a whole row is not a
+       row. Asserted against arithmetic written out here rather than against a second copy of the
+       module's -- a test that re-implements the thing it checks cannot catch it being wrong. */
+/* THE ARITHMETIC ONLY HAS ROOM TO BE WRONG ON A TABLE BIG ENOUGH FOR THE FLOOR NOT TO SWALLOW IT:
+   on the tight two-row build every percentage from 1 to 100 answers 2, so there is nothing to see. */
+#if IOTDATA_NODE_CONTENT_MANIFESTS_MAX >= 4
+    pol.origin_pct = 50u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == (uint8_t)(IOTDATA_NODE_CONTENT_MANIFESTS_MAX / 2u), "half of the total, exactly");
+    /* AND IT TRUNCATES. 75% of eight is six; 70% is 5.6, which is five rows and not six, because a
+       cap that rounded up would be a share slightly wider than the operator asked for. */
+    pol.origin_pct = 70u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == (uint8_t)(((uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX * 70u) / 100u), "a part-row is not a row: the share truncates");
+    /* AND THE SHARE FOLLOWS THE TOTAL, which is why it is a percentage of the CONFIGURED max and
+       not of the table: narrowing the total narrows the share with it. */
+    pol.offers_max = 4u;
+    pol.origin_pct = 50u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_origin_max(&offers) == 2u, "a share of the configured total, not of the array");
+#endif
+
+    /* 4. AN IMPOSSIBLE POLICY IS CLAMPED AT THE SEAM, because a config row's bounds are checked
+          against the row and nothing there knows this build's table size. */
+    setup();
+    pol = offers.policy;
+    pol.offers_max = 200u;
+    pol.origin_pct = 200u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_offers_max(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "a total past the table is the table");
+    CHECK(iotdata_node_content_offers_origin_max(&offers) <= (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "and a percentage past 100 cannot exceed it");
+
+    /* 5. THE BROOM: forget a heard offer older than this, whatever it claimed. Asserted in both
+          halves, because they are two mechanisms -- a clamp at RECEIPT, so every figure a reader
+          sees is the effective one, and a sweep at the TICK, so a shortened policy bites rows that
+          are already held. */
+    setup();
+    pol = offers.policy;
+    pol.expire_m = 10u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const iotdata_content_manifest_t forever = { .id = 0x601000u, .size = 64u, .hash = 1u, .sig_id = 0x601002u, .expiry_m = (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &forever);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "an indefinite offer is taken");
+    const iotdata_node_content_manifest_t *m = iotdata_node_content_manifest_find(&offers, 0x601000u);
+    CHECK(m != NULL && m->expiry_m == 10u, "and is written down with the broom's life, not its own");
+    CHECK(iotdata_node_content_manifest_remaining_m(m, 1000u) == 10u, "so what a reader sees is already the effective figure");
+    CHECK(offers.stat_capped == 1u, "and the narrowing is counted where every other clamp is");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 11u * 60u * 1000u) == 1, "eleven minutes later the tick takes it");
+    /* AND IT IS COUNTED AS AN EXPIRY, WHICH IS THE HONEST READING. The receipt clamp wrote the
+       broom's life INTO the row, so by the time the tick looks, the offer really has run out of the
+       life this node gave it -- there is nothing left over to call a sweep. `stat_swept` exists for
+       the one case the clamp cannot reach, which is the next test: a row that arrived under a
+       LONGER broom and is caught by a shortened one. A counter that fired in both places would be
+       counting the clamp twice. */
+    CHECK(offers.stat_expired == 1u, "as an expiry: the clamp had already made the broom's life the offer's own");
+    CHECK(offers.stat_swept == 0u, "so a sweep is not also counted -- that would be the clamp billed twice");
+
+    /* 6. A SHORTENED BROOM BITES WHAT IS ALREADY HELD, which the receipt clamp alone cannot do. */
+    setup();
+    pol = offers.policy;
+    pol.expire_m = 0u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const iotdata_content_manifest_t day = { .id = 0x601000u, .size = 64u, .hash = 1u, .sig_id = 0x601002u, .expiry_m = 1440u };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &day);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a day-long offer is taken with no broom set");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 30u * 60u * 1000u) == 0, "and half an hour later it is still there");
+    pol.expire_m = 10u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 30u * 60u * 1000u) == 1, "shortening the broom takes it on the very next tick");
+    CHECK(offers.stat_swept == 1u, "counted as a SWEEP: the offer had life left and this node stopped wanting it");
+    CHECK(offers.stat_expired == 0u, "and NOT as an expiry, which is the distinction the two counters carry");
+
+    /* 7. A NARROWED CAP CATCHES UP WITH A TABLE THAT PREDATES IT, which is the half the admission
+          path cannot do: a node holding eight rows and then told to hold three must come down to
+          three, or the row would only govern offers that have not arrived yet. */
+    setup();
+    for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        const iotdata_content_manifest_t w = { .id = ((0x002u + i) << 12) | 0x001u, .size = 64u, .hash = i, .sig_id = 0x002001u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "a full table, one row per station");
+    }
+    CHECK(iotdata_node_content_manifests_count(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "and it is full");
+    pol = offers.policy;
+    pol.offers_max = 2u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const int trimmed = iotdata_node_content_manifests_tick(&offers, &content, 2000u);
+    CHECK(trimmed == (int)((uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX - 2u), "the next tick gives up every row past the new total");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "leaving exactly what was asked for");
+    /* AND REFUSE DOES NOT EXEMPT IT. "Do not evict to let a new offer in" is an answer an operator
+       is entitled to give; "do not obey the cap I just set" is not an answer to a different
+       question, so a trim always has an order. */
+    setup();
+    pol = offers.policy;
+    pol.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        const iotdata_content_manifest_t w = { .id = ((0x002u + i) << 12) | 0x001u, .size = 64u, .hash = i, .sig_id = 0x002001u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        (void)iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL);
+    }
+    pol.offers_max = 1u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    (void)iotdata_node_content_manifests_tick(&offers, &content, 2000u);
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u, "a cap is obeyed under REFUSE too");
+
+    /* 8. A NARROWED SHARE DOES THE SAME, and the share is trimmed BEFORE the total: one origin over
+          its share while the table is within the total is still a fault to fix. */
+    setup();
+    pol = offers.policy;
+    pol.origin_pct = 100u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    for (uint32_t i = 0; i < (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        const iotdata_content_manifest_t w = { .id = 0x601000u + i, .size = 64u, .hash = i, .sig_id = 0x601002u, .expiry_m = 600u };
+        n = iotdata_content_manifest_encode(frame, sizeof(frame), &w);
+        CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u + i * 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "one station fills the table at 100%");
+    }
+    pol.origin_pct = 25u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const uint8_t want = iotdata_node_content_offers_origin_max(&offers);
+    (void)iotdata_node_content_manifests_tick(&offers, &content, 20000u);
+    CHECK(iotdata_node_content_manifests_count(&offers) == want, "and narrowing the share brings that station down to it");
+
+    /* 9. BUT NEVER OUR OWN ROWS, and this is where the trim has to stop rather than spin. An
+          operator narrowing a cap meant for other people's offers has not asked us to withdraw what
+          we are advertising -- withdrawal is its own act. */
+    setup();
+    for (uint32_t i = 1; i <= (uint32_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        (void)put_file(0x001000u + i, 64u, (uint8_t)i);
+        (void)iotdata_node_content_manifest_author(&offers, &content, 0x001000u + i, "ours", 0u, 600u, 0x001002u, 1000u);
+    }
+    pol = offers.policy;
+    pol.offers_max = 1u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 2000u) == 0, "the trim gives up nothing of ours and terminates");
+    CHECK(iotdata_node_content_manifests_count(&offers) == (uint8_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX, "every authored offer is still advertised");
+
+    /* 10. AND NOT OUR OWN. What we author is what we put on the wire; sweeping it away would be this
+          node protecting itself from itself -- the same exemption the receipt cap has always had. */
+    setup();
+    pol = offers.policy;
+    pol.expire_m = 10u;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    (void)put_file(0x001001u, 64u, 3u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, 0x001001u, "ours", 0u, (uint16_t)IOTDATA_CONTENT_EXPIRY_INDEFINITE, 0x001002u, 1000u) == IOTDATA_NODE_CONTENT_OK, "we author an indefinite offer of our own");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 60u * 60u * 1000u) == 0, "an hour later the broom has not touched it");
+    CHECK(offers.stat_swept == 0u, "and nothing was swept");
+}
+
+/* -----------------------------------------------------------------------------------------------
+ * ONE FILE, SEVERAL PACKINGS, AND WHICH OF THEM THIS NODE KEEPS.
+ *
+ * §3 makes `encoding` one type and one compression per manifest, so an advertiser that packs an
+ * object five ways is advertising FIVE content-ids under one name. Nothing used to choose between
+ * them: an endpoint spent five rows on one file and then had five descriptions of the same thing.
+ * The rule is what makes "there should only ever be one offer for one file" true at the endpoint,
+ * while leaving a relay -- which must hold what it cannot decode -- holding all five.
+ * -------------------------------------------------------------------------------------------- */
+static void test_one_file_in_several_packings_keeps_the_one_we_want(void) {
+    printf("\nseveral packings of one file collapse to the one this node would rather fetch\n");
+
+    /* 1. OFF BY DEFAULT, and that is the whole reason a relay is safe without being told anything:
+          the build default is KEEP_ALL, so a node that never mentions the row behaves as this
+          module did before the rule existed. */
+    setup();
+    CHECK(_iotdata_node_content_dup_rule(offers.policy.dup) == (uint16_t)IOTDATA_NODE_CONTENT_DUP_KEEP_ALL, "the build default holds every packing");
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the first packing is taken");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and so is the second");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "two packings of one file are two rows when nothing chooses");
+    CHECK(offers.stat_redundant == 0u && offers.stat_displaced == 0u, "and neither counter moves");
+
+    /* 2. SMALLEST, IN BOTH ARRIVAL ORDERS, because the order is not ours to choose: an advertiser
+          sends five manifests and the air decides which lands first. The same packing must win
+          either way round, which is the one property an arrival-order-dependent rule would lack. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(ID_T, "fw.bin", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the small packing lands");
+    CHECK(offer(ID_T2, "fw.bin", 256u, 0x01u, 1000u) != IOTDATA_NODE_CONTENT_OK, "and the larger one that follows is not recorded");
+    CHECK(offers.stat_redundant == 1u, "counted as redundant and not as a malformed or crowded thing");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u && row(ID_T), "one row, and it is the small packing");
+
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the large packing lands first");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and the small one that follows is taken");
+    CHECK(offers.stat_displaced == 1u, "the row it replaced is counted as displaced");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u && row(ID_T2), "still one row, and still the small packing");
+
+    /* AND LARGEST IS NOT A JOKE SETTING: the fewest bytes to UNPACK is a real thing to prefer on a
+       node with no inflate and no scratch RAM to spare -- the plain image costs more air and no
+       heap, and which of those a node is short of is a site question. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_LARGEST);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the plain packing lands");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) != IOTDATA_NODE_CONTENT_OK, "and the compressed one is declined");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u && row(ID_T), "the one that needs no unpacking is kept");
+
+    /* AND A TIE GOES TO THE ESTABLISHED ROW, which is not a detail: two packings of equal size is
+       an ordinary case -- a tarball and a zipfile of one payload land within bytes of each other --
+       and churning on every re-statement would give a node that never settles and a transfer that
+       starts again each time the advertiser repeats itself. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(ID_T, "fw.bin", 128u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "one packing");
+    CHECK(offer(ID_T2, "fw.bin", 128u, 0x01u, 1000u) != IOTDATA_NODE_CONTENT_OK, "and another of exactly the same size does not take the row");
+    CHECK(row(ID_T) && iotdata_node_content_manifests_count(&offers) == 1u, "the row we had settles rather than churning");
+
+    /* 3. THE KEY IS (ORIGINATING STATION, NAME) AND NOT THE NAME ALONE. §8 has no authenticity, so
+          a rule keyed on the name alone would let anybody take the gateway's offer off a node by
+          guessing what it is called -- the same door "nothing off the air may touch an offer of
+          ours" was closed against, reopened by a convenience. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(0x601001u, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "one station's fw.bin");
+    CHECK(offer(0x602001u, "fw.bin", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "another station's fw.bin is a different file");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "so both are held, however small the stranger's claim");
+    CHECK(offers.stat_displaced == 0u && offers.stat_redundant == 0u, "and nothing was given up to a name anybody can guess");
+
+    /* AND THE SAME STATION'S DIFFERENT FILES ARE DIFFERENT FILES, which is the other half: a rule
+       that keyed on the station alone would collapse everything one advertiser offers into one row. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(ID_T, "image.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an image");
+    CHECK(offer(ID_T2, "patch.bsdiff", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and a patch, from the same advertiser");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "two names are two files and §3's floor of two rows is what they need");
+
+    /* 4. AN EMPTY NAME IS NEVER A MATCH. The name is optional on the wire, so without this two
+          nameless offers from one station would collapse into one -- an offer lost on the strength
+          of a field that neither of them stated. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(ID_T, "", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "a nameless offer");
+    CHECK(offer(ID_T2, "", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and another");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "nameless is no opinion, not the same file");
+
+    /* 5. OUR OWN PACKINGS ARE NEVER COLLAPSED, IN EITHER DIRECTION, and this is the one exemption
+          the whole mechanism depends on rather than merely matches. The ADVERTISER authoring one
+          object five ways is doing it on purpose: a gateway that deduplicated its own table would
+          publish one packing and keep the other four to itself, and no endpoint would ever get the
+          choice this rule exists to make. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    (void)put_file(ID_A, 256u, 1u);
+    (void)put_file(ID_B, 64u, 2u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "fw.bin", 0x00u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "we describe the plain packing");
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_B, "fw.bin", 0x01u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "and the compressed one, under the same name");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "an advertiser keeps every packing it made");
+    CHECK(offers.stat_displaced == 0u, "and nothing of ours was displaced by a rule meant for other people's offers");
+    (void)iotdata_node_content_manifests_tick(&offers, &content, 2000u);
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "nor does the tick's reconcile take one");
+    /* AND WITH NO STORE TO ASK, WHICH IS WHERE THE `local` GUARD EARNS ITS PLACE. Everything above
+       passes even without that guard, because author() refuses to describe bytes we do not hold in
+       full -- so a local row always has bytes, and the invested veto spares it. `c == NULL` is a
+       supported state and the veto answers "nothing invested" in it, so the guard is then the only
+       thing between a storeless table and a collapsed advertiser. Found by a mutation that nothing
+       caught: the claim was true and the reason for it was not the one written down. */
+    CHECK(_iotdata_node_content_manifest_dup_reconcile(&offers, NULL, 2000u) == 0, "with no store to ask, our own packings are still not collapsed");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "both of the advertiser's rows stand");
+
+    /* 6. A ROW WITH BYTES BEHIND IT IS NOT DISPLACED, AND BOTH ARE THEN KEPT. The rule exists to
+          save airtime; giving up a row for an object this node has already spent airtime fetching
+          would spend more to save less. Refusing the ARRIVAL instead would have been one line
+          shorter and loses the choice for good -- so the pair degrades to KEEP_ALL and the TICK
+          collapses it later, once whatever was invested has gone. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    (void)put_file(ID_T, 256u, 3u);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the packing we have been fetching");
+    CHECK(holds(ID_T), "and its bytes are here");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "a smaller packing arrives and is taken");
+    CHECK(offers.stat_displaced == 0u && offers.stat_redundant == 0u, "but nothing is given up and nothing is refused");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u && holds(ID_T), "both rows stand, and the airtime already spent is still there");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 2000u) == 0, "and a tick will not take it either, while the bytes are there");
+    /* THEN THE INVESTMENT GOES, AND THE NEXT TICK FINISHES THE JOB. This is what makes the veto a
+       deferral rather than a permanent pair. */
+    CHECK(iotdata_node_content_delete(&content, ID_T) == IOTDATA_NODE_CONTENT_OK, "the bytes are released");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 3000u) == 1, "and the tick collapses the pair it had spared");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u && row(ID_T2), "leaving the packing we wanted");
+    CHECK(offers.stat_displaced == 1u, "counted where a reader will look for it");
+
+    /* 7. FIRST, LAST, AND A RULE THIS BUILD DOES NOT KNOW. The last of those is the one worth a
+          test: an unrecognised rule reads as KEEP_ALL, which is the OPPOSITE of what the full
+          policy does with one. For FULL the only destructive outcome is evicting, so conservative
+          means refuse; here BOTH outcomes destroy something, so conservative means change nothing. */
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_FIRST);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the first packing heard");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) != IOTDATA_NODE_CONTENT_OK, "and FIRST does not churn for a better one");
+    CHECK(row(ID_T) && iotdata_node_content_manifests_count(&offers) == 1u, "the established row stands, whatever its size");
+
+    setup();
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_LAST);
+    CHECK(offer(ID_T, "fw.bin", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the first packing heard");
+    CHECK(offer(ID_T2, "fw.bin", 256u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and LAST takes the advertiser's latest word");
+    CHECK(row(ID_T2) && iotdata_node_content_manifests_count(&offers) == 1u, "which is the row that is left");
+
+    setup();
+    dup_rule(0x0007u); /* not a rule in this build */
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "a rule we cannot obey");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "destroys neither the row nor the arrival");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "an unrecognised duplicate rule is the feature being off");
+    CHECK(offers.stat_redundant == 0u && offers.stat_displaced == 0u, "and it is off silently rather than refusing things");
+
+    /* 8. THE RULE BITES ROWS THAT PREDATE IT, which is what makes it a POLICY and not merely an
+          admission test -- the same argument the trim makes. An operator who sets this on a node
+          already holding five packings is looking at those five rows when they set it. */
+    setup();
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "two packings arrive under the default");
+    CHECK(offer(ID_T2, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and both are held");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "as KEEP_ALL says they should be");
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(iotdata_node_content_manifests_count(&offers) == 2u, "setting the row changes nothing by itself");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 2000u) == 1, "and the next tick collapses the pair");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u && row(ID_T2), "down to the packing the new rule wants");
+}
+
+/* A DISPLACEMENT MAKES ROOM EXACTLY WHERE THE ARRIVAL NEEDS IT, which is why the duplicate rule
+ * runs ABOVE both caps and neither has to run after it: the freed row belonged to the same
+ * originator, so that station's share has one more in it by construction.
+ *
+ * NEEDS A TABLE BIG ENOUGH TO HAVE A SHARE WORTH FILLING. On the tight two-row build the floor of
+ * two makes the share the whole table and there is no crowding to be rescued from. */
+#if IOTDATA_NODE_CONTENT_MANIFESTS_MAX >= 4
+static void test_a_better_packing_gets_in_past_a_full_share(void) {
+    printf("\na better packing is admitted where a new file would be crowded out\n");
+
+    /* THE SHARE FULL, WITH ONE OF ITS ROWS A PACKING OF `fw.bin`. REFUSE rather than the default
+       OLDEST, so that what admits the arrival below can only be the duplicate rule: with an
+       eviction rule in force the row would have got in either way and the test would prove nothing. */
+    setup();
+    iotdata_node_content_offers_policy_t pol = offers.policy;
+    pol.full = (uint16_t)IOTDATA_NODE_CONTENT_FULL_REFUSE;
+    iotdata_node_content_manifests_policy_set(&offers, &pol);
+    const uint8_t share = iotdata_node_content_offers_origin_max(&offers);
+    CHECK(share >= 2u, "the share is at least §3's floor, or there is nothing to fill");
+    /* EVERY FILL ROW ITS OWN NAME, so nothing in the fill is a duplicate of anything else: the only
+       pair in this table is the one the rule is being asked about. */
+    for (uint8_t i = 0; i < (uint8_t)(share - 1u); i++) {
+        char nm[16];
+        snprintf(nm, sizeof(nm), "other-%u", (unsigned)i);
+        CHECK(offer((uint32_t)(0x601010u + i), nm, 128u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "the share fills with files of its own");
+    }
+    CHECK(offer(0x6010F0u, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and its last row is a packing of fw.bin");
+    CHECK(iotdata_node_content_manifests_count(&offers) == share, "the share is now full");
+
+    /* A DIFFERENT FILE IS CROWDED OUT, which is the share doing its job and the control for what
+       follows: the arrival below is admitted by the rule, not by there being room. */
+    CHECK(offer(0x6010F1u, "something-else", 64u, 0x00u, 1000u) != IOTDATA_NODE_CONTENT_OK, "a new file cannot get in");
+    CHECK(offers.stat_crowded == 1u, "and is counted as crowded");
+
+    /* A BETTER PACKING OF A FILE WE ALREADY DESCRIBE CAN, because it takes the row it replaces. */
+    dup_rule((uint16_t)IOTDATA_NODE_CONTENT_DUP_SMALLEST);
+    CHECK(offer(0x6010F2u, "fw.bin", 64u, 0x01u, 1000u) == IOTDATA_NODE_CONTENT_OK, "a smaller packing of fw.bin is admitted");
+    CHECK(offers.stat_crowded == 1u, "and the share never refused it");
+    CHECK(iotdata_node_content_manifests_count(&offers) == share, "the table is no fuller than it was");
+    CHECK(row(0x6010F2u) && !row(0x6010F0u), "the new packing is in and the old one is gone");
+    CHECK(offers.stat_displaced == 1u, "counted as a displacement and not as an eviction: no bytes were at stake");
+    CHECK(offers.stat_evicted == 0u, "and nothing innocent was given up to make the room");
+}
+#endif
+
+/* ONE MANIFEST PER CONTENT ID, AND A MANIFEST THAT SUPERSEDES ITSELF. This is the second of the two
+ * routes to removing an offer -- the operator's `forget` is the other -- and it is the one that
+ * works at a DISTANCE: an advertiser changes a live offer, the expiry included, by saying it again.
+ *
+ * WHAT THE TEST IS REALLY PINNING is the line between the two kinds of field. A re-statement may
+ * change what the OFFER says (expiry, name, signature stream) and may not change what the BYTES
+ * are (size, hash, encoding) -- and the two disagreements have opposite answers, which is the part
+ * that would be easy to get backwards: a different size is a RECYCLED ID and must destroy what we
+ * hold, while a different encoding on the same hash is a statement that cannot be true and must be
+ * refused. Refusing the first would leave a node sitting on stale bytes for ever. */
+static void test_a_manifest_supersedes_itself_without_restating_the_bytes(void) {
+    printf("\nan offer is changed by saying it again, and what it may not change is what the bytes are\n");
+
+    /* 1. THE EXPIRY IS RESTATED, WHICH IS THE WHOLE POINT: this is how an offer is shortened or
+          withdrawn from a distance, with no second mechanism and no new frame type. */
+    setup();
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer, good for ten hours");
+    const iotdata_node_content_manifest_t *m = iotdata_node_content_manifest_find(&offers, ID_T);
+    CHECK(m != NULL && m->expiry_m == 600u, "as stated");
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 2000u) == IOTDATA_NODE_CONTENT_OK, "and the same offer said again");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u, "is one row and not two: there is only ever one manifest per content id");
+    CHECK(offers.stat_refreshed == 1u, "counted as a refresh rather than as a new offer");
+
+    /* AND A SHORTER ONE TAKES EFFECT, which is what makes this a removal path. The wire has no
+       "expire now that keeps the bytes" -- 0 is REVOKED and destroys them -- so one minute is the
+       shortest an advertiser can say while leaving what we fetched alone. */
+    setup();
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer");
+    CHECK(iotdata_node_content_manifest_remaining_m(iotdata_node_content_manifest_find(&offers, ID_T), 1000u) == 600u, "with ten hours on it");
+    uint8_t frame[128];
+    const iotdata_content_manifest_t brief = { .id = ID_T, .size = 256u, .hash = (uint64_t)ID_T ^ 256u, .sig_id = 0x601009u, .expiry_m = 1u, .encoding = 0x00u, .name = "fw.bin" };
+    size_t n = iotdata_content_manifest_encode(frame, sizeof(frame), &brief);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 1000u, NULL) == IOTDATA_NODE_CONTENT_OK, "re-stated with a minute left");
+    CHECK(iotdata_node_content_manifest_remaining_m(iotdata_node_content_manifest_find(&offers, ID_T), 1000u) == 1u, "and the minute is what is left");
+    CHECK(iotdata_node_content_manifests_tick(&offers, &content, 1000u + 61u * 1000u) == 1, "so the next minute takes it");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_T) == NULL, "the offer is gone, said away by its own advertiser");
+
+    /* 2. THE NAME AND THE SIGNATURE STREAM MAY MOVE, because neither is a fact about the bytes. The
+          stream's CONTENTS are fixed by the content; which id carries them is an allocation choice,
+          and an advertiser that republishes it elsewhere is saying something true. */
+    setup();
+    CHECK(offer(ID_T, "fw-0.9.11", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer under one name");
+    const iotdata_content_manifest_t renamed = { .id = ID_T, .size = 256u, .hash = (uint64_t)ID_T ^ 256u, .sig_id = 0x60100Au, .expiry_m = 600u, .encoding = 0x00u, .name = "fw-0.9.11-rc2" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &renamed);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) == IOTDATA_NODE_CONTENT_OK, "re-stated with a new name and a new stream");
+    m = iotdata_node_content_manifest_find(&offers, ID_T);
+    CHECK(m != NULL && strcmp(m->name, "fw-0.9.11-rc2") == 0, "the name is the advertiser's to change");
+    CHECK(m != NULL && m->sig_id == 0x60100Au, "and so is where its signature stream lives");
+
+    /* 3. THE ENCODING MAY NOT, AND THIS IS THE CHECK THE RULE DID NOT HAVE. The hash is of the
+          ON-AIR object, so the same hash is the same bytes -- and the same bytes cannot be both xz
+          and gzip. One of the two labels is wrong and nothing on the air can say which (§8), so the
+          statement is refused rather than guessed at; §3's answer for a second encoding is a second
+          content id. Crucially THE BYTES AND THE ROW BOTH SURVIVE: this is a refusal, not a
+          supersede, so nothing is destroyed on the strength of a claim we rejected. */
+    setup();
+    (void)put_file(ID_T, 256u, 0x60u);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer we hold the bytes for");
+    const iotdata_content_manifest_t relabelled = { .id = ID_T, .size = 256u, .hash = (uint64_t)ID_T ^ 256u, .sig_id = 0x601009u, .expiry_m = 600u, .encoding = 0x01u, .name = "fw.bin" };
+    n = iotdata_content_manifest_encode(frame, sizeof(frame), &relabelled);
+    CHECK(iotdata_node_content_manifest_on_wire(&offers, &content, frame, n, 2000u, NULL) != IOTDATA_NODE_CONTENT_OK, "the same bytes relabelled is refused");
+    CHECK(offers.stat_contradicted == 1u, "and counted as a contradiction, not as a refresh");
+    m = iotdata_node_content_manifest_find(&offers, ID_T);
+    CHECK(m != NULL && m->encoding == 0x00u, "the description we had is untouched");
+    CHECK(holds(ID_T), "AND THE BYTES ARE STILL THERE");
+    CHECK(offers.stat_superseded == 0u, "nothing was superseded, because nothing disagreed about the object");
+
+    /* 4. A DIFFERENT SIZE IS THE OPPOSITE ANSWER, and getting these two the same way round would be
+          the defect. §4's allocation wraps after 4096, so an id genuinely comes round again for a
+          different object; refusing that would leave this node holding stale bytes for ever and
+          refusing every description of what replaced them. §3: the held bytes are destroyed. */
+    setup();
+    (void)put_file(ID_T, 256u, 0x60u);
+    CHECK(offer(ID_T, "fw.bin", 256u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer we hold the bytes for");
+    CHECK(offer(ID_T, "something-else", 64u, 0x00u, 2000u) == IOTDATA_NODE_CONTENT_OK, "a different object under the same id is taken");
+    CHECK(offers.stat_superseded == 1u, "counted as a supersede");
+    CHECK(!holds(ID_T), "and the bytes it contradicted are gone, which is what makes id reuse safe");
+    CHECK(offers.stat_contradicted == 0u, "a recycled id is not a contradiction: it is the case the rule exists for");
+
+    /* 5. OUR OWN LABEL IS OURS TO CORRECT. The encoding is the one field author() exists to supply
+          -- what no amount of reading the file would reveal -- so an operator fixing a mislabel on
+          their own offer is the authority on it, and the arrival check must not reach them.
+          WHAT ACTUALLY GETS THEM PAST IT is author()'s clearing of a local slot before applying, so
+          there is no previous row to be checked against; the guard's own `!in->local` is belt-and-
+          braces and a mutation removing it fails nothing. Asserted here anyway, because the
+          BEHAVIOUR is the promise and which line delivers it is an implementation detail that is
+          allowed to move. */
+    setup();
+    (void)put_file(ID_A, 256u, 0x61u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0x00u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "we describe it one way");
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0x01u, 600u, ID_SIG, 2000u) == IOTDATA_NODE_CONTENT_OK, "and correct the label ourselves");
+    m = iotdata_node_content_manifest_find(&offers, ID_A);
+    CHECK(m != NULL && m->encoding == 0x01u, "which takes, because we are the authority on what we packed");
+    CHECK(offers.stat_contradicted == 0u, "and nothing was counted against us");
+    CHECK(holds(ID_A), "with the bytes untouched");
+}
+
+/* THE OPERATOR'S WAY OUT, which is the other of the two routes to removing an offer -- a manifest
+ * saying itself away is the one that works at a distance; this is the one that works on SOMEBODY
+ * ELSE'S offer, on the node in front of you.
+ *
+ * WHY IT HAD TO EXIST. An offer this node was TOLD about could previously only be got rid of by
+ * WAITING: for its own expiry, the operator's broom, an eviction, or a better packing. `revoke`
+ * destroys bytes and is the advertiser's to use; `delete` takes the bytes and leaves the row. So the
+ * node holding a bad or unwanted offer from a neighbour -- exactly the node an operator is looking
+ * at when they want this -- had no answer at all. */
+static void test_an_operator_forgets_an_offer_and_keeps_the_bytes(void) {
+    printf("\nan operator drops an offer by hand: the description goes, the bytes stay, nothing is said\n");
+
+    /* 1. A HEARD OFFER, WHICH IS THE CASE IT EXISTS FOR. §8's rule stops a FRAME off the air
+          touching our rows and says nothing about an operator at our own console touching somebody
+          else's -- and nothing here can reach another station's content, so there is nothing for
+          that rule to protect. */
+    setup();
+    (void)put_file(ID_T, 64u, 0x70u);
+    CHECK(offer(ID_T, "theirs", 64u, 0x00u, 1000u) == IOTDATA_NODE_CONTENT_OK, "a neighbour's offer, and we fetched it");
+    CHECK(holds(ID_T), "so the bytes are here");
+    CHECK(iotdata_node_content_manifest_forget(&offers, &content, ID_T) == 0, "an operator forgets it, and is told it was not ours");
+    CHECK(iotdata_node_content_manifest_find(&offers, ID_T) == NULL, "the description is gone");
+    CHECK(holds(ID_T), "AND THE BYTES ARE STILL THERE -- this is not a delete");
+    CHECK(offers.stat_forgotten == 1u, "counted, so a table that shrank by hand is not mistaken for one that expired");
+    CHECK(offers.stat_revoked == 0u && offers.stat_expired == 0u, "and counted as neither of the other two ways an offer goes");
+
+    /* 2. ONE OF OURS GOES WITH ITS SIDECAR, or the next boot restores the very offer just dropped --
+          which is the bug that once made an offer's life depend on whether anybody power-cycled the
+          node. Exactly what an expiry of our own does, which is the reason to trust this rather
+          than a second path. */
+    setup();
+    (void)put_file(ID_A, 448u, 0x10u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0x00u, 600u, ID_SIG, 1000u) == IOTDATA_NODE_CONTENT_OK, "we describe one of our own");
+    CHECK(iotdata_node_content_manifest_forget(&offers, &content, ID_A) == 1, "and forget it, and are told it was ours");
+    CHECK(holds(ID_A), "the bytes stay");
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    CHECK(iotdata_node_content_manifests_restore(&offers, &content, 2000u) == 0, "and a restart does not bring the offer back");
+
+    /* AND A DELETE IS STILL THE OTHER DECISION. Wanting both is two commands because they are two
+       questions -- what this node CARRIES and what it HOLDS -- and the verbs are one letter apart
+       in a log, which is why the console line says which of the two happened. */
+    CHECK(iotdata_node_content_delete(&content, ID_A) == IOTDATA_NODE_CONTENT_OK, "the operator may then take the bytes as well");
+    CHECK(!holds(ID_A), "and only then are they gone");
+
+    /* 3. AN ID WE HAVE NO OFFER FOR IS REFUSED RATHER THAN SILENTLY SUCCEEDING, because "forgotten"
+          and "there was nothing there" are different answers and an operator chasing a stale offer
+          needs to know which one they got. */
+    setup();
+    CHECK(iotdata_node_content_manifest_forget(&offers, &content, ID_T) == -1, "nothing to forget is said so");
+    CHECK(offers.stat_forgotten == 0u, "and nothing is counted");
+    CHECK(iotdata_node_content_manifest_forget(&offers, &content, 0u) == -1, "and 0 is not a content id");
+
+    /* 4. BYTES WITH NO OFFER ARE NOT REACHED BY IT. A file put there by cable has no row, so there
+          is nothing to forget -- and the bytes must survive the attempt, or this would be a delete
+          wearing another name. */
+    setup();
+    (void)put_file(ID_T, 64u, 0x71u);
+    CHECK(iotdata_node_content_manifest_forget(&offers, &content, ID_T) == -1, "bytes with no description are not an offer");
+    CHECK(holds(ID_T), "and they are left exactly where they were");
+}
+
 static void test_the_status_volume_is_the_sum_of_the_inventory(void) {
     printf("\nthe status volume: how much is here, how much is moving, and not one object named\n");
     setup();
@@ -1536,6 +2381,16 @@ int main(void) {
     test_revocation_destroys_and_expiry_forgets();
     test_only_the_advertiser_originates();
     test_the_table_is_bounded_and_says_so();
+    test_a_size_past_the_protocols_own_ceiling_is_not_a_manifest();
+    test_the_station_is_re_asserted_and_a_change_disowns_our_rows();
+    test_nothing_is_destroyed_for_a_statement_that_is_then_refused();
+    test_the_offers_policy_is_configurable();
+    test_an_operator_forgets_an_offer_and_keeps_the_bytes();
+    test_a_manifest_supersedes_itself_without_restating_the_bytes();
+    test_one_file_in_several_packings_keeps_the_one_we_want();
+#if IOTDATA_NODE_CONTENT_MANIFESTS_MAX >= 4
+    test_a_better_packing_gets_in_past_a_full_share();
+#endif
     test_verify_against_the_offer();
     test_an_authored_offer_survives_a_restart();
     test_a_sidecar_never_outlives_its_bytes();

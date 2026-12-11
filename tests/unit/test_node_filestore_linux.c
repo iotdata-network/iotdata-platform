@@ -571,7 +571,7 @@ static void test_the_module_drives_it(void) {
     for (uint32_t i = 0; i < sizeof(data); i++)
         crc = _iotdata_crc64(&data[i], 1u, crc);
 
-    CHECK(iotdata_node_content_insert_begin(&c, 0x053721u, sizeof(data), crc, 1000u) == IOTDATA_NODE_CONTENT_OK, "an insert starts");
+    CHECK(iotdata_node_content_insert_begin(&c, 0x053721u, sizeof(data), crc, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an insert starts");
     for (uint32_t off = 0; off < sizeof(data); off += 100u)
         CHECK(iotdata_node_content_insert_write(&c, off, data + off, 100u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and its pieces are taken");
     CHECK(iotdata_node_content_tick(&c, 1000u) == IOTDATA_NODE_CONTENT_EVENT_ARRIVED, "and it arrives, checksum and all");

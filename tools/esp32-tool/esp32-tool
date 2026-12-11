@@ -498,6 +498,19 @@ def command_oneshot(port, cmd, reset=False, timeout=2.0):
 # --------------------------------------------------------------------------------------
 
 CONTENT_ACK_RE = re.compile(r"insert ([0-9a-f]{6}) ack (\d+)")
+# THE CONSOLE VERB IS `cont`, NOT `content`, and the difference is not cosmetic -- it is the whole
+# of why this stopped working (2026-12-11). Every node TLV gets ONE four-letter console verb
+# (`recv`, `vari`, `ctrl`, `diag`, `cont`, `requ`); the relay's `cli_cmd_cont` then translates its
+# own verb into the CONTROL vocabulary's longer spelling before dispatching, so the handler
+# downstream really does compare against "content" -- and so does the usage text it prints. This
+# tool is upstream of that translation and must use the word a USER types.
+# IT FAILED SILENTLY FOR DAYS because nothing exercised it: the only uploads the system suite does
+# by cable are in the manifest suites, and the transfer work inserted into the GATEWAY (a file copy)
+# instead. The symptom is `unknown command 'content' (try 'help')` and a harness that then reports
+# "the node did not accept it", which reads as a device fault. Same class as the control tool's JS
+# table rotting on a rename -- see iotdata_node_control.h and `make check` in control/.
+CONTENT_VERB = "cont"
+
 CONTENT_READY_RE = re.compile(r"insert ([0-9a-f]{6}) ready, (\d+) bytes, lines of up to (\d+), window (\d+)")
 CONTENT_DATA_RE = re.compile(r"^d (\d+) ([A-Za-z0-9+/=]+)$")
 
@@ -590,7 +603,7 @@ def do_content_insert(port, cid, path, timeout=60.0):
     try:
         time.sleep(0.2)
         link.take()
-        link.send(f"content insert {cid} {len(data)} {crc64(data):016x}")
+        link.send(f"{CONTENT_VERB} insert {cid} {len(data)} {crc64(data):016x}")
         hit, got = link.until(lambda l: "ready," in l or "refused" in l, 5.0)
         ready = None
         for line in got:
@@ -644,7 +657,7 @@ def do_content_get(port, cid, path, timeout=180.0):
     try:
         time.sleep(0.2)
         link.take()
-        link.send(f"content download {cid}")
+        link.send(f"{CONTENT_VERB} download {cid}")
         hit, got = link.until(lambda l: "done," in l or "FAILED" in l or "refused" in l, timeout)
         parts, said, want, bad = {}, [], None, False
         for line in got:

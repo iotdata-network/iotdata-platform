@@ -464,6 +464,16 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "diag-bbox-disable", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_ENABLE), IOTDATA_NODE_CONTROL_ARG_FIXED, 0 },
     { "diag-bbox-clear", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "diag-bbox-dump", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_BBOX_DUMP), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
+    /* RAW BYTES STRAIGHT AT THE RADIO, which is a measuring instrument and not a feature. It exists
+       because the frame-length fault is in a TRANSPORT, and a transport cannot be tested through a
+       protocol that rides on it: a content transfer needs offers, a manifest, a store and a working
+       radio, so when it fails it has implicated all five. One known byte count, written to the
+       radio and nothing else, implicates exactly one thing.
+       THE SIZE IS THE WORD, following diag-bbox-enable/disable, which likewise differ only by the
+       u8 they fix. A count is a u8 so 240 is expressible, and these two bracket the 119-byte tear:
+       120 is the last size that fits inside the module's buffer, 240 the largest a frame may be. */
+    { "diag-inject-120", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_INJECT), IOTDATA_NODE_CONTROL_ARG_FIXED, 120 },
+    { "diag-inject-240", _CMD(IOTDATA_NODE_SUBJECT_RECORDER, IOTDATA_NODE_ACTION_DIAG_INJECT), IOTDATA_NODE_CONTROL_ARG_FIXED, 240 },
     /* `diag-cart-enable` AND `diag-cart-disable` WERE HERE and are gone (I.18/I.6, 2026-12-08).
        They were platform NAMES for an application verb, which is the defect rather than the
        numbering: the cart is one deployment's hardware, the gateway does not implement it, and this
@@ -513,6 +523,7 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "content-manifests", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
     { "content-advertise", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE), IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE, 0 },
     { "content-revoke", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_REVOKE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    { "content-forget", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FORGET), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
     /* --- mesh management --------------------------------------------------------------------- */
     { "mesh-peers-update", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_UPDATE), IOTDATA_NODE_CONTROL_ARG_STATION_ACTION, 0 },
     { "mesh-peers-clear", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },
