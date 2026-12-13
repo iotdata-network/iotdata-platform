@@ -48,6 +48,21 @@ typedef struct {
     /* bytes. read and write return the count transferred, or negative. A store must be able to
        read back whatever it can write -- verification depends on it (§9). */
     bool (*create)(void *ctx, uint32_t id, uint32_t total);
+    /* REOPEN AN INSERT THAT OUTLIVED ITS WRITER, for append, reporting how much of it is already
+       there. OPTIONAL: a store that cannot do it leaves this NULL and a resumed transfer starts
+       again from nothing, which is correct and merely expensive.
+
+       IT EXISTS FOR DEEP SLEEP (I.54(b)). A duty-cycled node's writer is RAM -- an open handle and a
+       byte count -- and a sleep destroys both while leaving the bytes on flash. Without a reopen, a
+       transfer of more than one burst can never complete on such a node: every wake starts over.
+
+       `held` IS READ FROM THE STORE AND NOT FROM THE CALLER, which is the whole point. The caller's
+       idea of how far it got is exactly the thing that did not survive; the file's length is the
+       fact. `total` travels the other way because no store records the INTENDED size of an insert in
+       flight -- it is RAM in every implementation -- so the caller supplies it and the store checks
+       only that what is already there does not exceed it. A store that cannot satisfy that returns
+       false and the caller starts again. */
+    bool (*resume)(void *ctx, uint32_t id, uint32_t total, uint32_t *held);
     int (*write)(void *ctx, uint32_t id, uint32_t off, const void *buf, size_t len);
     int (*read)(void *ctx, uint32_t id, uint32_t off, void *buf, size_t len);
     void (*destroy)(void *ctx, uint32_t id);

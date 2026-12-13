@@ -210,6 +210,41 @@ static inline bool _filestore_esp32_create(void *const ctx, const uint32_t id, c
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* REOPEN AN INSERT WHOSE WRITER DID NOT SURVIVE -- I.54(b), and on this class that means a deep
+ * sleep: the handle and the byte count are RAM, the bytes are on the partition, and without this a
+ * duty-cycled node could never finish a transfer of more than one burst.
+ *
+ * "ab" AND NOT "r+b": appending is the only thing the write path does (`off != wr_held` is refused),
+ * so an append-only handle is exactly the capability needed and the one least able to damage what is
+ * already there.
+ *
+ * THE LENGTH COMES FROM THE PARTITION, which is the fact that survived. Anything the caller
+ * remembered about its own progress is the thing that did not. */
+static inline bool _filestore_esp32_resume(void *const ctx, const uint32_t id, const uint32_t total, uint32_t *const held) {
+    filestore_esp32_t *const fs = (filestore_esp32_t *)ctx;
+    if (fs == NULL || !fs->mounted || total == 0u)
+        return false;
+    uint32_t size = 0u;
+    if (!_filestore_esp32_size(id, &size) || size > total)
+        return false; /* nothing there, or more there than the manifest promised: not resumable */
+    _filestore_esp32_release(fs, id); /* a reader of it holds an offset that is about to move */
+    _filestore_esp32_wr_close(fs);    /* one insert at a time, as `create` has it */
+    char path[FILESTORE_ESP32_PATH_MAX];
+    if (!(fs->wr = fopen(_filestore_esp32_path(id, path, sizeof(path)), "ab"))) {
+        ESP_LOGE(__tag_device_filestore, "resume: fopen(%s): %s", path, strerror(errno));
+        return false;
+    }
+    fs->wr_id = id;
+    fs->wr_total = total;
+    fs->wr_held = size;
+    if (held != NULL)
+        *held = size;
+    ESP_LOGI(__tag_device_filestore, "resume: %06lx reopened at %lu of %lu byte(s)", (unsigned long)id, (unsigned long)size, (unsigned long)total);
+    return true;
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+
 static inline int _filestore_esp32_write(void *const ctx, const uint32_t id, const uint32_t off, const void *const buf, const size_t len) {
     filestore_esp32_t *const fs = (filestore_esp32_t *)ctx;
     if (fs == NULL || !fs->mounted || fs->wr == NULL || fs->wr_id != id || buf == NULL)
@@ -474,6 +509,7 @@ static inline const d_filestore_t *filestore_esp32_mount(filestore_esp32_t *cons
     fs->backend = (const d_filestore_t){
         .ctx = fs,
         .create = _filestore_esp32_create,
+        .resume = _filestore_esp32_resume,
         .write = _filestore_esp32_write,
         .read = _filestore_esp32_read,
         .destroy = _filestore_esp32_destroy,

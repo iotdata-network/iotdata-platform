@@ -235,6 +235,29 @@ static inline bool _filestore_ram_iterate(void *const ctx, uint32_t *const curso
 
 // ------------------------------------------------------------------------------------------------------------------------
 
+/* REOPEN AN INSERT -- and on this store that is nearly nothing to do, which is itself worth saying.
+ * There is no handle here and no file position: the bytes live in a slot with a written-bit map, so
+ * an insert's progress is a property of the data rather than of a writer. A resume therefore only
+ * has to agree that the slot is there and report how much of it is filled.
+ *
+ * SO THIS CANNOT CATCH A BACKEND THAT FORGETS TO REOPEN. It is here to let the MODULE's resume path
+ * be driven by a test -- re-sum, restamp, continue appending, commit -- and the reopen itself is
+ * real work only on the stores that keep a handle (esp32). Said plainly because a test store that
+ * passes trivially is exactly the kind of instrument this project keeps getting caught by. */
+static inline bool _filestore_ram_resume(void *const ctx, const uint32_t id, const uint32_t total, uint32_t *const held) {
+    assert(ctx);
+    filestore_ram_t *const fs = (filestore_ram_t *)ctx;
+    const filestore_ram_slot_t *const s = _filestore_ram_find(fs, id);
+    if (s == NULL || s->total != total)
+        return false;
+    const uint32_t have = _filestore_ram_held(s);
+    if (have > total)
+        return false;
+    if (held != NULL)
+        *held = have;
+    return true;
+}
+
 static inline bool _filestore_ram_stat(void *const ctx, const uint32_t id, uint32_t *const total, uint32_t *const held) {
     assert(ctx);
     filestore_ram_t *const fs = (filestore_ram_t *)ctx;
@@ -301,6 +324,7 @@ static inline const d_filestore_t *filestore_ram_init(filestore_ram_t *const fs)
     fs->backend = (const d_filestore_t){
         .ctx = fs,
         .create = _filestore_ram_create,
+        .resume = _filestore_ram_resume,
         .write = _filestore_ram_write,
         .read = _filestore_ram_read,
         .destroy = _filestore_ram_destroy,

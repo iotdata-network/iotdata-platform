@@ -144,6 +144,60 @@ static void test_the_cycle(void) {
     CHECK(iotdata_node_window_advance(&n, 1u * 1000u), "and due on the sixtieth -- the cadence is measured from open to open");
 }
 
+/* ---- 1b. THE CADENCE ACROSS A POWER CYCLE -- I.7(c) --------------------------------------- */
+
+/* THE SYMPTOM THIS IS AGAINST, stated so a future reader knows what the block is buying: at the
+ * shipped six-hour interval, a power-cycled sensor used to restart its cadence from zero, so it
+ * opened no window and advertised none for SIX HOURS -- reporting normally throughout, with no
+ * error, no counter and nothing to grep for. The test uses a 60s interval because the arithmetic is
+ * the same and the point is the restore, not the duration. */
+static void test_the_cadence_survives_a_power_cycle(void) {
+    printf("\n1b. the window cadence, across a power cycle\n");
+    const iotdata_node_params_t sleeper = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 60u, .receive_window_s = 30u };
+    iotdata_node_window_state_t image = { 0 };
+
+    iotdata_node_t n;
+    iotdata_node_init(&n, 0x57Du, NULL, 0u);
+    iotdata_node_attach(&n, &sleeper);
+    CHECK(!iotdata_node_window_advance(&n, 50u * 1000u), "fifty seconds in, no window is due yet");
+    iotdata_node_window_persist_pack(&n, &image);
+    CHECK(image.elapsed_ms == 50u * 1000u, "and the image holds the fifty seconds as a DURATION -- no clock is involved, which is why this works on a node that has never heard the time");
+    CHECK(image.pending == 0u, "with nothing pending");
+
+    /* THE POWER CYCLE. A fresh node, as a cold boot gives: everything the sleep would have kept in
+       RTC memory is gone, and only the persisted image is left. */
+    iotdata_node_t cold;
+    iotdata_node_init(&cold, 0x57Du, NULL, 0u);
+    iotdata_node_attach(&cold, &sleeper);
+    CHECK(!iotdata_node_window_advance(&cold, 9u * 1000u), "WITHOUT the restore, nine seconds after a cold boot is nine seconds -- the old behaviour, and the whole interval to wait");
+
+    iotdata_node_t warm;
+    iotdata_node_init(&warm, 0x57Du, NULL, 0u);
+    iotdata_node_attach(&warm, &sleeper);
+    CHECK(iotdata_node_window_persist_restore(&warm, &image) == 50u * 1000u, "the cadence is restored, and says how far in it was");
+    CHECK(!iotdata_node_window_advance(&warm, 9u * 1000u), "nine seconds later it is still not due -- fifty-nine of sixty");
+    CHECK(iotdata_node_window_advance(&warm, 1u * 1000u), "AND DUE ON THE SIXTIETH, counted across the power cycle rather than from the boot");
+
+    /* A DUE WINDOW STAYS DUE, because the advert it was waiting for demonstrably never went out --
+       the node went down instead of sending it. */
+    iotdata_node_window_persist_pack(&warm, &image);
+    CHECK(image.pending == 1u, "a pending advert is in the image");
+    iotdata_node_t again;
+    iotdata_node_init(&again, 0x57Du, NULL, 0u);
+    iotdata_node_attach(&again, &sleeper);
+    (void)iotdata_node_window_persist_restore(&again, &image);
+    CHECK(iotdata_node_window_pending(&again), "and comes back pending: the frame that would have carried it never went");
+
+    /* AND AN INTERVAL SHORTENED WHILE THE NODE WAS OFF leaves it overdue, which is correct. */
+    const iotdata_node_params_t hurried = { .caps = &caps, .variants_produced = FIXTURE_PRODUCES, .status = st_cb, .tx = tx_cb, .receive_always = false, .receive_every_s = 10u, .receive_window_s = 30u };
+    iotdata_node_window_state_t late = { .elapsed_ms = 50u * 1000u, .pending = 0u };
+    iotdata_node_t shortened;
+    iotdata_node_init(&shortened, 0x57Du, NULL, 0u);
+    iotdata_node_attach(&shortened, &hurried);
+    (void)iotdata_node_window_persist_restore(&shortened, &late);
+    CHECK(iotdata_node_window_advance(&shortened, 0u), "fifty seconds into a ten-second interval is OVERDUE, and opens at once rather than being clamped away");
+}
+
 /* ---- 2. THE ADVERT'S BYTES, decoded off the frame a holder would hear --------------------- */
 static void test_the_advert(void) {
     printf("\n2. the advert, as a holder reads it\n");
@@ -275,6 +329,7 @@ int main(void) {
     printf("iotdata_node_receive: when this node can be reached\n");
     iotdata_node_version_caps_init(&caps);
     test_the_cycle();
+    test_the_cadence_survives_a_power_cycle();
     test_the_advert();
     test_advert_is_not_report();
     test_always_listening_omits();

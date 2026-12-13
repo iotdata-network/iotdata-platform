@@ -185,6 +185,18 @@ typedef struct {
     bool window_seen;      /* have we ever snooped a RECEIVE from it: whether we can deliver at all */
     uint32_t window_ms;    /* what it advertises, or the system default */
     uint32_t window_at_ms; /* when we last saw it open one */
+    /* WHERE THAT INSTANT CAME FROM, AND IT IS NOT THE SAME KIND OF FACT (I.7(b)). Two statements
+       reach `window_at_ms` and only one of them is EVIDENCE:
+         - "I am listening NOW"      -- delay 0, heard this instant. We have a witness.
+         - "I will be listening in N" -- a countdown, from a report that may be hours old.
+       The second is arithmetic about a node we have not heard from since, and the node's own window
+       RIDES ITS TRANSMIT CADENCE rather than its stated interval, so the believed opening and the
+       real one overlap about 1.7% of the time at the shipped defaults. The table used to treat both
+       the same and DISCARD the only copy of a command on either -- transmit once, hold nothing --
+       so a command could be lost to a sum, with every counter in the system reading zero.
+       Re-stated on every snoop, so it tracks the latest thing the station said rather than the
+       best thing it ever said. */
+    bool window_witnessed;
     /* WHAT THAT WINDOW IS FOR, as the station stated it: a bitmask over CONTENT's KIND vocabulary,
        0 meaning anything (U2). Kept beside the length and the instant because it is the same fact
        about the same window, and kept HERE because this table is the one thing the gateway and the
@@ -620,8 +632,14 @@ static inline iotdata_node_down_ev_t iotdata_node_down_offer_topic(iotdata_node_
         const uint32_t remaining = iotdata_node_down_window_remaining_ms(st, now_ms);
         if (!st->window_seen)
             keep = false; /* unreachable from here: somebody else is its witness */
-        else if (remaining > 0u && iotdata_node_receive_fits_ms(len, bps, remaining))
-            keep = false; /* its window is open and the rebroadcast fits inside it */
+        else if (st->window_witnessed && remaining > 0u && iotdata_node_receive_fits_ms(len, bps, remaining))
+            keep = false; /* we HEARD it open one, it is still open, and the rebroadcast fits inside
+                             it -- so the transmission below is the delivery and a held copy would
+                             be a second one. A COMPUTED window gets no such credit (I.7(b)): the
+                             frame goes out AND is held, so if the sum was wrong the command still
+                             arrives at the next advert instead of being lost to arithmetic. The
+                             cost of being wrong the other way is one duplicate down frame, which
+                             the receiver's own acted-window then throws. */
     }
 
     iotdata_node_down_slot_t *const sl = _iotdata_node_down_slot_obtain(ds, st);
@@ -826,6 +844,11 @@ static inline buffer_handle_t iotdata_node_down_window(iotdata_node_down_t *cons
        window costs a delivery rather than earning one, which is the safe direction to be wrong in
        and the reason no producer states a delay yet. */
     st->window_at_ms = now_ms + iotdata_node_receive_delay_s(rx) * 1000u;
+    /* AND WHETHER THAT INSTANT IS A WITNESSED ONE -- see the field's own note. A delay of zero is
+       the station saying it is listening as we hear it; anything else is a countdown we are keeping
+       on its behalf. Assigned rather than OR-ed, so a station that stated "now" and later states a
+       delay is believed about the delay. */
+    st->window_witnessed = (iotdata_node_receive_delay_s(rx) == 0u);
     /* STORED VERBATIM, and 0 when the station said nothing -- which is "anything" and is what a
        reader of an absent key already concludes, so there is no has_kinds to keep beside it. */
     st->window_kinds = rx->has_kinds ? rx->kinds : (uint16_t)IOTDATA_CONTENT_KINDS_ANY;

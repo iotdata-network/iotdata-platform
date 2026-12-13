@@ -659,6 +659,98 @@ static void test_a_continuation_is_due_sooner_than_a_re_ask(void) {
     CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 9u * 1000u), "and does not make a continuation due: it taught us nothing");
 }
 
+/* A HOLDER THAT SAYS IT HAS NOTHING -- I.56's NAK, and the three properties that make it safe.
+ *
+ * The answer is four bytes: a CHUNKS header with the ask's own tag and no runs. It was legal before
+ * this feature existed and every requester already walked it harmlessly; what changed is that a
+ * holder will now send one, and that a requester ACTS on it.
+ *
+ * WHAT IS BEING PINNED, in the order it matters:
+ *   1. a NAK shortens the wait to one ROUND TRIP, not the whole re-ask period -- the five-minute
+ *      stall for an object nobody has is the cost this removes;
+ *   2. it is NOT FINAL. Three are allowed, because a holder's no can be transient, and PROGRESS
+ *      CLEARS THE COUNT -- two refusals then a burst is a holder that recovered;
+ *   3. the budget being spent is reported as `_refused()` and the status is ERR_ABSENT, which is
+ *      what separates "nobody has it" from the `timed out` that a dead radio also produces.
+ *
+ * AND THE ARITHMETIC OF (1) IS WHY THE POLICY HERE IS THE SLEEPY ONE: at reask 120 / roundtrip 80
+ * the two patiences are far enough apart that a test cannot pass by accident. */
+static void test_a_holder_that_has_none_of_it(void) {
+    printf("\na NAK ends the wait, three end the transfer, and progress forgives\n");
+    uint32_t now_ms = 500000u;
+    bench_reset(now_ms);
+
+    const iotdata_node_content_transfer_policy_t pol = { .reask_s = 120u, .roundtrip_s = 80u, .stall_s = 320u };
+    iotdata_node_content_transfer_policy_set(&tx, &pol);
+    /* THE HOLDER IS PLANTED AND THEN EMPTIED, rather than never planted: a transfer has to BEGIN
+       against a manifest, and what is being tested is a holder that loses the bytes afterwards --
+       which is the real case (I.35's replaced file, a cache that evicted, a store that would not
+       open). */
+    CHECK(filestore_ram_plant(&holder_fs, ID_BIG, fixture, 1024u), "the holder has 1 KiB");
+    CHECK(iotdata_node_content_transfer_begin(&tx, &fetcher, ID_BIG, 1024u, crc_of(fixture, 1024u), now_ms) == IOTDATA_NODE_CONTENT_OK, "a transfer begins");
+
+    uint8_t ask[FRAME_VALUE], answer[FRAME_VALUE], nak[FRAME_VALUE];
+    size_t asklen = iotdata_node_content_transfer_ask(&tx, &fetcher, ask, sizeof(ask), 4u, now_ms);
+    CHECK(asklen > 0u, "and asks for the first run");
+
+    /* THE HOLDER NO LONGER HAS IT. The responder says nothing at all, which is the silence this
+       entry is about -- and the NAK builder is what it says instead. */
+    holder_fs.backend.destroy(&holder_fs, ID_BIG);
+    uint32_t served = 0u;
+    CHECK(iotdata_node_content_transfer_answer(&holder, ask, asklen, answer, FRAME_VALUE, &served) == 0u, "the responder has nothing to say and says nothing");
+    const size_t naklen = iotdata_node_content_transfer_nak(ask, asklen, nak, sizeof(nak));
+    CHECK(naklen == (size_t)IOTDATA_CONTENT_CHUNKS_SIZE, "and the NAK for that ask is a bare four-byte header");
+    CHECK(iotdata_content_chunks_valid(nak, naklen), "which is a VALID CHUNKS value -- this is not a new thing on the wire");
+
+    /* (1) TAKEN, AND IT SHORTENS THE WAIT.
+     *
+     * THE ROUND TRIP IS MEASURED FROM THE ASK, NOT FROM THE NAK, and this test says so because the
+     * first draft of it did not and failed: it asserted "79s after the NAK is too soon" when the NAK
+     * had arrived 2s after the ask, so 81s of quiet had already passed. That is the design and not a
+     * rounding error -- `_due()` reads `quiet_ms`, which this module keeps from the ask and the last
+     * byte, and a third timestamp for the NAK would be a second clock to keep in step (§9's rule,
+     * and the reason `quiet_ms` is a function rather than a field). A NAK arrives a frame time after
+     * the ask it answers, so the two differ by less than the jitter either way. */
+    const uint32_t asked_at = now_ms;
+    now_ms += 2000u;
+    CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, nak, naklen, now_ms) == IOTDATA_NODE_CONTENT_ERR_ABSENT, "the requester takes it as ABSENT -- the holder answered, and had nothing");
+    CHECK(tx.stat_naks == 1u && tx.naks == 1u, "counted once, both as a running total and as a consecutive run");
+    CHECK(!iotdata_node_content_transfer_due(&tx, asked_at + 79u * 1000u), "a second short of a round trip FROM THE ASK it is not due yet");
+    CHECK(iotdata_node_content_transfer_due(&tx, asked_at + 80u * 1000u), "AT ONE ROUND TRIP IT IS DUE -- not the 120s a silent holder would have cost");
+    CHECK(!iotdata_node_content_transfer_refused(&tx), "and one no is not a refusal");
+
+    /* (2) PROGRESS FORGIVES. The holder gets the bytes back -- a cache that re-acquired -- and the
+           consecutive count is cleared, so the budget is not spent by a fault that healed. */
+    CHECK(filestore_ram_plant(&holder_fs, ID_BIG, fixture, 1024u), "the holder re-acquires the object");
+    now_ms += 80u * 1000u;
+    asklen = iotdata_node_content_transfer_ask(&tx, &fetcher, ask, sizeof(ask), 4u, now_ms);
+    CHECK(asklen > 0u, "so it asks again");
+    const size_t anslen = iotdata_node_content_transfer_answer(&holder, ask, asklen, answer, FRAME_VALUE, &served);
+    CHECK(anslen > 0u && served > 0u, "and this time it is answered with bytes");
+    CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, answer, anslen, now_ms + 1000u) == IOTDATA_NODE_CONTENT_OK, "the run lands");
+    CHECK(tx.naks == 0u, "AND THE CONSECUTIVE COUNT IS CLEARED: a holder that recovered is not on its last chance");
+    CHECK(tx.stat_naks == 1u, "while the running total remembers that it argued, which is a reader's instrument and stays monotonic");
+
+    /* (3) AND THREE IN A ROW IS BELIEVED. */
+    holder_fs.backend.destroy(&holder_fs, ID_BIG);
+    now_ms += 1000u;
+    for (unsigned i = 1; i <= (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX; i++) {
+        now_ms += 80u * 1000u;
+        asklen = iotdata_node_content_transfer_ask(&tx, &fetcher, ask, sizeof(ask), 4u, now_ms);
+        CHECK(asklen > 0u, "it asks");
+        CHECK(iotdata_node_content_transfer_nak(ask, asklen, nak, sizeof(nak)) == naklen, "and is refused");
+        now_ms += 2000u;
+        CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, nak, naklen, now_ms) == IOTDATA_NODE_CONTENT_ERR_ABSENT, "which it takes");
+        CHECK(iotdata_node_content_transfer_refused(&tx) == (i >= (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX), "and is refused outright only once the budget is spent");
+    }
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 80u * 1000u), "past the budget it does not ask again at a round trip -- there is nothing left to try");
+
+    /* AND THE CALLER IS THE ONE THAT ENDS IT, which is the same split as `_due()`: this module
+       writes bytes and answers questions, and the store belongs to the application. */
+    iotdata_node_content_insert_abort(&fetcher, IOTDATA_NODE_CONTENT_ERR_ABSENT);
+    CHECK(iotdata_node_content_insert_why(&fetcher) == IOTDATA_NODE_CONTENT_ERR_ABSENT, "so an abort with the status the holder gave us reads back as `no such content id`, not as `timed out`");
+}
+
 /* THE DESCRIPTOR'S OWN CEILING. A range names its length in a u8, so one range can ask for at
    most 255 chunks -- 8160 bytes -- however much of the object is outstanding. Worth pinning because
    the failure is silent and slow rather than loud: without the cap the count wraps in the cast, and
@@ -1006,6 +1098,7 @@ int main(void) {
     test_a_resume_in_the_middle_then_a_further_range();
     test_the_quiet_clock_is_paced_by_progress();
     test_a_continuation_is_due_sooner_than_a_re_ask();
+    test_a_holder_that_has_none_of_it();
     test_one_range_asks_for_at_most_255_chunks();
     test_what_a_fetcher_refuses();
     test_a_store_that_has_given_up_mid_answer();

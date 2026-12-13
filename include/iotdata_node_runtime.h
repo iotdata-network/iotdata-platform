@@ -770,6 +770,67 @@ static inline void iotdata_node_sequence_used(iotdata_node_t *const n) {
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* THE WINDOW CADENCE, ACROSS A POWER CYCLE -- I.7(c), option 4.
+ *
+ * `elapsed_ms` survives a deep sleep today only because the application happens to hold the whole
+ * node in RTC memory, which this header states as a fact about callers rather than a requirement it
+ * enforces. It does NOT survive a cold boot, and the consequence is the worst field symptom in that
+ * entry: at the shipped defaults -- a six-hour window interval -- a power-cycled sensor restarts the
+ * cadence from zero, so it never opens a window and never advertises one for SIX HOURS. It reports
+ * normally throughout, answers everything it is awake for, and is simply unreachable. There is no
+ * error, no counter and nothing to grep for.
+ *
+ * PERSISTENCE RATHER THAN RETENTION, which covers the cold boot as well as the sleep.
+ *
+ * WHAT IS PERSISTED IS A DURATION, NOT AN INSTANT, and that is what makes this cheap: no clock is
+ * needed, so it works on a node that has not yet heard the time from anybody. A node that was five
+ * hours fifty into its interval comes back five hours fifty into its interval.
+ *
+ * AND IT COSTS NO EXTRA FLASH WRITES. A sensor's state blocks are flushed write-through at the end
+ * of every cycle already; this adds eight bytes to a write that was happening anyway. (A relay or a
+ * gateway is always listening and has no cadence to keep, so neither registers this block.)
+ *
+ * `window_open`/`window_end_ms` ARE DELIBERATELY NOT HERE. A window opens, polls and closes inside
+ * one wake -- the entry says so -- so there is never a meaningful one to restore, and persisting a
+ * half-open window would have a cold-booted node believe it was listening when its radio was not
+ * even configured. */
+#define IOTDATA_NODE_WINDOW_STATE_TAG     0x57494E31u /* "WIN1" */
+#define IOTDATA_NODE_WINDOW_STATE_VERSION 1u
+
+typedef struct {
+    uint32_t elapsed_ms;
+    uint8_t pending; /* 0 or 1, as a byte: the block is a wire-ish image and bool's width is not pinned */
+    uint8_t spare[3];
+} iotdata_node_window_state_t;
+
+/* Make the image current. Call immediately before the flush, so a stale image cannot be written --
+   the same rule the offers table's pack states for the same reason. */
+static inline void iotdata_node_window_persist_pack(const iotdata_node_t *const n, iotdata_node_window_state_t *const out) {
+    assert(n && out);
+    out->elapsed_ms = n->elapsed_ms;
+    out->pending = n->window_pending ? 1u : 0u;
+    out->spare[0] = out->spare[1] = out->spare[2] = 0u;
+}
+
+/* Put it back. Returns the elapsed time restored, which is what a boot line should report: zero and
+   "restored" look identical otherwise, and the difference is six hours of reachability.
+ *
+ * A WINDOW THAT WAS ALREADY DUE STAYS DUE, because the advert it was waiting for demonstrably never
+ * went out -- the node went down instead. That is the safe direction: the cost of being wrong is one
+ * window opened early, and the cost of the other error is the six hours this exists to remove.
+ *
+ * NOTHING IS VALIDATED AGAINST THE CURRENT INTERVAL, deliberately. An `elapsed_ms` larger than the
+ * interval now configured simply means the next advance opens a window at once, which is correct:
+ * the interval was shortened while the node was off, and it is overdue. */
+static inline uint32_t iotdata_node_window_persist_restore(iotdata_node_t *const n, const iotdata_node_window_state_t *const in) {
+    assert(n);
+    if (in == NULL)
+        return 0u;
+    n->elapsed_ms = in->elapsed_ms;
+    n->window_pending = (in->pending != 0u);
+    return in->elapsed_ms;
+}
+
 /* Account for time passing. Returns true when a window has become due, at which point the next
    frame this node sends should carry a RECEIVE TLV. */
 static inline bool iotdata_node_window_advance(iotdata_node_t *const n, const uint32_t delta_ms) {

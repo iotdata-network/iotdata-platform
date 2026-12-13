@@ -280,6 +280,74 @@ static void test_window_remaining(void) {
     (void)iotdata_node_down_clear(&ds);
 }
 
+/* ---- 4b. A COMPUTED WINDOW IS NOT A WITNESSED ONE, so it may not discard the only copy -------
+ *
+ * I.7(b). Two statements reach `window_at_ms` and the table used to treat them alike:
+ *
+ *   "I am listening NOW"        delay 0, heard this instant      -- a witness
+ *   "I will be listening in N"  a countdown we keep on its behalf -- arithmetic
+ *
+ * On the second, `offer_topic` transmitted once and HELD NOTHING. A sensor's real window rides its
+ * transmit cadence rather than its stated interval (I.7(a)), so the believed opening and the real
+ * one overlap about 1.7% of the time at the shipped defaults -- and the 99% case was a command lost
+ * to a sum, with every counter in the system reading zero. The producer is real:
+ * `iotdata_node_window_delay_s()` states that countdown on every RECEIVE report.
+ *
+ * THE ASSERTION IS ON THE HELD FRAME AND NOT ON THE VERDICT, because the verdict is the same either
+ * way -- the frame is transmitted in both cases. What differs is whether a second chance survives,
+ * which is a handle in a slot. (The relay suite drives the delivery round trip; this pins the one
+ * decision.) */
+static void test_window_provenance(void) {
+    printf("\n4b. a computed window does not discard the only copy (I.7(b))\n");
+    iotdata_node_down_t ds;
+    BUFFER_POOL_INIT(t_pool, POOL_COUNT, POOL_STRIDE, 0);
+    iotdata_node_down_init(&ds, &t_pool);
+    iotdata_node_down_set_scan_ms(&ds, 0);
+
+    const uint8_t cmd[] = { 0x01, 0x02, 0x03, 0x04 };
+    const uint32_t bps = 2400u;
+    size_t out = 0;
+
+    iotdata_node_receive_t now_rx, later_rx;
+    memset(&now_rx, 0, sizeof(now_rx));
+    now_rx.has_duration = true;
+    now_rx.duration_s = 30u;            /* and NO delay: it is listening as we hear it */
+    memcpy(&later_rx, &now_rx, sizeof(later_rx));
+    later_rx.has_delay = true;
+    later_rx.delay_s = 60u;             /* a countdown, which is what a real report carries */
+
+    /* ONE HELPER FOR BOTH CASES, so the only difference between them is the advert. Returns true
+       when the table kept a copy of the frame. */
+    struct {
+        uint16_t station;
+        const iotdata_node_receive_t *rx;
+        uint32_t offer_at_ms;
+    } cases[2] = {
+        { 0x57Du, &now_rx, 11000u },    /* window opens at 10000, so 1s into a 30s window */
+        { 0x0F1u, &later_rx, 71000u },  /* opens at 10000+60000, so 1s into ITS 30s window */
+    };
+    bool held[2] = { false, false };
+    for (int i = 0; i < 2; i++) {
+        (void)iotdata_node_down_window(&ds, cases[i].station, cases[i].rx, bps, 10000u, &out);
+        iotdata_node_down_station_t *const st = iotdata_node_down_station_find(&ds, cases[i].station);
+        CHECK(st != NULL, "the station is in the table after a snoop");
+        CHECK(iotdata_node_down_window_remaining_ms(st, cases[i].offer_at_ms) > 0u, "and its window is open at the instant we offer -- otherwise this case proves nothing");
+        const buffer_handle_t frame = buffer_acquire(&t_pool);
+        CHECK(buffer_valid(&t_pool, frame), "a frame to offer");
+        buffer_write(&t_pool, frame, cmd, sizeof(cmd));
+        (void)iotdata_node_down_offer_topic(&ds, cases[i].station, cmd, sizeof(cmd), frame, bps, 0u, cases[i].offer_at_ms);
+        buffer_unref(&t_pool, frame);
+        for (int j = 0; j < IOTDATA_NODE_DOWN_SLOTS; j++)
+            if (buffer_valid(&t_pool, st->slot[j].frame))
+                held[i] = true;
+    }
+
+    CHECK(!held[0], "a WITNESSED open window delivers now and keeps nothing -- a held copy would be a second delivery");
+    CHECK(held[1], "a COMPUTED open window delivers now AND keeps a copy, so a wrong sum costs a duplicate instead of the command");
+
+    (void)iotdata_node_down_clear(&ds);
+}
+
 /* ---- 5. THE VERDICT AND ITS NAME, which are two tables that must agree -----------------------
  *
  * `iotdata_node_down_ev_name()` had zero assertions anywhere (doc/node.md finding 29), and it is
@@ -321,6 +389,7 @@ int main(void) {
     test_discriminator();
     test_topic_of();
     test_window_remaining();
+    test_window_provenance();
     test_ev_names();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

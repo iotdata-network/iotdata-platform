@@ -533,6 +533,11 @@ static inline const d_filestore_t *filestore_linux_open(filestore_linux_t *const
     fs->backend = (const d_filestore_t){
         .ctx = fs,
         .create = _filestore_linux_create,
+        /* .resume IS DELIBERATELY ABSENT, not forgotten. It exists for a writer that does not
+           survive a deep sleep (I.54(b)), and nothing running on a Linux host does: the gateway is
+           mains-powered, and it is a HOLDER rather than a requester -- it is handed whole objects
+           and inserts none over the air. A store that leaves this NULL makes a resumed transfer
+           start again, which is the correct behaviour here because it can never happen. */
         .write = _filestore_linux_write,
         .read = _filestore_linux_read,
         .destroy = _filestore_linux_destroy,

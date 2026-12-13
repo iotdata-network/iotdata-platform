@@ -210,6 +210,42 @@ static inline size_t iotdata_node_content_transfer_answer(iotdata_node_content_t
     return iotdata_node_content_transfer_answer_from(c, req, reqlen, out, outsize, served, 0u);
 }
 
+/* THE ANSWER THAT SAYS NOTHING, which is a NAK -- I.56. Four bytes: a CHUNKS header carrying the
+ * ask's own tag and id, and no runs at all.
+ *
+ * IT IS NOT A NEW THING ON THE WIRE. `IOTDATA_CONTENT_CHUNKS_SIZE` is defined as *the smallest
+ * legal CHUNKS value: the header alone*, `iotdata_content_chunks_valid()` accepts it, and
+ * `_take()` below already decodes one, finds no runs and writes nothing. Every receiver in the
+ * fleet handles it correctly today. What was missing was a holder willing to send it: the responder
+ * above returns 0 for an ask it cannot answer, with the note that such a value *"is not worth a
+ * transmission"*, and silence is exactly what a requester cannot tell from loss.
+ *
+ * WHAT IT COSTS A REQUESTER NOT TO HAVE IT: a destroyed or evicted object is indistinguishable from
+ * a dead radio, so nothing ends the transfer but `stall_s` -- five minutes holding the node's one
+ * insert slot for something nobody has.
+ *
+ * AND IT IS NOT A VERDICT, IT IS ONE TURN OF A CONVERSATION. A holder's "no" can be transient: a
+ * store that failed to open, a file being replaced underneath it (I.35 is precisely that), a cache
+ * that has evicted and could re-acquire. So a NAK ends the WAIT and not the transfer; the requester
+ * counts them and gives up only on a budget. See `_take()` and `NAKS_MAX`.
+ *
+ * WHO MAY SEND ONE: only a node that is the END OF THE CHAIN for that ask. A relay that forwards an
+ * ask onward has not declined it, it has DEFERRED -- and a NAK from it would spend a requester's
+ * budget on a node that never had the authority to answer. The gateway is always the end of the
+ * chain. A caching relay will be the end only for asks it does not forward.
+ *
+ * Returns the length written, or 0 if the ask did not parse or there is no room. */
+static inline size_t iotdata_node_content_transfer_nak(const uint8_t *const req, const size_t reqlen, uint8_t *const out, const size_t outsize) {
+    uint8_t kind = 0u, tag = 0u;
+    uint32_t id = 0u;
+    if (!iotdata_content_header_decode(req, reqlen, &kind, &tag, &id) || kind != (uint8_t)IOTDATA_CONTENT_RANGES)
+        return 0u;
+    /* THE ASK'S OWN TAG, and that is what bounds who can act on this. A requester ignores a CHUNKS
+       value whose tag is not the attempt it is on (`stat_stale`), so a NAK is actionable only by the
+       station whose current ask it answers. */
+    return iotdata_content_chunks_begin(out, outsize, tag, id);
+}
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE REQUESTER, which drives and paces itself
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -295,6 +331,32 @@ _Static_assert((unsigned)IOTDATA_NODE_CONTENT_TRANSFER_STALL_S >= 2u * (unsigned
 _Static_assert((unsigned)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S >= 2u && (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S < (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_REASK_S,
                "the settle delay must be long enough to outlast a burst's inter-frame gap and shorter than the re-ask period it is a refinement of");
 
+/* HOW MANY TIMES A HOLDER MAY SAY IT HAS NOTHING BEFORE WE BELIEVE IT -- I.56.
+ *
+ * A NAK (an empty CHUNKS answer, see `_nak()` above) is one turn of a conversation and not a
+ * verdict, because a holder's "no" can be transient: a store that failed to open, a file being
+ * replaced underneath it, a cache that has evicted and could re-acquire by the time we ask again.
+ * Matt's framing, 2026-12-13: *"contemplate a gateway that gets asked for something that it has a
+ * temporary loading failure or something. it would nak, and the node will retry again in some
+ * period for a couple of times, before entirely giving up."*
+ *
+ * THREE, because that is a couple of chances at a transient fault without turning a dead object
+ * into a long argument. Spaced at one ROUND TRIP -- `roundtrip_s`, the policy figure that already
+ * means "long enough for an answer to come back" -- so giving up takes about a minute against the
+ * five that `stall_s` alone costs today. A round trip rather than `SETTLE_S` because a NAK is the
+ * opposite of progress, and rather than `reask_s` because that is back to waiting.
+ *
+ * A BUILD CONSTANT AND NOT A CONFIG ROW, FOR NOW. I.45's three figures became rows the day a test
+ * needed to move them; a fourth added on spec is what this project's notes argue against. The seam
+ * is here when something wants it.
+ *
+ * COUNTED CONSECUTIVELY, AND PROGRESS CLEARS IT: two NAKs and then a burst is a holder that
+ * recovered, not a holder on its last chance. Same reasoning as `moved_since_ask`. */
+#ifndef IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX
+#define IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX 3u
+#endif
+_Static_assert((unsigned)IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX >= 1u, "a budget of zero would make the first NAK final, which is the one thing it must not be");
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE TRANSFER POLICY -- the first slice of it, and what it is a slice OF
 //
@@ -374,7 +436,14 @@ typedef struct {
                              is a function: two copies drift and the first missed tick lies. */
     /* Counters, so that a transfer that is not progressing can be diagnosed from the outside
        rather than inferred from two stores disagreeing. */
+    /* HOW MANY TIMES RUNNING THE HOLDER HAS SAID IT HAS NOTHING -- I.56. Consecutive, cleared by any
+       progress, and compared against NAKS_MAX to decide that the object is genuinely not there. Kept
+       as a count rather than a timestamp because the PACING comes from `quiet_ms` (one round trip,
+       in `_due()`) and a second clock in here would be the drift §9 forbids. */
+    uint8_t naks;
     uint32_t stat_asked;   /* RANGES values built */
+    uint32_t stat_naks;    /* NAKs taken in total, which is NOT `naks`: this one is monotonic, for a
+                              reader asking whether a transfer argued with its holder on the way. */
     uint32_t stat_snarfed; /* CHUNKS values accepted that were ANSWERS TO SOMEBODY ELSE -- see the
                               snarf entry point. Separate from stat_served because the two say
                               different things about the air: served bytes cost us an ask, snarfed
@@ -568,6 +637,29 @@ static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunk
         t->stat_broken++;
         return IOTDATA_NODE_CONTENT_ERR_SIZE;
     }
+    /* A VALID ANSWER TO OUR OWN ASK, CARRYING NOTHING: the holder has told us it has none of what we
+     * asked for -- I.56's NAK. It got past the tag check above, so it answers the attempt we are on
+     * and nobody else's, which is what makes it safe to act on.
+     *
+     * AN OVERHEARD EMPTY ANSWER IS NOT OUR NAK and is dropped here: it is somebody else being told
+     * no, about an object we may yet be served. The snarf door exists to take BYTES off another
+     * station's answer, and there are none in this one.
+     *
+     * COUNTED AND NOT ACTED ON. This function writes bytes; it does not end transfers. `_due()`
+     * shortens the wait to one round trip and `_refused()` reports the budget being spent, which
+     * keeps the decision with the caller that owns the store. */
+    size_t nak_runs = 0u;
+    iotdata_content_chunks_tally(val, vlen, &nak_runs, NULL);
+    if (nak_runs == 0u) {
+        if (overheard)
+            return IOTDATA_NODE_CONTENT_ERR_STATE; /* somebody else's no, and tags are four bits:
+                                                      a coincidence is not evidence about us */
+        if (t->naks < 0xFFu)
+            t->naks++;
+        t->stat_naks++;
+        t->moved_since_ask = false; /* it answered, and it moved nothing: not a continuation */
+        return IOTDATA_NODE_CONTENT_ERR_ABSENT;
+    }
 
     size_t cursor = 0u;
     uint16_t start = 0u;
@@ -595,6 +687,9 @@ static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunk
         took += span;
         t->moved_ms = now_ms;      /* progress, so the quiet clock restarts -- see `moved_ms` */
         t->moved_since_ask = true; /* and the holder is talking, so the next ask is a continuation */
+        t->naks = 0u;              /* AND IT HAS STOPPED SAYING NO (I.56): two refusals followed by a
+                                      burst is a holder that recovered, which is the whole case the
+                                      budget exists to survive. Consecutive, so bytes clear it. */
     }
     if (took == 0u)
         return IOTDATA_NODE_CONTENT_ERR_OFFSET;
@@ -688,7 +783,59 @@ static inline bool iotdata_node_content_transfer_due(const iotdata_node_content_
     const uint32_t quiet_ms = iotdata_node_content_transfer_quiet_ms(t, now_ms);
     if (quiet_ms >= iotdata_node_content_transfer_reask_s(t) * 1000u)
         return true;
+    /* A NAK -- the holder has answered and had nothing (I.56). It demonstrably heard us, so the
+       full re-ask period is the wrong patience: waiting it out is what made a transient fault cost
+       five minutes. ONE ROUND TRIP, measured by `quiet_ms` from the ask the NAK answered rather
+       than from the NAK itself, because a second timestamp in here would be the drift this file
+       refuses everywhere else -- and a NAK arrives a frame time after the ask, so the two differ by
+       less than the jitter either way. Capped by the budget: past it the transfer is over and
+       `_refused()` says so, rather than asking a holder that has now said no three times. */
+    if (t->naks > 0u && t->naks < (uint8_t)IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX && quiet_ms >= iotdata_node_content_transfer_roundtrip_s(t) * 1000u)
+        return true;
     return t->moved_since_ask && quiet_ms >= (uint32_t)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S * 1000u;
+}
+
+/* A TRANSFER THAT CAME BACK FROM A SLEEP -- I.54(b). The state here is plain data with no pointers,
+ * so a caller can keep it across a deep sleep in RTC memory and hand it straight back; what it
+ * CANNOT keep is the meaning of its timestamps, because the tick clock restarts at zero on every
+ * wake. This restamps them and nothing else.
+ *
+ * RESTAMPED TO NOW RATHER THAN CARRIED FORWARD, for the same reason the store's resume does it:
+ * `reask_s` and `stall_s` ask *how long since something happened*, and the honest answer across a
+ * sleep is "since I was last awake". A sleeping node was not listening, so the holder's silence
+ * during it is not evidence about the holder. Carried forward, the stamps are from before a clock
+ * reset -- `now_ms - asked_ms` underflows to about four billion -- and every patience in the module
+ * expires on the first wake, which is the fault this change exists to remove wearing a different
+ * hat.
+ *
+ * THE TAG IS NOT TOUCHED, deliberately. It identifies the attempt a holder is answering, and an
+ * answer still in the air when the node slept is answering the tag we went to sleep on. Bumping it
+ * here would throw away exactly the burst most likely to be arriving.
+ *
+ * The counters are not touched either: they are a reader's instrument and must stay monotonic
+ * across the life of the object, which is more than the life of one wake.
+ *
+ * Returns true if there was a transfer to restamp. */
+static inline bool iotdata_node_content_transfer_resume(iotdata_node_content_transfer_t *const t, const uint32_t now_ms) {
+    if (t == NULL || !t->active)
+        return false;
+    t->began_ms = now_ms;
+    t->asked_ms = now_ms;
+    t->moved_ms = now_ms;
+    t->moved_since_ask = false; /* whatever the last ask bought, it is not a continuation now */
+    return true;
+}
+
+/* HAS THE HOLDER SAID NO ENOUGH TIMES TO BE BELIEVED -- I.56, and it is a question rather than an
+ * action for the same reason `_due()` is: the caller owns the store, so the caller aborts the
+ * insert. The status to abort with is `ERR_ABSENT`, which is what the holder actually told us, and
+ * that matters beyond wording: today a destroyed object, an evicted cache entry and a dead radio all
+ * end a transfer as `timed out`, and only the last one is a radio problem. A transfer ending as
+ * *no such content id* is a transfer whose holder answered.
+ *
+ * A TRANSFER THAT IS NOT RUNNING IS NEVER REFUSED, so a caller may ask without checking first. */
+static inline bool iotdata_node_content_transfer_refused(const iotdata_node_content_transfer_t *const t) {
+    return t != NULL && t->active && t->naks >= (uint8_t)IOTDATA_NODE_CONTENT_TRANSFER_NAKS_MAX;
 }
 
 /* Has the store finished with the insert this transfer owns? Clears our half when it has, so that

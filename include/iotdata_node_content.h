@@ -305,6 +305,12 @@ typedef struct {
     bool begun;
     /* counters, for `content stat` and for a test to assert on rather than infer */
     uint32_t stat_announced, stat_claimed, stat_deleted, stat_inserted, stat_insert_failed, stat_scratch_reaped, stat_reoffers;
+    /* INSERTS PICKED UP RATHER THAN STARTED (I.54(b)). Counted apart from `stat_inserted` because
+       the two answer different questions: that one asks how many objects this node assembled, this
+       one asks how many sleeps it assembled them across -- which is the number that says whether
+       the resume path is doing anything at all, and the first thing to read if a duty-cycled node's
+       transfers are mysteriously slow. */
+    uint32_t stat_resumed;
     /* Both of these mean the firmware is misdimensioned rather than that something went wrong, so
        they are counted and visible instead of logged once and lost. */
     uint32_t stat_own_full, stat_scan_full;
@@ -437,14 +443,24 @@ static inline int iotdata_node_content_begin(iotdata_node_content_t *const c, co
         ids[n++] = id;
     }
 
+    /* AN INSERT ALREADY PICKED UP IS NOT AN ORPHAN, and this is I.60's rule in the second of the two
+       places that needed telling. `insert_resume()` exists to be called BEFORE this function -- the
+       job comes back first, then the store is swept for what is left -- so by the time the reaping
+       below runs there may be a LIVE scratch in the list. Without this exclusion, a duty-cycled node
+       would reap on every wake the very bytes it had just reopened, and the symptom would be a
+       transfer that restarts for ever while every counter reads healthy. Same shape as
+       `content-delete 000001`, same fix, found the same way: by writing the thing that made it
+       reachable. */
+    const uint32_t live = (c->rx.active && iotdata_node_content_id_is_scratch(c->rx.scratch)) ? c->rx.scratch : 0u;
+
     int announced = 0;
     for (uint8_t i = 0; i < n; i++) /* 1: scratch, offered -- the only chance a resumer gets */
-        if (iotdata_node_content_id_is_scratch(ids[i])) {
+        if (iotdata_node_content_id_is_scratch(ids[i]) && ids[i] != live) {
             (void)iotdata_node_content_announce(c, ids[i], now_ms);
             announced++;
         }
-    for (uint8_t i = 0; i < n; i++) /* 2: scratch nobody took, reaped */
-        if (iotdata_node_content_id_is_scratch(ids[i]) && _iotdata_node_content_owner_of(c, ids[i]) == NULL) {
+    for (uint8_t i = 0; i < n; i++) /* 2: scratch nobody took, reaped -- and never the live one */
+        if (iotdata_node_content_id_is_scratch(ids[i]) && ids[i] != live && _iotdata_node_content_owner_of(c, ids[i]) == NULL) {
             c->backend->destroy(c->backend->ctx, ids[i]);
             c->stat_scratch_reaped++;
         }
@@ -524,6 +540,82 @@ static inline iotdata_node_content_status_t iotdata_node_content_insert_begin(io
     return IOTDATA_NODE_CONTENT_OK;
 }
 
+/* PICK UP AN INSERT WHOSE BOOKKEEPING DID NOT SURVIVE -- I.54(b), and on a duty-cycled node that
+ * means a deep sleep: the scratch bytes are on flash, the writer and the running arithmetic were
+ * RAM. Without this, a transfer of more than one burst can never finish on such a node, because
+ * every wake starts the object again.
+ *
+ * WHAT THE CALLER SUPPLIES is the insert's IDENTITY -- the real id, the scratch id it was staging
+ * under, the size and hash the manifest promised. That is the part only the caller can have kept
+ * (RTC memory, or a state block). WHAT THIS FUNCTION ESTABLISHES is everything derived: how far the
+ * bytes actually got, and the running checksum over them.
+ *
+ * AND IT RE-SUMS RATHER THAN TRUSTING A RETAINED CRC, WHICH IS THE DESIGN DECISION HERE.
+ * `crc_have` could have been carried across the sleep in RTC memory alongside the rest, and it
+ * would have been one read pass cheaper. It is not, for a reason I.12 measured on silicon: RTC
+ * memory survives a panic and does NOT survive a brownout. A resume that trusted a stale running
+ * sum would therefore produce, on a battery node at exactly the moment its supply dipped, an object
+ * that assembles to the full declared length and fails its checksum at commit -- which is I.59,
+ * the single most expensive failure this subsystem has had, manufactured on purpose. Re-summing
+ * makes the retained state ADVISORY: if any of it is wrong or missing, the resume fails and the
+ * transfer starts over, which costs airtime and cannot corrupt anything.
+ *
+ * THE TIMESTAMPS ARE RESTAMPED TO NOW, and that is not laziness either. `stall_s` asks "how long
+ * since this insert last progressed", and the answer a sleeping node should give is "since I was
+ * last awake" -- it was not listening, so the holder's silence is not evidence about the holder.
+ * Carrying the old stamps across would abandon almost every insert on its first wake, which is the
+ * fault this whole change exists to remove, wearing a different hat. (An earlier draft of I.54(b)
+ * called for a sleep-surviving clock on the model of I.50's offers table. Restamping is both
+ * simpler and more correct: there is no second clock to keep in step.)
+ *
+ * Returns OK with the insert active and ready to be written at `held`, or why not. */
+static inline iotdata_node_content_status_t iotdata_node_content_insert_resume(iotdata_node_content_t *const c, const uint32_t id, const uint32_t scratch, const uint32_t size, const uint64_t crc, const uint32_t stall_s,
+                                                                               const uint32_t now_ms) {
+    if (c == NULL || c->backend == NULL || c->backend->resume == NULL || c->backend->read == NULL)
+        return IOTDATA_NODE_CONTENT_ERR_STATE; /* a store that cannot reopen is not a failure: the
+                                                  caller starts the object again */
+    if (c->rx.active || _iotdata_node_content_busy(c)) /* THE ONE ACTIVE JOB RULE, unchanged */
+        return IOTDATA_NODE_CONTENT_ERR_STATE;
+    if (!iotdata_node_content_id_is_valid(id) || !iotdata_node_content_id_is_scratch(scratch))
+        return IOTDATA_NODE_CONTENT_ERR_ID; /* the pair has to be the shape insert_begin made */
+    if (size == 0u)
+        return IOTDATA_NODE_CONTENT_ERR_SIZE;
+    uint32_t held = 0u;
+    if (!c->backend->resume(c->backend->ctx, scratch, size, &held))
+        return IOTDATA_NODE_CONTENT_ERR_STORE;
+    /* RE-SUM WHAT IS THERE, in the same block size the write path uses. A short read is a store that
+       cannot give back what it said it holds, which is exactly the case not to continue from. */
+    uint64_t have = _IOTDATA_CRC64_INIT;
+    uint8_t buf[IOTDATA_NODE_CONTENT_BLOCK_BYTES];
+    for (uint32_t off = 0u; off < held;) {
+        const uint32_t want = ((held - off) < (uint32_t)sizeof(buf)) ? (held - off) : (uint32_t)sizeof(buf);
+        if (c->backend->read(c->backend->ctx, scratch, off, buf, want) != (int)want)
+            return IOTDATA_NODE_CONTENT_ERR_STORE;
+        have = _iotdata_crc64(buf, want, have);
+        off += want;
+    }
+    c->rx = (const iotdata_node_content_insert_t){
+        .active = true,
+        .id = id,
+        .scratch = scratch,
+        .size = size,
+        .offset = held,
+        .crc_want = crc,
+        .crc_have = have,
+        .started_ms = now_ms,
+        .last_ms = now_ms,
+        .stall_ms = ((stall_s != 0u) ? stall_s : (uint32_t)IOTDATA_NODE_CONTENT_INSERT_TIMEOUT_S) * 1000u, /* the same expression insert_begin uses */
+    };
+    /* ALREADY WHOLE IS A LEGAL RESUME, and it has to be handled here rather than left to the first
+       write: a node that slept between the last chunk landing and the tick that would have committed
+       it wakes with every byte present and nothing to append. Saying `ready` lets the next tick
+       verify and land it, which is the same path a non-sleeping node takes. */
+    if (held == size)
+        c->rx.ready = true;
+    c->stat_resumed++;
+    return IOTDATA_NODE_CONTENT_OK;
+}
+
 /* The next run of bytes, at the offset they belong at. `off` is checked rather than trusted: it is
    the only thing standing between a dropped line and a file that is the right length and the wrong
    content, and catching it here means the checksum is a backstop instead of the sole defence.
@@ -570,6 +662,19 @@ static inline void iotdata_node_content_insert_abort(iotdata_node_content_t *con
 
 static inline bool iotdata_node_content_insert_active(const iotdata_node_content_t *const c) {
     return c != NULL && c->rx.active;
+}
+
+/* WHICH SCRATCH ID THE INSERT IN FLIGHT IS STAGING UNDER, or 0 if there is none -- I.54(b).
+ *
+ * IT IS NOT PART OF `insert_progress()`, and that is the point of a separate accessor: progress is
+ * what an operator wants reported, and the scratch id is the module's private business everywhere
+ * else in this header (the inventory omits it, the sweep reaps it, `content-delete` refuses it). The
+ * one legitimate caller is a node that must hand the pair back to `insert_resume()` after a sleep,
+ * and asking for it by this name says so.
+ *
+ * IT IS READ-ONLY, deliberately: nothing may SET the scratch but `insert_begin`'s probe. */
+static inline uint32_t iotdata_node_content_insert_scratch(const iotdata_node_content_t *const c) {
+    return (c != NULL && c->rx.active) ? c->rx.scratch : 0u;
 }
 
 static inline void iotdata_node_content_insert_progress(const iotdata_node_content_t *const c, uint32_t *const id, uint32_t *const have, uint32_t *const want) {

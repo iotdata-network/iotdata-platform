@@ -315,6 +315,89 @@ static void test_insert_refusals(void) {
 
 /* ------------------------------------------------------------------------------------------- */
 
+/* AN INSERT THAT OUTLIVES ITS WRITER -- I.54(b). The case is a duty-cycled node: the scratch bytes
+ * are on flash, the handle and the running arithmetic were RAM, and a deep sleep takes the second
+ * without touching the first. The reboot is simulated the only honest way available here -- the
+ * content module is re-initialised over the SAME store, which is exactly what the node sees.
+ *
+ * THE ASSERTION THAT MATTERS IS THE LAST ONE: the object lands at its real id with the bytes that
+ * went in, having been written in two halves either side of a module that forgot everything. If the
+ * re-sum were wrong the commit would fail its checksum instead, which is I.59's symptom -- so this
+ * test is also the guard on the decision not to carry `crc_have` across in RTC memory. */
+static void test_insert_resumed_after_its_writer_died(void) {
+    printf("\nan insert picked up after the writer that started it is gone\n");
+    filestore_ram_t fs;
+    iotdata_node_content_t c;
+    fake_t keeper = { .tag = "keeper", .on_claim = R_MINE };
+    const iotdata_node_content_consumer_t k = consumer_of(&keeper);
+    iotdata_node_content_init(&c, filestore_ram_init(&fs));
+    CHECK(iotdata_node_content_register(&c, &k), "a consumer registers");
+    uint32_t now = 5000u;
+
+    uint8_t data[300];
+    (void)fill(data, sizeof(data));
+    const uint64_t crc = _iotdata_crc64(data, sizeof(data), _IOTDATA_CRC64_INIT);
+
+    CHECK(iotdata_node_content_insert_begin(&c, 0x5BF001u, sizeof(data), crc, 0u, now) == IOTDATA_NODE_CONTENT_OK, "an insert is declared");
+    uint32_t sid = 0u, cursor = 0u;
+    CHECK(fs.backend.iterate(&fs, &cursor, &sid) && iotdata_node_content_id_is_scratch(sid), "staging under a scratch id");
+
+    /* HALF OF IT LANDS. 128 is four chunks and not a block boundary, so the re-sum below has to
+       walk a partial final block rather than a tidy multiple -- the case an off-by-one survives. */
+    CHECK(iotdata_node_content_insert_write(&c, 0u, data, 128u, now) == IOTDATA_NODE_CONTENT_OK, "and the first 128 bytes of it are written");
+    uint32_t pid = 0, have = 0, want = 0;
+    iotdata_node_content_insert_progress(&c, &pid, &have, &want);
+    CHECK(pid == 0x5BF001u && have == 128u && want == sizeof(data), "progress says 128 of 300");
+
+    /* THE SLEEP. Everything the module knew is gone; the store is untouched, as flash would be. */
+    memset(&c, 0xA5, sizeof(c)); /* not merely zeroed: a resume must not work by reading stale zeros */
+    iotdata_node_content_init(&c, &fs.backend);
+    CHECK(iotdata_node_content_register(&c, &k), "the consumer registers again, as it would on a wake");
+    CHECK(!iotdata_node_content_insert_active(&c), "and the module knows nothing of any insert");
+    CHECK(iotdata_node_content_stat(&c, sid, &want, &have) && have == 128u, "while the STORE still holds the 128 bytes and says so");
+
+    /* AND IT IS PICKED UP. 300 and the crc come from the caller's own retained identity; 128 and the
+       running sum are established here, from the bytes. */
+    now += 60000u; /* a sleep, and the restamp is what stops this reading as 60s of stall */
+    CHECK(iotdata_node_content_insert_resume(&c, 0x5BF001u, sid, sizeof(data), crc, 0u, now) == IOTDATA_NODE_CONTENT_OK, "the insert is RESUMED");
+    /* AND THE ORDER IS LOAD-BEARING: the job comes back BEFORE the store is swept. Called the other
+       way round, `begin()`'s orphan reaping destroys the scratch that was just reopened -- which is
+       what this test found, and is why that loop now excludes the live one. */
+    CHECK(iotdata_node_content_begin(&c, now) >= 0, "and only THEN does the module start and sweep");
+    CHECK(c.stat_scratch_reaped == 0u, "which reaps nothing: a resumed insert is not an orphan");
+    CHECK(fs.backend.stat(&fs, sid, NULL, NULL), "and the scratch it is writing to is still there");
+    CHECK(c.stat_resumed == 1u, "and counted as a resume rather than as a fresh insert");
+    CHECK(c.stat_inserted == 0u, "which is a different number");
+    iotdata_node_content_insert_progress(&c, &pid, &have, &want);
+    CHECK(pid == 0x5BF001u && have == 128u && want == sizeof(data), "progress reads 128 of 300 again, from the store rather than from memory");
+
+    /* THE REST LANDS ON THE MARK THE STORE REPORTED, and the commit verifies the whole object. */
+    CHECK(iotdata_node_content_insert_write(&c, 128u, &data[128], sizeof(data) - 128u, now) == IOTDATA_NODE_CONTENT_OK, "the remaining 172 bytes are appended");
+    CHECK(iotdata_node_content_tick(&c, now) == IOTDATA_NODE_CONTENT_EVENT_ARRIVED, "the tick verifies it and reports ARRIVED -- so the re-summed crc was right");
+    CHECK(fs.backend.stat(&fs, 0x5BF001u, NULL, NULL), "the file is at its real id");
+    CHECK(!fs.backend.stat(&fs, sid, NULL, NULL), "and the scratch is gone");
+    uint8_t back[300];
+    CHECK(fs.backend.read(&fs, 0x5BF001u, 0u, back, sizeof(back)) == (int)sizeof(back) && memcmp(back, data, sizeof(data)) == 0, "AND THE BYTES ARE THE BYTES THAT WENT IN, written either side of a reboot");
+
+    /* WHAT A RESUME REFUSES, because each of these is a way to corrupt an object rather than to
+       lose one -- and losing one is always the safe direction here. */
+    printf("\nand what a resume will not do\n");
+    {
+        filestore_ram_t fs2;
+        iotdata_node_content_t c2;
+        iotdata_node_content_init(&c2, filestore_ram_init(&fs2));
+        CHECK(iotdata_node_content_insert_resume(&c2, 0x5BF001u, 0x000001u, 300u, crc, 0u, now) == IOTDATA_NODE_CONTENT_ERR_STORE, "a scratch that is not there cannot be resumed");
+        CHECK(iotdata_node_content_insert_begin(&c2, 0x5BF002u, 64u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_OK, "an insert begins");
+        uint32_t s2 = 0u, cur2 = 0u;
+        CHECK(fs2.backend.iterate(&fs2, &cur2, &s2), "and stages somewhere");
+        CHECK(iotdata_node_content_insert_resume(&c2, 0x5BF003u, s2, 64u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_STATE, "and no resume may start while one is already active -- the ONE ACTIVE JOB RULE");
+        iotdata_node_content_end(&c2);
+        iotdata_node_content_init(&c2, &fs2.backend);
+        CHECK(iotdata_node_content_insert_resume(&c2, 0x000005u, s2, 64u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "a scratch id as the REAL id is malformed");
+        CHECK(iotdata_node_content_insert_resume(&c2, 0x5BF003u, 0x5BF004u, 64u, 0u, 0u, now) == IOTDATA_NODE_CONTENT_ERR_ID, "and so is a real id where the scratch belongs: the pair must be the shape insert_begin made");
+    }
+}
+
 static void test_supersede(void) {
     printf("\nnew bytes under an old id replace it -- but only once they have been proven\n");
     filestore_ram_t fs;
@@ -712,6 +795,7 @@ int main(void) {
     test_backend();
     test_insert_happy();
     test_insert_refusals();
+    test_insert_resumed_after_its_writer_died();
     test_supersede();
     test_cold_boot();
     test_claim_results();

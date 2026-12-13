@@ -268,8 +268,40 @@ static iotdata_node_content_t _iapp_content;
 static iotdata_node_content_manifests_t _iapp_offers; /* what it has been TOLD content is */
 /* THE ONE TRANSFER THIS NODE IS FETCHING, if any -- one is the limit, and not arbitrarily: the
    store has a single insert slot, so a second would be refused below us anyway (§10's "at most one
-   request outstanding"). */
-static iotdata_node_content_transfer_t _iapp_transfer;
+   request outstanding").
+
+   RTC-HELD SINCE 2026-12-13 (I.54(b)), so it survives a deep sleep. Before that, a transfer could
+   only live inside one wake, which is why it had to INHIBIT sleep -- and on this class that meant a
+   node held awake with its radio stopped, deaf, waiting out its own stall tolerance. The state is
+   plain data with no pointers, so retaining it is sound; what does not survive is the meaning of
+   its timestamps, because the tick clock restarts at zero on every wake, and
+   `iotdata_node_content_transfer_resume()` is what restamps them.
+
+   NOT _RTC_DATA_STRUCT'd IDLY: RTC memory is scarce and this is 80-odd bytes of it. It is spent
+   because the alternative is that a sensor can never fetch an object bigger than one burst, which
+   is every object worth fetching. */
+static _RTC_DATA_STRUCT iotdata_node_content_transfer_t _iapp_transfer;
+/* AND WHAT THE STORE CANNOT WORK OUT FOR ITSELF, which is the insert's IDENTITY. The bytes are on
+   flash and their length is a fact about the file; the real id, the scratch id they are staging
+   under, the declared size and the promised hash are not written down anywhere the store can read.
+   Four values, kept here for `iotdata_node_content_insert_resume()` to be handed back.
+
+   `magic` IS THE VALIDITY, by the same argument IAPP_STATE_MAGIC makes for the operating block:
+   RTC_NOINIT memory is GARBAGE on a cold boot, not zeroes, so "is there a transfer to resume" cannot
+   be answered by looking for a non-zero id. A resume driven by garbage would hand the store a
+   scratch id that is somebody else's file. */
+#define IAPP_INSERT_KEEP_MAGIC 0x494E5331u /* "INS1" */
+typedef struct {
+    uint32_t magic;
+    uint32_t id, scratch, size;
+    uint64_t crc;
+} iapp_insert_keep_t;
+static _RTC_DATA_STRUCT iapp_insert_keep_t _iapp_insert_keep;
+/* THE RECEIVE WINDOW'S CADENCE, PERSISTED -- I.7(c). Plain RAM like the offers image and for the
+   same reason: it is written to the datastore at the end of every cycle and read back at boot, so
+   RTC would buy nothing and cost RTC space. What it saves is six hours of unreachability after a
+   power cycle (see iotdata_node_window_persist_pack's note). */
+static iotdata_node_window_state_t _iapp_window_image;
 /* THE NODE, FOR THE CALLBACKS THAT HAVE NOWHERE ELSE TO GET IT. `iapp_state` is declared a couple
    of hundred lines below this point, and the content seam's handlers take no context -- so asking
    for the station and the sequence needs a pointer set once at init, exactly as the relay's
@@ -554,6 +586,18 @@ static iotdata_node_content_status_t _iapp_content_fetch(const uint32_t id, cons
     const iotdata_node_content_status_t rc = iotdata_node_content_transfer_begin(&_iapp_transfer, &_iapp_content, id, m->size, m->hash, now_ms);
     if (rc != IOTDATA_NODE_CONTENT_OK)
         return rc;
+    /* WRITE DOWN WHAT A RESUME WILL NEED -- I.54(b). The scratch id is probed by the store, so it is
+       only knowable AFTER begin, and it is the one of the four that cannot be recovered from the
+       manifest afterwards: the file on flash is named for it. Kept here, at the one site that starts
+       an insert, rather than snapshotted by whatever notices a wake -- a snapshot taken elsewhere can
+       be forgotten, and the symptom of forgetting is a resume aimed at the wrong file. */
+    _iapp_insert_keep = (iapp_insert_keep_t){
+        .magic = IAPP_INSERT_KEEP_MAGIC,
+        .id = id,
+        .scratch = iotdata_node_content_insert_scratch(&_iapp_content),
+        .size = m->size,
+        .crc = m->hash,
+    };
     ESP_LOGI(__tag_iapp, "content: fetching %06" PRIx32 ", %" PRIu32 " byte(s), %" PRIu32 " chunk(s)", id, m->size, iotdata_content_chunks_for(m->size));
     (void)_iapp_content_ask(now_ms);
     return IOTDATA_NODE_CONTENT_OK;
@@ -575,6 +619,16 @@ static void _iapp_content_transfer_tick(const uint32_t now_ms) {
                  _iapp_transfer.stat_asked, _iapp_transfer.stat_served, _iapp_transfer.stat_snarfed, _iapp_transfer.stat_chunks, _iapp_transfer.stat_skipped, _iapp_transfer.stat_stale);
         return;
     }
+    /* THE HOLDER HAS TOLD US, REPEATEDLY, THAT IT HAS NONE OF IT -- I.56. Three refusals a round
+     * trip apart, with no bytes in between, so there is nothing left to wait for: end the insert
+     * with the status we were actually given rather than letting `stall_s` spend another five
+     * minutes arriving at `timed out`. The store's tick reports the event on the next pass, so the
+     * log line names the object and the reason without this site saying it twice. */
+    if (iotdata_node_content_transfer_refused(&_iapp_transfer)) {
+        ESP_LOGW(__tag_iapp, "content: %06" PRIx32 " refused %" PRIu32 " time(s) -- the holder has none of it, so giving up rather than waiting out the stall", _iapp_transfer.id, _iapp_transfer.stat_naks);
+        iotdata_node_content_insert_abort(&_iapp_content, IOTDATA_NODE_CONTENT_ERR_ABSENT);
+        return;
+    }
     /* NEVER HAVING MANAGED TO ASK IS ITSELF A REASON TO ASK, independent of the pacing. The first
      * ask is sent by _iapp_content_fetch and not by this clock, so if the window guard above refused
      * it -- the command having arrived near the end of a window -- `due` would not come true until a
@@ -594,6 +648,41 @@ static void _iapp_content_transfer_tick(const uint32_t now_ms) {
  * whole stall tolerance without a single chunk arriving, every cycle. The receive-window loop is
  * the one place that holds the node with its radio up and reads frames, so that is where a transfer
  * is allowed to keep it. The same lesson the console lock learned in 2026-12-10, in a new costume. */
+/* A TRANSFER IN FLIGHT FORBIDS SLEEP, which is the reason the inhibitor registry exists at all --
+ * iotdata_node_sleep.h's own note names "a content transfer in flight" as a case it was built for.
+ *
+ * AND IT IS HONOURED IN THE RECEIVE LOOP, NOT AT THE SLEEP DECISION, which is the part that matters
+ * on this device class. The deep-sleep path's wait loop ticks the store but the radio has already
+ * been stopped by then, so a node held THERE is awake, powered and DEAF -- it would wait out the
+ * whole stall tolerance without a single chunk arriving, every cycle. The receive-window loop is
+ * the one place that holds the node with its radio up and reads frames, so that is where a transfer
+ * is allowed to keep it. The same lesson the console lock learned in 2026-12-10, in a new costume.
+ *
+ * I RETIRED THIS ON 2026-12-13 AND PUT IT BACK THE SAME DAY, which is worth the lines it costs.
+ * I.54(b) option (B) lets a transfer survive a deep sleep, and I read that as "so nothing needs to
+ * stay awake for it". Wrong, and the bench said so within the hour: every sensor transfer in
+ * node.content_transfer_one_frame came back `asked 3, served 0, chunks 0` and timed out, while both
+ * relay items passed.
+ *
+ * THE MEASUREMENT, because it is the whole argument. A sensor asks inside its 30s window; the
+ * gateway answers that ask about seven seconds later and the down-frame goes out on its next drain
+ * tick -- so the four-frame answer landed, three times running, 13 to 15 seconds AFTER the window
+ * had closed:
+ *
+ *     sensor1 window closed  uptime 1842096        gateway served 11:42:12  4 of 4 frames, 796 bytes
+ *     sensor1 window opened  uptime 1872356        (nothing arrived in between)
+ *
+ * TWO TIMESCALES, AND I CONFLATED THEM. (B) removes the need to stay awake ACROSS CYCLES, because a
+ * transfer that sleeps can now be picked up again. It says nothing about the seconds between asking
+ * and being answered WITHIN one exchange, and that is what this predicate was holding open.
+ *
+ * SO IT IS BACK EXACTLY AS IT WAS, deliberately unrefined. The bounded version -- hold the radio up
+ * only while an answer is still plausible (`quiet_ms < roundtrip_s`), and let the node sleep between
+ * attempts instead of waiting out `stall_s` awake -- is the right shape and is strictly better than
+ * this on a dead holder. It is NOT built here, because the measured round trip above (13-15s after a
+ * close, so up to ~45s from the ask) is larger than the 20s `roundtrip_s` default it would be bounded
+ * by, and shipping it on those figures would reproduce this same failure in a narrower window. It
+ * wants the measurement first, which is I.54's remaining work rather than a line to guess at. */
 static bool _iapp_content_inhibits_sleep(__attribute__((unused)) const uint32_t now_ms, const char **const why) {
     if (!iotdata_node_content_transfer_active(&_iapp_transfer))
         return false;
@@ -1286,6 +1375,12 @@ static bool iapp_init(iapp_state_t *const as) {
            later, once there is a table to restore into. */
         if (!iotdata_node_state_insert(&as->running->node, IOTDATA_NODE_CONTENT_MANIFESTS_STATE_TAG, IOTDATA_NODE_CONTENT_MANIFESTS_STATE_VERSION, &_iapp_offers_image, sizeof(_iapp_offers_image), NULL))
             ESP_LOGW(__tag_iapp, "state: the offers table will not persist (no room) -- heard offers will not survive a sleep");
+        /* THE WINDOW CADENCE, registered here for the ordering reason the comment above gives: a
+           block registered after `state_load()` stays at its defaults, which for this one means the
+           cold boot it exists to fix. Restored into the node a few lines below, once the load has
+           run. */
+        if (!iotdata_node_state_insert(&as->running->node, IOTDATA_NODE_WINDOW_STATE_TAG, IOTDATA_NODE_WINDOW_STATE_VERSION, &_iapp_window_image, sizeof(_iapp_window_image), NULL))
+            ESP_LOGW(__tag_iapp, "state: the receive-window cadence will not persist (no room) -- a power cycle will cost a whole window interval of reachability");
         if (!iotdata_node_settings_attach(&as->running->node_settings, &as->running->node))
             ESP_LOGW(__tag_iapp, "state: persistence not available, protocol settings will not persist");
         if (!iotdata_node_bind(&as->operating->node, &as->running->node, IAPP_STATE_TAG))
@@ -1295,6 +1390,14 @@ static bool iapp_init(iapp_state_t *const as) {
         ESP_LOGI(__tag_iapp, "state: persistence %s, %s", restored ? "restored" : "defaulted", iotdata_node_state_str(&as->running->node, sbuf, sizeof(sbuf)));
         if (!iotdata_node_state_fits(&as->running->node))
             ESP_LOGE(__tag_iapp, "state: the registered blocks do not fit -- NOTHING will persist");
+        /* AND PUT THE CADENCE BACK, after the load and before anything advances it. Reported only
+           when there is something to report: "restored 0ms" and "defaulted" are the same fact and
+           the line would say nothing. */
+        {
+            const uint32_t were_ms = iotdata_node_window_persist_restore(&as->operating->node, &_iapp_window_image);
+            if (were_ms != 0u)
+                ESP_LOGI(__tag_iapp, "node: receive-window cadence restored at %" PRIu32 "ms into its interval", were_ms);
+        }
         if (iotdata_node_station_restore(&as->operating->node, &as->running->node_settings))
             ESP_LOGI(__tag_iapp, "node: station=%" PRIu16 " restored from persisted settings", iotdata_node_station(&as->operating->node));
         if (!iotdata_node_config_load(&as->running->datastore))
@@ -1394,7 +1497,8 @@ static bool iapp_init(iapp_state_t *const as) {
            station and a sequence and the handlers it hangs off take no context. */
         _iapp_content_node = &as->operating->node;
         iotdata_node_content_control_fetch_init(_iapp_content_fetch);
-        /* A TRANSFER FORBIDS SLEEP while it is running. Registered unconditionally -- even where the
+        /* A TRANSFER FORBIDS SLEEP while it is running -- see the predicate's own note, including why
+           it was briefly retired and put straight back. Registered unconditionally -- even where the
            store did not mount -- because the predicate answers from the transfer's own state, and a
            transfer cannot be active on a node that has no store: an inhibitor that exists only on
            the happy path is one nobody tests. */
@@ -1404,6 +1508,43 @@ static bool iapp_init(iapp_state_t *const as) {
         else if (be == NULL)
             ESP_LOGW(__tag_iapp, "content: no store -- the `storage` partition would not mount");
         else {
+            /* A TRANSFER THAT WAS RUNNING WHEN WE WENT TO SLEEP COMES BACK FIRST -- I.54(b), and the
+             * ORDER here is load-bearing in two directions.
+             *
+             * BEFORE `content_begin()`, because that function sweeps the store and reaps every
+             * scratch nobody has claimed. Resuming first makes the insert live, and the sweep now
+             * excludes the live one -- the exclusion and this ordering are one mechanism, and
+             * reversing either reaps the bytes we are coming back for. (That is how the unit test
+             * found it.)
+             *
+             * AND ONLY ON A WARM BOOT. `_iapp_insert_keep` is RTC_NOINIT, so on a cold boot it is
+             * GARBAGE rather than zeroes -- hence the magic, and hence `cold_boot` being consulted
+             * as well: two independent reasons to disbelieve it, because a resume driven by garbage
+             * hands the store a scratch id belonging to somebody else's file.
+             *
+             * A FAILED RESUME IS NOT AN ERROR. The bytes may have been reaped by an earlier build,
+             * the partition may have been reformatted, a brownout may have taken the RTC block. In
+             * every case the object is simply fetched again, which costs airtime and cannot corrupt
+             * anything -- the reason `insert_resume()` re-sums rather than trusting a retained crc. */
+            if (!cold_boot && _iapp_insert_keep.magic == IAPP_INSERT_KEEP_MAGIC && iotdata_node_content_transfer_active(&_iapp_transfer)) {
+                const iotdata_node_content_status_t rrc =
+                    iotdata_node_content_insert_resume(&_iapp_content, _iapp_insert_keep.id, _iapp_insert_keep.scratch, _iapp_insert_keep.size, _iapp_insert_keep.crc, 0u, (uint32_t)hw_time_ms());
+                if (rrc == IOTDATA_NODE_CONTENT_OK) {
+                    uint32_t rid = 0u, rhave = 0u, rwant = 0u;
+                    iotdata_node_content_insert_progress(&_iapp_content, &rid, &rhave, &rwant);
+                    (void)iotdata_node_content_transfer_resume(&_iapp_transfer, (uint32_t)hw_time_ms());
+                    ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " RESUMED across the sleep at %" PRIu32 " of %" PRIu32 " byte(s)", rid, rhave, rwant);
+                } else {
+                    ESP_LOGW(__tag_iapp, "content: %06" PRIx32 " could not be resumed (%s) -- it will be fetched again", _iapp_insert_keep.id, iotdata_node_content_status_name(rrc));
+                    _iapp_insert_keep.magic = 0u;
+                    _iapp_transfer = (iotdata_node_content_transfer_t){ 0 };
+                }
+            } else if (_iapp_insert_keep.magic == IAPP_INSERT_KEEP_MAGIC || iotdata_node_content_transfer_active(&_iapp_transfer)) {
+                /* HALF A STATE IS WORSE THAN NONE, so both halves go together. A cold boot reaches
+                   here with garbage in one or both, and the store's own sweep takes the orphan. */
+                _iapp_insert_keep.magic = 0u;
+                _iapp_transfer = (iotdata_node_content_transfer_t){ 0 };
+            }
             const int offered = iotdata_node_content_begin(&_iapp_content, (uint32_t)hw_time_ms());
             const int back = iotdata_node_content_manifests_restore(&_iapp_offers, &_iapp_content, (uint32_t)hw_time_ms());
             if (back > 0)
@@ -1645,6 +1786,7 @@ static bool iapp_exec(iapp_state_t *const as) {
            is writing a stale image -- which packing here makes impossible. A relay or a gateway,
            whose state is written on a deferred tick, uses persist_sync() and touch() instead. */
         (void)iotdata_node_content_manifests_persist_pack(&_iapp_offers, &_iapp_offers_image);
+        iotdata_node_window_persist_pack(&as->operating->node, &_iapp_window_image);
         iotdata_node_state_flush(&as->running->node);
         if (ev == IAPP_EV_SLEEP_LIGHT || ev == IAPP_EV_SLEEP_DEEP) {
             if (!iapp_sleep(as, start_ms, ev == IAPP_EV_SLEEP_DEEP))
