@@ -2309,6 +2309,122 @@ static void test_a_restart_with_a_tableful(void) {
    round every 49.7 days and a relay is expected to run for months. Everything here does its
    arithmetic as a difference, which is correct across the wrap -- this pins it, because the
    failure mode is an offer that either never expires or expires the instant it is made. */
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE WHOLE TABLE AS NODE STATE, which is the half a sidecar structurally cannot do: a HEARD offer
+// has no bytes for one to sit beside. These prove the three cases the restore distinguishes, and
+// the middle one is the entire reason a clock is stored rather than an age.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+static iotdata_node_content_manifests_state_t image;
+
+static void test_a_heard_offer_survives_a_restart_as_state(void) {
+    printf("\na heard offer comes back from node state, which a sidecar could never do\n");
+    setup();
+    /* A CLOCK THE OWNER FEEDS IN, as a sleepy node's owner does beside its tick. A build that never
+       calls this gets unstamped rows, which is a case of its own below. */
+    iotdata_node_content_manifests_clock(&offers, 400000u);
+    CHECK(offer(0x601001u, "somebody else's", 96u, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer is heard");
+    CHECK(iotdata_node_content_manifests_count(&offers) == 1u, "and held");
+
+    CHECK(iotdata_node_content_manifests_persist_pack(&offers, &image) == 1u, "one row packs into the state image");
+    CHECK(image.count == 1u, "and the image says so");
+
+    /* THE RESTART. The table is RAM and does not survive; the image does. A DEEP SLEEP of 50s: the
+       continuous clock was fed that span, while the platform tick restarted at almost nothing. That
+       difference is the whole point of storing the clock. */
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    CHECK(iotdata_node_content_manifests_count(&offers) == 0u, "the table came back empty");
+    CHECK(iotdata_node_content_manifests_persist_restore(&offers, &image, 450000u, 20u) == 1, "and the heard offer came back");
+
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&offers, 0x601001u);
+    CHECK(m != NULL, "by its id");
+    if (m != NULL) {
+        CHECK(m->size == 96u, "with the bytes it described");
+        CHECK(strcmp(m->name, "somebody else's") == 0, "and its name");
+        CHECK(m->expiry_m == 600u, "and the expiry it was PROMISED, not what was left of it");
+        CHECK(!m->local, "and it is still somebody else's -- a restored heard offer must never become advertisable");
+        CHECK(m->stated_clock_ms == 400000u, "its stamp is the one that was stored");
+        CHECK((uint32_t)(20u - m->stated_ms) == 50000u, "and its age came across the sleep: 50s, re-expressed in this boot's tick");
+    }
+}
+
+static void test_a_clock_that_restarted_is_not_trusted(void) {
+    printf("\na stamp in the future means the power went out, and the row starts its life again\n");
+    setup();
+    iotdata_node_content_manifests_clock(&offers, 900000u); /* stated late in a long uptime */
+    CHECK(offer(0x601003u, "after a power cut", 64u, 0u, 5000u) == IOTDATA_NODE_CONTENT_OK, "heard");
+    CHECK(iotdata_node_content_manifests_persist_pack(&offers, &image) == 1u, "packed");
+
+    /* THE POWER WENT OUT. RTC memory went with it, so the continuous clock restarted -- and the
+       stored stamp of 900000 is now in this boot's FUTURE. */
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    CHECK(iotdata_node_content_manifests_persist_restore(&offers, &image, 3000u, 3000u) == 1, "the offer still came back");
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&offers, 0x601003u);
+    CHECK(m != NULL, "by its id");
+    if (m != NULL) {
+        CHECK(m->stated_ms == 3000u, "but its age is unknowable, so it is re-anchored to NOW");
+        CHECK(m->stated_clock_ms == 3000u, "re-stamped on the clock this boot actually has");
+    }
+}
+
+static void test_an_unstamped_row_is_age_unknown_and_not_age_zero(void) {
+    printf("\nan owner that never fed a clock in still persists, and nothing is mis-dated\n");
+    setup();
+    /* NO clock fed in at all -- a host test, or a build with no schedule. */
+    CHECK(offer(0x601004u, "unstamped", 32u, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "heard");
+    const iotdata_node_content_manifest_t *const before = iotdata_node_content_manifest_find(&offers, 0x601004u);
+    CHECK(before != NULL && before->stated_clock_ms == 0u, "the row went unstamped, which is honest");
+
+    CHECK(iotdata_node_content_manifests_persist_pack(&offers, &image) == 1u, "and it still packs");
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    CHECK(iotdata_node_content_manifests_persist_restore(&offers, &image, 77000u, 500u) == 1, "and still comes back");
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&offers, 0x601004u);
+    if (m != NULL)
+        CHECK(m->stated_ms == 500u, "re-anchored to now, because no age was ever recorded");
+}
+
+static void test_an_authored_offer_keeps_what_only_it_may_keep(void) {
+    printf("\na restored authored offer is still authored, and its generation did not restart\n");
+    setup();
+    iotdata_node_content_manifests_clock(&offers, 10000u);
+    uint8_t frame[128];
+    (void)put_file(ID_A, 448u, 0x10u);
+    CHECK(iotdata_node_content_manifest_author(&offers, &content, ID_A, "ours", 0u, 1440u, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "authored");
+    CHECK(iotdata_node_content_manifest_advertise(&offers, &content, ID_A, frame, sizeof(frame), 2000u) > 0u, "and originated once");
+    const iotdata_node_content_manifest_t *const was = iotdata_node_content_manifest_find(&offers, ID_A);
+    const uint8_t gen_was = (was != NULL) ? was->generation : 0u;
+    CHECK(gen_was != 0u, "so its generation has moved off zero");
+
+    CHECK(iotdata_node_content_manifests_persist_pack(&offers, &image) == 1u, "packed");
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    CHECK(iotdata_node_content_manifests_persist_restore(&offers, &image, 12000u, 100u) == 1, "restored");
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&offers, ID_A);
+    CHECK(m != NULL, "by its id");
+    if (m != NULL) {
+        CHECK(m->local, "AUTHORED HERE, which is what decides whether it may ever be advertised again");
+        CHECK(m->generation == gen_was, "and its generation came across exactly -- a restarted one is thrown by every relay that remembers it");
+        CHECK(m->advertised_ms == 0u, "while the tick floor starts again, which can only ever DELAY an origination");
+    }
+}
+
+static void test_a_live_row_beats_a_stored_one(void) {
+    printf("\nnothing restored may overwrite an offer this boot has already heard\n");
+    setup();
+    iotdata_node_content_manifests_clock(&offers, 1000u);
+    CHECK(offer(0x601005u, "stale", 10u, 0u, 1000u) == IOTDATA_NODE_CONTENT_OK, "an offer is heard and stored");
+    CHECK(iotdata_node_content_manifests_persist_pack(&offers, &image) == 1u, "packed");
+
+    /* THE RESTART, and this time the node hears a statement of the same id BEFORE the restore runs
+       -- a boot order nothing guarantees against, so the rule has to hold either way. */
+    iotdata_node_content_manifests_init(&offers, true, MY_STATION);
+    iotdata_node_content_manifests_clock(&offers, 50u);
+    CHECK(offer(0x601005u, "fresh", 10u, 0u, 60u) == IOTDATA_NODE_CONTENT_OK, "a newer statement arrives first");
+    CHECK(iotdata_node_content_manifests_persist_restore(&offers, &image, 100u, 100u) == 0, "and the restore takes nothing");
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&offers, 0x601005u);
+    if (m != NULL)
+        CHECK(strcmp(m->name, "fresh") == 0, "the row that is live wins, always");
+}
+
 static void test_a_clock_that_runs_for_months(void) {
     printf("\nages are differences, so they survive the 49.7-day wrap and a little skew\n");
     setup();
@@ -2411,6 +2527,11 @@ int main(void) {
     test_a_restart_with_a_tableful();
 #endif
     test_a_clock_that_runs_for_months();
+    test_a_heard_offer_survives_a_restart_as_state();
+    test_a_clock_that_restarted_is_not_trusted();
+    test_an_unstamped_row_is_age_unknown_and_not_age_zero();
+    test_an_authored_offer_keeps_what_only_it_may_keep();
+    test_a_live_row_beats_a_stored_one();
     test_the_wording();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;

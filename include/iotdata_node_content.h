@@ -222,6 +222,14 @@ typedef enum {
        so a new one goes on the END rather than in the middle where it renumbers the rest. */
     IOTDATA_NODE_CONTENT_ERR_ABSENT,  /* a well-formed id that nothing is stored under       */
     IOTDATA_NODE_CONTENT_ERR_STATION, /* §4: a well-formed id belonging to another station    */
+    /* WE ALREADY HAVE ALL OF IT, which was ERR_STATE until 2026-12-12 and should not have been.
+       The two are opposite situations wearing one word: ERR_STATE means "ask me later, I am busy"
+       and this means "never, there is nothing to do". An operator told `wrong state` by a node that
+       simply has the object goes looking for a transfer that is not there -- and a suite could not
+       assert either refusal, because an item claiming "a fetch of a held object is refused" would
+       have passed just as well on a node that was merely busy. Distinguishing them is what makes
+       that claim writable at all. */
+    IOTDATA_NODE_CONTENT_ERR_HELD,
 } iotdata_node_content_status_t;
 
 static inline const char *iotdata_node_content_status_name(const iotdata_node_content_status_t s) {
@@ -248,6 +256,8 @@ static inline const char *iotdata_node_content_status_name(const iotdata_node_co
         return "no such content id";
     case IOTDATA_NODE_CONTENT_ERR_STATION:
         return "that id belongs to another station";
+    case IOTDATA_NODE_CONTENT_ERR_HELD:
+        return "already held, whole";
     default:
         break;
     }
@@ -575,6 +585,35 @@ static inline iotdata_node_content_status_t iotdata_node_content_insert_why(cons
     return (c != NULL) ? c->rx.why : IOTDATA_NODE_CONTENT_ERR_STATE;
 }
 
+/* WHAT THE TICK DECIDED, IN ONE WORD, and the absence of these words cost an hour on 2026-12-13.
+ *
+ * `iotdata_node_content_tick()` has always returned an event and NO APPLICATION HAS EVER READ IT
+ * for anything but REBOOT_REQUIRED. So an object that arrived whole, failed its checksum at commit
+ * and had its scratch destroyed produced not one line anywhere: the sensor's log showed
+ * `5120 of 5120 bytes`, the transfer closed with every counter healthy (`chunks 160`), and sixteen
+ * seconds later the node answered `no such content id` about it. Every instrument said the right
+ * thing and the one fact that mattered -- the store threw it away, and why -- was unsaid.
+ *
+ * A WORD HERE AND NOT A SENTENCE AT FOUR CALL SITES, because the three classes log through three
+ * different macros and the point is that they say the SAME thing: the reason comes from
+ * iotdata_node_content_insert_why() and the object from iotdata_node_content_insert_progress(),
+ * both of which answer after the event now. */
+static inline const char *iotdata_node_content_event_name(const iotdata_node_content_event_t ev) {
+    switch (ev) {
+    case IOTDATA_NODE_CONTENT_EVENT_ARRIVED:
+        return "arrived";
+    case IOTDATA_NODE_CONTENT_EVENT_INSERT_FAILED:
+        return "NOT taken";
+    case IOTDATA_NODE_CONTENT_EVENT_WORK_DONE:
+        return "work finished";
+    case IOTDATA_NODE_CONTENT_EVENT_REBOOT_REQUIRED:
+        return "work finished, restart required";
+    case IOTDATA_NODE_CONTENT_EVENT_NONE:
+    default:
+        return "nothing";
+    }
+}
+
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE TICK
@@ -594,8 +633,21 @@ static inline iotdata_node_content_event_t _iotdata_node_content_tick_insert(iot
     if (c->rx.failed) {
         c->backend->destroy(c->backend->ctx, c->rx.scratch);
         const iotdata_node_content_status_t why = c->rx.why;
+        /* AND WHICH OBJECT IT WAS, kept for the same reason `why` is and in the same breath: the
+           EVENT says an insert failed and carries nothing, so an application that wants to SAY so
+           has to be able to ask afterwards what it was about. Keeping the id here rather than
+           making every tick call site snapshot it before the call is the argument insert_begin()
+           makes about parameters versus setters -- a snapshot can be forgotten, and the symptom of
+           forgetting it is a report that names object 000000. `active` stays false, and every
+           reader of insert_progress() already gates on insert_active(). */
+        const uint32_t was = c->rx.id;
+        const uint32_t got = c->rx.offset;
+        const uint32_t wanted = c->rx.size;
         c->rx = (iotdata_node_content_insert_t){ 0 };
         c->rx.why = why; /* kept so insert_why() can still be asked after the event */
+        c->rx.id = was;
+        c->rx.offset = got;
+        c->rx.size = wanted;
         c->stat_insert_failed++;
         *resolved = true;
         return IOTDATA_NODE_CONTENT_EVENT_INSERT_FAILED;
@@ -622,7 +674,11 @@ static inline iotdata_node_content_event_t _iotdata_node_content_tick_insert(iot
         (void)c->backend->complete(c->backend->ctx, c->rx.id);
 
     const uint32_t landed = c->rx.id;
+    const uint32_t landed_size = c->rx.size;
     c->rx = (iotdata_node_content_insert_t){ 0 };
+    c->rx.id = landed; /* the same courtesy the failure path pays: the event names no object */
+    c->rx.offset = landed_size;
+    c->rx.size = landed_size;
     c->stat_inserted++;
     *resolved = true;
     (void)iotdata_node_content_announce(c, landed, now_ms); /* the one entry point, second caller */
@@ -772,7 +828,17 @@ static inline uint32_t iotdata_node_content_space(iotdata_node_content_t *const 
 static inline iotdata_node_content_status_t iotdata_node_content_delete(iotdata_node_content_t *const c, const uint32_t id) {
     if (c == NULL || c->backend == NULL || c->backend->stat == NULL)
         return IOTDATA_NODE_CONTENT_ERR_STATE;
-    if (c->rx.active && c->rx.id == id)
+    /* AN INSERT OCCUPIES TWO IDS AND BOTH ARE PROTECTED. The real id is what the manifest promised;
+       the scratch is where the bytes actually are until the crc agrees. Naming only the first left
+       `content-delete 000001` -- one word at a console, one frame off the air -- able to destroy the
+       staging of a transfer in progress from underneath it: the store would accept the delete, the
+       next chunk's write would fail, and the insert would die with ERR_STORE for a reason no operator
+       could connect to what they had typed. Scratch ids are the module's own business everywhere else
+       (the inventory omits them with "a half-built file is nobody's business", and the startup sweep
+       reaps the orphans through the backend rather than through here), so this is that same rule at
+       the one door that had not been told. An ORPHANED scratch is still deletable, which is what the
+       sweep and the lab clear need -- it is the LIVE one that is nobody's business. */
+    if (c->rx.active && (c->rx.id == id || c->rx.scratch == id))
         return IOTDATA_NODE_CONTENT_ERR_STATE;
     const iotdata_node_content_owned_t *const o = _iotdata_node_content_owner_of(c, id);
     if (o != NULL && o->working)

@@ -616,6 +616,23 @@ static void test_list_delete_describe(void) {
         (void)iotdata_node_content_begin(&c3, 1000u);
         (void)iotdata_node_content_insert_begin(&c3, 0x5BF001u, 64u, 0u, 0u, 1000u);
         CHECK(iotdata_node_content_delete(&c3, 0x5BF001u) == IOTDATA_NODE_CONTENT_ERR_STATE, "the destination of a running insert is not deletable");
+
+        /* AND NEITHER IS THE SCRATCH IT IS ACTUALLY WRITING TO, which is the half that was missing:
+           an insert occupies two ids, and until tonight only the one the manifest named was
+           protected. `content-delete 000001` is one word at a console and one frame off the air. */
+        uint32_t live = 0u, cur3 = 0u;
+        CHECK(fs3.backend.iterate(&fs3, &cur3, &live) && iotdata_node_content_id_is_scratch(live), "the insert is staging under a scratch id");
+        CHECK(iotdata_node_content_delete(&c3, live) == IOTDATA_NODE_CONTENT_ERR_STATE, "and the LIVE scratch is not deletable either");
+        CHECK(fs3.backend.stat(&fs3, live, NULL, NULL), "so the bytes staged so far are still there");
+        CHECK(iotdata_node_content_insert_write(&c3, 0u, blob, 64u, 1000u) == IOTDATA_NODE_CONTENT_OK, "and the insert can still be written to");
+
+        /* The guard says LIVE and not "scratch", because an ORPHAN scratch must stay deletable --
+           the lab clear and a store left half-written by a power cut both depend on it. */
+        iotdata_node_content_t c4;
+        filestore_ram_t fs4;
+        iotdata_node_content_init(&c4, filestore_ram_init(&fs4));
+        (void)filestore_ram_plant(&fs4, 0x000007u, blob, sizeof(blob));
+        CHECK(iotdata_node_content_delete(&c4, 0x000007u) == IOTDATA_NODE_CONTENT_OK, "an ORPHANED scratch, with no insert behind it, still deletes");
     }
 }
 

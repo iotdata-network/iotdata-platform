@@ -253,8 +253,47 @@ static inline size_t iotdata_node_content_transfer_answer(iotdata_node_content_t
 #ifndef IOTDATA_NODE_CONTENT_TRANSFER_STALL_S
 #define IOTDATA_NODE_CONTENT_TRANSFER_STALL_S 90u
 #endif
+/* AND A FOURTH NUMBER, WHICH IS NOT A PATIENCE AT ALL: how long after the last byte landed a
+ * requester waits before asking for the NEXT run. The three above all answer "how long do we put up
+ * with silence"; this one answers "has the answer we were sent finished arriving".
+ *
+ * WHY IT HAD TO EXIST (measured on the bench, 2026-12-12, the 5 K rung). `_due()` paced on
+ * `quiet_ms`, which is the later of the last ask and the last byte -- so EVERY exchange, successful
+ * or not, cost a whole re-ask period. A sensor's re-ask period is quantised up to a whole receive
+ * cycle (two of them, 120s: an answer that misses our window cannot arrive until the next one), and
+ * a 24-chunk burst is 768 bytes, so a 5120-byte object advanced 768 bytes every 120s and took
+ *
+ *     I (304766) content: fetching 00101e, 5120 byte(s), 160 chunk(s)
+ *     I (1457426) content: 00101e 4224 of 5120 bytes          <- 19 minutes, and not finished
+ *
+ * -- nineteen minutes to get four fifths of the way, with the medium idle for half of it. The
+ * object was then abandoned, because the holder's offer had been replaced by then.
+ *
+ * THE DISTINCTION THAT MAKES THIS SAFE. A re-ask after silence is a SECOND request for bytes
+ * nobody sent: it costs airtime on a shared medium and may be answering a question the holder
+ * already answered (see `stat_stale`). A continuation after progress is the SAME request count --
+ * seven asks for 160 chunks either way -- moved earlier in time. So this spends no extra airtime
+ * per object; it only stops leaving the medium idle while a transfer the operator asked for sits
+ * half-written. And it is self-limiting in the one direction that matters: the fast path requires
+ * that the LAST ask actually bought bytes, so a holder that has gone quiet still costs a full
+ * re-ask period before anybody asks again.
+ *
+ * THE VALUE IS SIZED ON THE INTER-FRAME GAP AND NOTHING ELSE, because the only thing it must not do
+ * is fire in the MIDDLE of a burst -- asking bumps the tag (§5), which invalidates every frame of
+ * that burst still in flight. Measured, same bench, consecutive frames of one answer:
+ *
+ *     I (2240846) content: 00101e 384 of 5120 bytes
+ *     I (2241966) content: 00101e 576 of 5120 bytes      <- 1.12s apart, and consistently so
+ *
+ * 8s is seven frame times. IF `stat_stale` EVER READS HIGH, THIS IS THE NUMBER TO RAISE: it means
+ * bursts are arriving more slowly spaced than this, which is a holder-side drain and not a loss. */
+#ifndef IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S
+#define IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S 8u
+#endif
 _Static_assert((unsigned)IOTDATA_NODE_CONTENT_TRANSFER_STALL_S >= 2u * (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_REASK_S + (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_ROUNDTRIP_S,
                "a transfer's quiet tolerance must admit two re-asks AND the round trip each one needs, or the re-ask can never save it");
+_Static_assert((unsigned)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S >= 2u && (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S < (unsigned)IOTDATA_NODE_CONTENT_TRANSFER_REASK_S,
+               "the settle delay must be long enough to outlast a burst's inter-frame gap and shorter than the re-ask period it is a refinement of");
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 // THE TRANSFER POLICY -- the first slice of it, and what it is a slice OF
@@ -318,15 +357,29 @@ typedef struct {
                       receiver clamps a padded final run against (§4) */
     uint8_t tag;   /* the attempt we are on, four bits, wrapping */
     uint32_t began_ms, asked_ms;
-    uint32_t moved_ms; /* WHEN A BYTE LAST LANDED, which is what re-asking should be paced against
-                          rather than when we last asked. A multi-frame answer drains over several
-                          of the holder's ticks, so a requester pacing on `asked_ms` re-asks in the
-                          MIDDLE of the burst it is being sent -- and re-asking bumps the tag, which
-                          invalidates every frame still in flight. Pacing on progress instead means
-                          a burst that is arriving is left alone and a burst that stopped is not. */
+    uint32_t moved_ms;    /* WHEN A BYTE LAST LANDED, which is what re-asking should be paced against
+                             rather than when we last asked. A multi-frame answer drains over several
+                             of the holder's ticks, so a requester pacing on `asked_ms` re-asks in the
+                             MIDDLE of the burst it is being sent -- and re-asking bumps the tag, which
+                             invalidates every frame still in flight. Pacing on progress instead means
+                             a burst that is arriving is left alone and a burst that stopped is not. */
+    bool moved_since_ask; /* DID THE LAST ASK ACTUALLY BUY BYTES -- the one bit that separates a
+                             continuation from a re-ask. Set when a run is written (our own answer
+                             or an overheard one: both move the mark, and both mean the holder is
+                             talking), cleared when an ask goes out. `_due()` reads it, and the
+                             reason it is a flag rather than a comparison of counters is that
+                             `stat_served` and `stat_snarfed` are a reader's instrument and must
+                             stay monotonic -- a snapshot of them in here would be a second copy
+                             of the same fact, which §9 forbids for exactly the reason `quiet_ms`
+                             is a function: two copies drift and the first missed tick lies. */
     /* Counters, so that a transfer that is not progressing can be diagnosed from the outside
        rather than inferred from two stores disagreeing. */
     uint32_t stat_asked;   /* RANGES values built */
+    uint32_t stat_snarfed; /* CHUNKS values accepted that were ANSWERS TO SOMEBODY ELSE -- see the
+                              snarf entry point. Separate from stat_served because the two say
+                              different things about the air: served bytes cost us an ask, snarfed
+                              bytes cost us nothing, and a suite proving opportunism has to be able
+                              to tell "it worked" from "it happened to be our own answer". */
     uint32_t stat_served;  /* CHUNKS values accepted */
     uint32_t stat_chunks;  /* chunks written */
     uint32_t stat_skipped; /* runs dropped because they did not land on the high-water mark:
@@ -452,6 +505,7 @@ static inline size_t iotdata_node_content_transfer_ask(iotdata_node_content_tran
     if (n == 0u)
         return 0u;
     t->asked_ms = now_ms;
+    t->moved_since_ask = false; /* this ask has bought nothing YET -- see `_due()` */
     t->stat_asked++;
     return n;
 }
@@ -471,7 +525,27 @@ static inline size_t iotdata_node_content_transfer_ask(iotdata_node_content_tran
  *
  * THE MARK IS RE-READ PER RUN, because writing one moves it -- two runs in one value, the second
  * continuing the first, is the ordinary case for a multi-frame answer. */
-static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen, const uint32_t now_ms) {
+/* OPPORTUNISM, AND WHY IT IS ONE FUNCTION WITH A FLAG RATHER THAN TWO. Everything a snarf has to
+ * do, an ordinary answer has to do identically: the same header decode, the same high-water check,
+ * the same receiver's clamp, the same insert. ONE field differs -- whether a run answering somebody
+ * ELSE's attempt may be taken -- so a second copy of this function would be a second place for the
+ * assembly rules to drift, and the assembly rules are the ones a checksum failure cannot localise.
+ *
+ * THE TAG IS THE ONLY THING A SNARF RELAXES, and the module already said this would be the fix:
+ * "accept a stale tag whose bytes still land on the mark: the offset check and the final checksum
+ * are what actually keep us honest, not the tag" (the stat_stale comment below, written before
+ * anything overheard was ever taken). The id must still be OURS -- the one we are fetching -- so a
+ * snarf is not a promiscuous read of the air: it is taking the answer to a question somebody else
+ * asked about the very object we are already assembling, which is the case §10's decoupling of
+ * asking from collecting makes common rather than exotic.
+ *
+ * WHAT IT CANNOT DO IS CHEAT THE SEQUENCE. A snarfed run lands on the high-water mark or it is
+ * skipped, exactly as our own would be, so two requesters at different offsets help each other only
+ * where their progress happens to meet. That is a real limit and not a bug to be fixed here: see
+ * content-assembly-is-sequential, and the 5 K rung is where its value gets measured rather than
+ * assumed. */
+static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
+                                                                                 const bool overheard, const uint32_t now_ms) {
     uint8_t kind = 0u, tag = 0u;
     uint32_t id = 0u;
     if (t == NULL || !t->active || c == NULL)
@@ -480,7 +554,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chu
         return IOTDATA_NODE_CONTENT_ERR_STATE;
     if (id != t->id)
         return IOTDATA_NODE_CONTENT_ERR_ID; /* somebody else's transfer, overheard */
-    if (tag != t->tag) {
+    if (tag != t->tag && !overheard) {
         /* AN ANSWER TO AN ATTEMPT WE HAVE MOVED ON FROM. Counted rather than merely dropped,
            because §10 decouples asking from collecting -- a station may ask on one cycle and
            listen on the next -- so a requester that re-asks too eagerly throws away answers that
@@ -519,12 +593,37 @@ static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chu
             return rc; /* A REFUSAL STICKS in the store, so there is no point feeding it the rest */
         t->stat_chunks += count;
         took += span;
-        t->moved_ms = now_ms; /* progress, so the quiet clock restarts -- see `moved_ms` */
+        t->moved_ms = now_ms;      /* progress, so the quiet clock restarts -- see `moved_ms` */
+        t->moved_since_ask = true; /* and the holder is talking, so the next ask is a continuation */
     }
     if (took == 0u)
         return IOTDATA_NODE_CONTENT_ERR_OFFSET;
-    t->stat_served++;
+    /* AND THE TWO ARE COUNTED APART, not summed: `served` is what our own asking bought, which is
+       what the re-ask arithmetic is judged on, and `snarfed` is what the air gave us for free. A
+       single counter would make an opportunistic transfer look like an efficient one. */
+    if (overheard)
+        t->stat_snarfed++;
+    else
+        t->stat_served++;
     return IOTDATA_NODE_CONTENT_OK;
+}
+
+/* AN ANSWER TO OUR OWN ASK. */
+static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
+                                                                                   const uint32_t now_ms) {
+    return _iotdata_node_content_transfer_chunks(t, c, val, vlen, false, now_ms);
+}
+
+/* AN ANSWER TO SOMEBODY ELSE'S, ABOUT AN OBJECT WE WANT. Called from the path a dispatcher takes
+   when a frame is NOT addressed to this node -- where the only thing that happened before was a
+   counter going up. Returns OK only when bytes were actually written, so a caller may use it as
+   the question "was that worth overhearing".
+ *
+ * IT IS SAFE TO CALL ON EVERY FOREIGN FRAME, which is what makes it usable from a hot path: with no
+ * transfer running it refuses on the first test, and for any other id it refuses on the third. */
+static inline iotdata_node_content_status_t iotdata_node_content_transfer_snarf(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
+                                                                               const uint32_t now_ms) {
+    return _iotdata_node_content_transfer_chunks(t, c, val, vlen, true, now_ms);
 }
 
 /* HOW LONG SINCE ANYTHING HAPPENED, in ms: the age of the later of the last ask and the last byte
@@ -561,11 +660,35 @@ static inline uint32_t iotdata_node_content_transfer_quiet_ms(const iotdata_node
  * (the same division `_ask`'s `maxframes` already makes). That is the smallest seam that puts the
  * policy in one place.
  *
- * A TRANSFER THAT IS NOT RUNNING IS NEVER DUE, so a caller may ask without checking first. */
+ * A TRANSFER THAT IS NOT RUNNING IS NEVER DUE, so a caller may ask without checking first.
+ *
+ * AND IT ANSWERS TWO QUESTIONS, NOT ONE, which is the 2026-12-12 change and the reason the 5 K rung
+ * is a ten-minute test rather than a forty-minute one (see SETTLE_S above for the measurement):
+ *
+ *   SILENCE  -- nothing has happened for a whole re-ask period. Ask again, because the last ask or
+ *               the last answer may have been lost, and this is what `reask_s` is the patience for.
+ *   PROGRESS -- the last ask was answered, and the answer has now stopped arriving. Ask again,
+ *               because the object is incomplete and the holder has just demonstrated it is
+ *               listening. This is a CONTINUATION, not a retry: the same total number of asks for
+ *               the object, placed as soon as the previous answer is complete.
+ *
+ * THE PROGRESS ARM CANNOT RUN AWAY, and it is worth being explicit about why, because "ask more
+ * often" is exactly the kind of change that sounds like it spends somebody else's airtime. It
+ * requires `moved_since_ask`, which `_ask()` clears: one ask, one continuation, and only after that
+ * ask has been answered. Lose the answer and the flag stays clear, so the cost of silence is
+ * unchanged at a full re-ask period. The object's total ask count is set by its chunk count and the
+ * burst size, and neither of those moves.
+ *
+ * WHAT STILL DECIDES WHETHER THE ASK FLIES is the caller, unchanged: a sleepy node's app refuses an
+ * ask with less window left than a round trip needs, so on that class this arm mostly means "at the
+ * start of the next window" rather than "in eight seconds". That is the halving. */
 static inline bool iotdata_node_content_transfer_due(const iotdata_node_content_transfer_t *const t, const uint32_t now_ms) {
     if (t == NULL || !t->active)
         return false;
-    return iotdata_node_content_transfer_quiet_ms(t, now_ms) >= iotdata_node_content_transfer_reask_s(t) * 1000u;
+    const uint32_t quiet_ms = iotdata_node_content_transfer_quiet_ms(t, now_ms);
+    if (quiet_ms >= iotdata_node_content_transfer_reask_s(t) * 1000u)
+        return true;
+    return t->moved_since_ask && quiet_ms >= (uint32_t)IOTDATA_NODE_CONTENT_TRANSFER_SETTLE_S * 1000u;
 }
 
 /* Has the store finished with the insert this transfer owns? Clears our half when it has, so that

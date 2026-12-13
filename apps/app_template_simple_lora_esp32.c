@@ -103,9 +103,6 @@
 
 #define IOTDATA_NODE_DIAGNOSTICS_FLUSH BLACKBOX_FLUSH_MANUAL /* a sleeping node flushes before it sleeps */
 #include "iotdata_node_platform.h"
-static void _iapp_diagnostics_emit(const char *const line) {
-    ESP_LOGI("app", "%s", line); // XXX
-}
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -244,13 +241,187 @@ static bool _iapp_node_config_reset(void);
 
 static const char *__tag_iapp = "iapp";
 
+/* EVERY MODULE'S WORDS, THROUGH ONE EMITTER, INTO THE LOG. The node modules do not print: each one
+ * hands finished lines to an emitter its owner registers, so the same module reads out at a relay's
+ * console, in a gateway's MQTT reply and in a sensor's log without knowing which it is.
+ *
+ * THIS NODE HAS EXACTLY ONE PLACE TO PUT THEM, which is what makes it one function. A relay can
+ * swap its emitter per command because something is waiting at its console for the answer; a
+ * gateway swaps one in to collect a reply into a message. Nobody is waiting at a sensor -- its
+ * console is polled at boot and in-window only -- so its log IS the answer, and a sensor that
+ * registered no emitter would carry out a command and say nothing anywhere.
+ *
+ * THAT IS WHAT THIS FIXES (2026-12-12). The content module had NO emitter on this device class, so
+ * every content word -- list, inspect, validate, manifests, and a fetch's own account of itself --
+ * was computed and dropped. Observability that exists on two classes out of three is not
+ * observability: it is a test that can only be written for the other two.
+ *
+ * ONE TAG, DELIBERATELY. It was "app" as a literal here before, with an XXX against it, because
+ * this function used to stand above __tag_iapp and could not name it. Moving it below the tag is
+ * the whole of that fix. */
+static void _iapp_emit_log(const char *const line) {
+    ESP_LOGI(__tag_iapp, "%s", line);
+}
+
 static filestore_esp32_t _iapp_filestore;
 static iotdata_node_content_t _iapp_content;
 static iotdata_node_content_manifests_t _iapp_offers; /* what it has been TOLD content is */
+/* THE ONE TRANSFER THIS NODE IS FETCHING, if any -- one is the limit, and not arbitrarily: the
+   store has a single insert slot, so a second would be refused below us anyway (§10's "at most one
+   request outstanding"). */
+static iotdata_node_content_transfer_t _iapp_transfer;
+/* THE NODE, FOR THE CALLBACKS THAT HAVE NOWHERE ELSE TO GET IT. `iapp_state` is declared a couple
+   of hundred lines below this point, and the content seam's handlers take no context -- so asking
+   for the station and the sequence needs a pointer set once at init, exactly as the relay's
+   equivalent does. */
+static iotdata_node_t *_iapp_content_node = NULL;
+/* THE TABLE'S PERSISTED IMAGE. Plain RAM and NOT _RTC_DATA_STRUCT, deliberately: it is written to
+   the datastore at the end of every cycle and read back at boot, so RTC would buy nothing and cost
+   RTC space -- which is scarce and is already spent on the things that must survive a sleep without
+   a flash write. See THE WHOLE TABLE, ACROSS A RESTART in iotdata_node_content_manifest.h. */
+static iotdata_node_content_manifests_state_t _iapp_offers_image;
+
+/* HOW MANY FRAMES WE INVITE IN REPLY. Four, which is the relay's number and is taken from it
+ * deliberately rather than tuned down for a small node: what the count buys is ROUND TRIPS, and a
+ * round trip costs a sensor far more than it costs a relay -- the holder drains its queue on its
+ * own tick with several seconds of jitter, and every one of those seconds is a second this node is
+ * held awake with its radio powered. Fewer frames per ask would be more cautious about airtime and
+ * much more expensive in battery.
+ *
+ * IT IS A CEILING AND NOT A DEMAND: the holder stops at whichever of the frames allowed, the bytes
+ * it holds, and its radio runs out first. */
+#ifndef IAPP_CONTENT_MAXFRAMES
+#define IAPP_CONTENT_MAXFRAMES 4u
+#endif
+
+/* ASK FOR WHAT WE HAVE NOT GOT -- a RANGES TLV in a frame of our own, under our own sequence.
+ *
+ * §10 SAYS A REQUEST IS "NOT A FRAME OF ITS OWN", piggybacked on a cycle the station was sending
+ * anyway, and the reason given is power: asking should cost no extra transmission and no extra
+ * wake. THE RELAY DEVIATES BECAUSE IT IS MAINS-POWERED. A sensor is the node that rule was written
+ * for -- and it still sends its own frame here, for a reason the rule does not cover:
+ *
+ *   BY THE TIME WE ASK, THE WAKE IS ALREADY SPENT. A transfer only progresses while this node is
+ *   awake with its radio up, which is the expensive part; it is held there by the sleep inhibitor
+ *   below, not by the asking. Against a wake already paid for, an eight-byte frame is noise. The
+ *   saving §10 describes is the saving of a WAKE, and there is none left to save here.
+ *
+ *   AND PIGGYBACKING CANNOT PACE A TRANSFER. A reading goes out once a cycle; a 5 KB object needs
+ *   tens of asks. Tying the asks to the readings would make the transfer take as many cycles as it
+ *   needs frames -- hours for an object that otherwise takes minutes -- so the two cadences have to
+ *   be independent. Piggybacking is still the right thing for the FIRST ask of a transfer somebody
+ *   commanded while we were asleep, and that is a later refinement, not a different design.
+ *
+ * THE VALUE OUTLIVES THE ENCODE, which is not an accident: iotdata_encode_tlv() stores the pointer
+ * and copies at iotdata_encode_end(), so `val` must still be alive at that call. It is a local of
+ * this function and both calls are in it. This trap has been paid for twice in this tree. */
+static bool _iapp_content_ask(const uint32_t now_ms) {
+    if (_iapp_content_node == NULL || !iotdata_node_content_transfer_active(&_iapp_transfer))
+        return false;
+    /* ENOUGH WINDOW LEFT TO BE ANSWERED IN, and this is checked BEFORE transfer_ask() for a reason
+     * that would otherwise make the guard worse than useless: that call COUNTS the attempt and
+     * stamps the quiet clock, so asking into a window that is about to shut spends one of our
+     * re-asks on an answer that cannot land, and then nothing is tried again for a whole re-ask
+     * period. Refusing here costs nothing at all -- no airtime, no counter, no clock -- and the tick
+     * below comes back a few milliseconds later, so the ask goes out at the start of the next window
+     * instead of into the end of this one.
+     *
+     * MEASURED, 2026-12-12. A 128-byte object whose `content-fetch` landed 20ms before the window
+     * closed: `asked 3, served 0, chunks 0, skipped 0, stale 0`, failing after the full 260s
+     * tolerance -- while the gateway's journal records all three asks answered in full, `1 of 4
+     * frame(s), 4 chunk(s), 135 byte(s)` each time. The kilobyte in the same run asked 4s after a
+     * window opened, had its chunks 5.2s later, and completed. The difference between the two was
+     * entirely where in the window the ask fell.
+     *
+     * THE MARGIN IS THE BUILD'S ROUND TRIP and not the derived figure. The derived one is a whole
+     * cycle plus the drain (80s here) because it measures ask-to-answer ACROSS a sleep; what is
+     * needed here is only the holder's drain and the airtime of a burst, which is what the build
+     * constant has always been. Using the derived figure would exceed the window and refuse every
+     * ask ever.
+     *
+     * AND AN ALWAYS-LISTENING NODE IS NEVER REFUSED: window_left_ms answers UINT32_MAX for one, so
+     * this costs a relay exactly one comparison. A node held awake by an inhibitor IS refused while
+     * its window is shut, which is correct and is not a regression -- the radio is stopped on that
+     * path, so an ask sent there could not be answered either. */
+    const uint32_t need_ms = (uint32_t)IOTDATA_NODE_CONTENT_TRANSFER_ROUNDTRIP_S * 1000u;
+    if (iotdata_node_window_left_ms(_iapp_content_node, now_ms) < need_ms)
+        return false;
+    uint8_t val[64];
+    const size_t vlen = iotdata_node_content_transfer_ask(&_iapp_transfer, &_iapp_content, val, sizeof(val), (uint8_t)IAPP_CONTENT_MAXFRAMES, now_ms);
+    if (vlen == 0u)
+        return false; /* nothing outstanding: the last answer completed it, and the tick will land it */
+    /* DELIBERATE LOSS OF OUR OWN ASK (iotdata_node_drop.h), which is a different failure from losing
+       the answer: no answer is ever coming, so recovery rests entirely on the quiet clock noticing.
+       Reported as asked-and-lost rather than not-asked, because stat_asked has already counted it. */
+    if (iotdata_node_drop_should(IOTDATA_NODE_DROP_TX, val, vlen)) {
+        ESP_LOGW(__tag_iapp, "content: DROPPED our own request for %06" PRIx32 " ON PURPOSE (diag drop) -- it never reached the radio", _iapp_transfer.id);
+        return false;
+    }
+    uint8_t frame[IOTDATA_MAX_PACKET_SIZE];
+    iotdata_encoder_t enc;
+    size_t len = 0;
+    if (iotdata_encode_begin(&enc, frame, sizeof(frame), 0, iotdata_node_station(_iapp_content_node), iotdata_node_sequence(_iapp_content_node)) != IOTDATA_OK)
+        return false;
+    if (iotdata_encode_tlv(&enc, IOTDATA_NODE_TLV_CONTENT, val, (uint8_t)vlen) != IOTDATA_OK)
+        return false;
+    if (iotdata_encode_end(&enc, &len) != IOTDATA_OK)
+        return false;
+    const bool ok = _iapp_node_transmit(frame, len);
+    if (ok)
+        iotdata_node_sequence_used(_iapp_content_node);
+    else
+        ESP_LOGW(__tag_iapp, "content: could not put a request for %06" PRIx32 " on the air", _iapp_transfer.id);
+    return ok;
+}
+
+/* THE STORE'S OWN VERDICT ON AN INSERT, SAID OUT LOUD -- and on this class it is the ONLY place it
+ * could be said, which is why its absence went unnoticed for as long as it did. A relay and a
+ * gateway have a console and an operator watching one; a sensor has a log and nothing else, and an
+ * object that arrives over the air is resolved by the store's tick with no caller waiting on it.
+ *
+ * MEASURED 2026-12-13: a 5120-byte object assembled whole (`chunks 160`, `5120 of 5120 bytes`), was
+ * destroyed at commit, and the node then answered `no such content id` about it. Nothing in between.
+ * One line would have named the reason the first time it happened. */
+static void _iapp_content_event(const iotdata_node_content_event_t ev) {
+    if (ev == IOTDATA_NODE_CONTENT_EVENT_NONE)
+        return;
+    uint32_t id = 0u, have = 0u, want = 0u;
+    iotdata_node_content_insert_progress(&_iapp_content, &id, &have, &want);
+    if (ev == IOTDATA_NODE_CONTENT_EVENT_INSERT_FAILED)
+        ESP_LOGW(__tag_iapp, "content: %06" PRIx32 " %s -- %s, at %" PRIu32 " of %" PRIu32 " byte(s), and the scratch is gone", id, iotdata_node_content_event_name(ev),
+                 iotdata_node_content_status_name(iotdata_node_content_insert_why(&_iapp_content)), have, want);
+    else
+        ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " %s (%" PRIu32 " byte(s))", id, iotdata_node_content_event_name(ev), want);
+}
 
 static void _iapp_node_content(const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms) {
+    /* DELIBERATE LOSS, FIRST OF ALL AND ABOVE EVERY COUNTER (iotdata_node_drop.h), in the same place
+       and for the same reason as the relay's and the gateway's hooks: a rule armed by `diag drop
+       rx ...` means this value must be treated as if it had never arrived, so nothing below sees it
+       -- not the transfer, not the offers table, and not their statistics. */
+    if (iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, val, (size_t)vlen)) {
+        ESP_LOGW(__tag_iapp, "content: DROPPED an inbound value ON PURPOSE (diag drop) -- %u byte(s)", (unsigned)vlen);
+        return;
+    }
     uint8_t kind = 0;
-    if (iotdata_content_header_decode(val, vlen, &kind, NULL, NULL) && kind == IOTDATA_CONTENT_MANIFEST) {
+    if (!iotdata_content_header_decode(val, vlen, &kind, NULL, NULL))
+        return;
+    /* CHUNKS: THE ANSWER TO SOMETHING WE ASKED FOR. It arrives as a down frame addressed to us.
+       Every refusal inside is survivable -- we simply ask again -- so nothing here is logged at
+       warning level for a frame that merely did not fit our state. */
+    if (kind == IOTDATA_CONTENT_CHUNKS) {
+        if (!iotdata_node_content_transfer_active(&_iapp_transfer))
+            return; /* somebody else's transfer, overheard -- and opportunistic use of it is a later rung */
+        const iotdata_node_content_status_t rc = iotdata_node_content_transfer_on_chunks(&_iapp_transfer, &_iapp_content, val, vlen, now_ms);
+        uint32_t have = 0u, want = 0u;
+        iotdata_node_content_insert_progress(&_iapp_content, NULL, &have, &want);
+        if (rc == IOTDATA_NODE_CONTENT_OK)
+            ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " %" PRIu32 " of %" PRIu32 " bytes", _iapp_transfer.id, have, want);
+        else
+            ESP_LOGD(__tag_iapp, "content: chunks not taken -- %s (skipped %" PRIu32 ", stale %" PRIu32 ")", iotdata_node_content_status_name(rc), _iapp_transfer.stat_skipped, _iapp_transfer.stat_stale);
+        return;
+    }
+    if (kind == IOTDATA_CONTENT_MANIFEST) {
         uint32_t id = 0u;
         const iotdata_node_content_status_t rc = iotdata_node_content_manifest_on_wire(&_iapp_offers, &_iapp_content, val, vlen, now_ms, &id);
         char line[IOTDATA_NODE_CONTENT_MANIFEST_STR_MAX + 1];
@@ -261,12 +432,211 @@ static void _iapp_node_content(const uint8_t *const val, const uint8_t vlen, con
     }
 }
 
+/* START FETCHING AN OBJECT WE HAVE BEEN OFFERED. The size and the hash come from the MANIFEST and
+ * nowhere else -- a transfer verifies what arrives against what it was promised, which is the whole
+ * of what an offer is for -- so this refuses an id nobody has described rather than inventing a
+ * size to ask for.
+ *
+ * REACHED FROM THE AIR, which is the point of it on this device class: this is registered as the
+ * requester behind `content-fetch`, because a sensor's console is polled at boot and in-window only
+ * and reaching it externally RESETS the node -- discarding the very offer the fetch would name. */
+static iotdata_node_content_status_t _iapp_content_fetch(const uint32_t id, const uint32_t now_ms) {
+    const iotdata_node_content_manifest_t *const m = iotdata_node_content_manifest_find(&_iapp_offers, id);
+    if (m == NULL || m->size == 0u)
+        return IOTDATA_NODE_CONTENT_ERR_ABSENT; /* nobody has told us what this is */
+    uint32_t total = 0u, held = 0u;
+    if (iotdata_node_content_stat(&_iapp_content, id, &total, &held) && held == total)
+        return IOTDATA_NODE_CONTENT_ERR_HELD; /* already have it whole -- not "busy", see the status */
+    /* THE PACING IS SET BEFORE THE TRANSFER BEGINS, AND THE ORDER IS LOAD-BEARING. begin() hands
+     * `stall_s` to insert_begin -- it is the STORE's patience with the assembly -- so a policy set
+     * afterwards reaches the re-ask timing and never reaches the store. This file got that wrong
+     * once and the result was I.37 in a new costume: a 90s re-ask against a 30s insert timeout, so
+     * the store abandoned a perfectly healthy assembly (12 of 32 chunks, `skipped 0`) a full minute
+     * before the transfer was due to ask again. policy_set() DOES guard the inequality -- it widens
+     * stall_s to 2*reask + roundtrip and counts stat_widened -- and that guard is simply not
+     * consulted by an insert that has already started. The struct's own note says it: "begin() needs
+     * stall_s before there is a transfer to hang it on".
+     *
+     * THE NUMBERS ARE THIS NODE'S OWN, DERIVED AND NOT GUESSED. The build constants (REASK_S 25,
+     * ROUNDTRIP_S 20) are sized for an always-on node, from the one term that matters there: the
+     * holder drains its down queue on its own tick with 6-9s of jitter. On a node that listens only
+     * part of the time there is a second term, and it dominates:
+     *
+     *   AN ANSWER THAT MISSES OUR WINDOW CANNOT ARRIVE UNTIL THE NEXT ONE. So one exchange is worth
+     *   the holder's drain PLUS a whole cycle, and a re-ask timed on the drain alone fires two or
+     *   three times per answer -- each one a frame nothing was waiting for, and a `skipped` run at
+     *   this end when the duplicate lands. Measured: a 256-byte object went `asked 5, served 2,
+     *   chunks 8, skipped 2` on one run and `asked 1, served 1, chunks 4, skipped 0` on another --
+     *   same code, same bench, the only difference being where the window fell.
+     *
+     * AND IT COMES FROM A SETTING RATHER THAN A CONSTANT because the cycle is one: a node
+     * reconfigured to a ten-minute window would still be carrying a sixty-second assumption. The
+     * build value is still in the sum, so a very short cycle cannot ask faster than a holder can
+     * answer. stall_s is not computed here at all: policy_set's own clamp derives the only value
+     * that can be right from the two numbers below, and it is the one of the three an operator
+     * cannot get wrong by stating it too small. */
+    /* THE ROWS ARE READ, because the three of them exist on this node (iotdata_node_config_content.h
+     * is in its table) and this file simply never read them -- so until now a row typed at a sensor
+     * did nothing at all, while the relay read all three. That is the kind of difference between
+     * classes a test suite cannot see and an operator discovers in a field.
+     *
+     * A WINDOW IS A FLOOR, NOT A PREFERENCE, and the first version of this got that wrong in a way
+     * worth recording. It read the rows and derived only where a row was 0 -- the module's own
+     * precedence, where 0 means "I am not stating this one". THAT QUESTION CANNOT BE ASKED OF THE
+     * CONFIG FRAMEWORK. The store is DENSE and the config default for each of these rows IS the
+     * build default -- there is a _Static_assert in iotdata_node_content_transfer.h pinning them
+     * together as "one number in two places" -- so all three read back non-zero on a node nobody
+     * has ever configured, and the derivation never ran. iotdata_node_config.h says so in full
+     * where it explains why `conf written` is not differs-from-default, and names the fix: a
+     * per-row CHOSEN flag in the image, sequenced with the SETTINGS lift (I.25). Until that exists
+     * a read of these rows cannot tell an operator's 25 from the build's 25.
+     *
+     * MEASURED, on 2026-12-12: `pacing -- re-ask 25s, round trip 20s, store patience 90s (cycle
+     * 60s, configured)` -- and a kilobyte to this node went `asked 3, served 2, chunks 12, skipped
+     * 5` and then `no such content id`. A 25s re-ask on a 60s cycle re-asks twice before any answer
+     * can physically land, and a 90s patience ends the insert inside two cycles. The same object
+     * transferred whole the day before on the derived figures. It is I.37 in its third costume: four
+     * healthy-looking counters and no object.
+     *
+     * SO THE DERIVATION IS A FLOOR OVER WHATEVER THE ROWS SAY, in the same direction and for the
+     * same reason policy_set raises stall_s and never shortens the re-ask: RAISING a re-ask period
+     * spends LESS airtime on a shared medium, so it is the safe way to be wrong, and a period below
+     * one cycle guarantees asking again before an answer can arrive. An operator who states 300s
+     * keeps 300s. One who states 25s on a 60s cycle gets 90s, because 25s is not a figure this
+     * hardware can honour -- the same judgement as a store that refuses to be more patient than its
+     * own writer. stall_s is never touched here: policy_set's clamp computes the only value that can
+     * be right from the two numbers above, and it is the one number an operator cannot get wrong by
+     * stating it too small. */
+    const iotdata_node_content_transfer_policy_t stated = {
+        .reask_s = iotdata_node_config_u16(CONTENT_TRANSFER_REASK_S),
+        .roundtrip_s = iotdata_node_config_u16(CONTENT_TRANSFER_ROUNDTRIP_S),
+        .stall_s = iotdata_node_config_u16(CONTENT_TRANSFER_STALL_S),
+    };
+    iotdata_node_content_transfer_policy_t pol = stated;
+    const uint32_t cycle_s = iotdata_node_window_every_s(_iapp_content_node);
+    bool raised = false;
+    if (cycle_s > 0u) {
+        /* AN ANSWER THAT MISSES OUR WINDOW CANNOT ARRIVE UNTIL THE NEXT ONE, so one exchange is
+           worth the holder's drain PLUS a whole cycle. The re-ask sits one margin above the round
+           trip, as 25 sits above 20 in the build. */
+        const uint32_t round_s = cycle_s + (uint32_t)IOTDATA_NODE_CONTENT_TRANSFER_ROUNDTRIP_S;
+        /* AND ROUNDED UP TO A WHOLE CYCLE, which makes the stated period the one we can actually
+           keep. An ask only leaves when there is window left to be answered in (see
+           _iapp_content_ask), so in practice every ask goes out near the START of a window -- which
+           means the real interval between asks is always a multiple of the cycle whatever this says.
+           A 90s figure on a 60s cycle therefore describes an exchange that never happens: the due
+           instant falls just after a window shuts, the ask waits for the next opening, and the
+           EFFECTIVE period is 120s. Saying 90 and doing 120 is not merely untidy -- policy_set
+           derives the store's patience from this number (2*reask + roundtrip), so an understated
+           period understates the tolerance and the insert can be abandoned between two asks that
+           were always going to be that far apart. Rounding up makes the arithmetic honest: 120s
+           stated, 320s of patience, three asks inside it. */
+        const uint32_t reask_s = (((round_s + 10u) + cycle_s - 1u) / cycle_s) * cycle_s;
+        if ((uint32_t)pol.roundtrip_s < round_s) {
+            pol.roundtrip_s = (uint16_t)((round_s > 0xFFFFu) ? 0xFFFFu : round_s);
+            raised = true;
+        }
+        if ((uint32_t)pol.reask_s < reask_s) {
+            pol.reask_s = (uint16_t)((reask_s > 0xFFFFu) ? 0xFFFFu : reask_s);
+            raised = true;
+        }
+    }
+    iotdata_node_content_transfer_policy_set(&_iapp_transfer, &pol);
+    /* WHAT IT WILL ACTUALLY DO, asked of the module after the clamp rather than printed from what
+     * went in -- the figures above are a request and `stall_s` in particular is usually not one of
+     * them. `cycle` is reported too, because it is the input that is not visible anywhere else.
+     * AND WHETHER THE WINDOW RAISED ANYTHING, which is the one thing a reader cannot work out from
+     * the numbers: it was the difference between a transfer that completed and one that did not,
+     * and the old suffix said "configured" in both cases because every row reads as stated. */
+    ESP_LOGI(__tag_iapp, "content: pacing -- re-ask %" PRIu32 "s, round trip %" PRIu32 "s, store patience %" PRIu32 "s (cycle %" PRIu32 "s%s)", iotdata_node_content_transfer_reask_s(&_iapp_transfer),
+             iotdata_node_content_transfer_roundtrip_s(&_iapp_transfer), iotdata_node_content_transfer_stall_s(&_iapp_transfer), cycle_s,
+             raised ? ", raised to what a window allows" : ", as configured");
+    const iotdata_node_content_status_t rc = iotdata_node_content_transfer_begin(&_iapp_transfer, &_iapp_content, id, m->size, m->hash, now_ms);
+    if (rc != IOTDATA_NODE_CONTENT_OK)
+        return rc;
+    ESP_LOGI(__tag_iapp, "content: fetching %06" PRIx32 ", %" PRIu32 " byte(s), %" PRIu32 " chunk(s)", id, m->size, iotdata_content_chunks_for(m->size));
+    (void)_iapp_content_ask(now_ms);
+    return IOTDATA_NODE_CONTENT_OK;
+}
+
+/* THE TRANSFER'S OWN TICK: notice the store has finished with the insert, and re-ask when an answer
+   has not come. The DECISION of when to re-ask is the module's (`_transfer_due`), not this file's --
+   see the long note on the relay's equivalent for why that moved down. */
+static void _iapp_content_transfer_tick(const uint32_t now_ms) {
+    if (!iotdata_node_content_transfer_active(&_iapp_transfer))
+        return;
+    if (!iotdata_node_content_transfer_tick(&_iapp_transfer, &_iapp_content)) {
+        /* SNARFED IS IN THE SUMMARY, because a transfer's account is not complete without it: with
+           I.51 in play, bytes can arrive that cost us no ask at all, and a reader comparing `asked`
+           against `chunks` would otherwise find arithmetic that does not close. It also rules the
+           snarf door in or out when a transfer goes wrong, which took a journal and two logs to do
+           the first time. */
+        ESP_LOGI(__tag_iapp, "content: transfer of %06" PRIx32 " ended (asked %" PRIu32 ", served %" PRIu32 ", snarfed %" PRIu32 ", chunks %" PRIu32 ", skipped %" PRIu32 ", stale %" PRIu32 ")", _iapp_transfer.id,
+                 _iapp_transfer.stat_asked, _iapp_transfer.stat_served, _iapp_transfer.stat_snarfed, _iapp_transfer.stat_chunks, _iapp_transfer.stat_skipped, _iapp_transfer.stat_stale);
+        return;
+    }
+    /* NEVER HAVING MANAGED TO ASK IS ITSELF A REASON TO ASK, independent of the pacing. The first
+     * ask is sent by _iapp_content_fetch and not by this clock, so if the window guard above refused
+     * it -- the command having arrived near the end of a window -- `due` would not come true until a
+     * whole re-ask period after begin(), and the transfer would sit silent for most of its own
+     * tolerance having spent nothing. stat_asked is 0 only until one attempt is actually made, so
+     * this fires at the first window with room in it and then never again. */
+    if (_iapp_transfer.stat_asked == 0u || iotdata_node_content_transfer_due(&_iapp_transfer, now_ms))
+        (void)_iapp_content_ask(now_ms);
+}
+
+/* A TRANSFER IN FLIGHT FORBIDS SLEEP, which is the reason the inhibitor registry exists at all --
+ * iotdata_node_sleep.h's own note names "a content transfer in flight" as a case it was built for.
+ *
+ * AND IT IS HONOURED IN THE RECEIVE LOOP, NOT AT THE SLEEP DECISION, which is the part that matters
+ * on this device class. The deep-sleep path's wait loop ticks the store but the radio has already
+ * been stopped by then, so a node held THERE is awake, powered and DEAF -- it would wait out the
+ * whole stall tolerance without a single chunk arriving, every cycle. The receive-window loop is
+ * the one place that holds the node with its radio up and reads frames, so that is where a transfer
+ * is allowed to keep it. The same lesson the console lock learned in 2026-12-10, in a new costume. */
+static bool _iapp_content_inhibits_sleep(__attribute__((unused)) const uint32_t now_ms, const char **const why) {
+    if (!iotdata_node_content_transfer_active(&_iapp_transfer))
+        return false;
+    if (why != NULL)
+        *why = "a content transfer is in flight";
+    return true;
+}
+
 /* NO TABLE SEAM AT ALL ANY MORE. The only table this node ever had rows for was CONTENT's, and
    that became the STATUS volume group plus the CONTENT TLV's own inventory (§15) -- the two
    callbacks below. A simple sensor keeps no tables of stations, so a count/row pair here would
    answer 0 and false to everything that asked. */
 
 /* WHAT WE HAVE, when asked: the inventory, in either scope and for any selection. */
+/* A CONTENT TLV FROM A FRAME THAT WAS NOT FOR US. The narrow door: everything it can do is take
+ * CHUNKS of the object this node is already fetching, and the module refuses the rest -- no
+ * transfer running, a different id, or a run that does not land on our high-water mark.
+ *
+ * WHY A SENSOR IS WHERE THIS PAYS. Two sensors on one cycle fetching one object ask at different
+ * moments and listen at different moments, so each is awake for answers the other paid for. The
+ * holder serves a burst per ask; whichever of us is listening takes it. Neither spends an extra
+ * frame, and on a shared medium a frame is the scarce thing.
+ *
+ * IT IS NOT A MESH AND NOT A CACHE. We do not relay, we do not answer, and we do not remember an
+ * offer we were not sent -- see `content_overheard` in the runtime for why those are all one rule.
+ * The 5 K rung is where the VALUE of this is measured; this is only the mechanism. */
+static void _iapp_node_content_overheard(const uint8_t *const val, const uint8_t vlen, const uint32_t now_ms) {
+    if (_iapp_content_node == NULL)
+        return;
+    /* THE RX DROP HOOK APPLIES HERE TOO, above the snarf and not inside it: a deliberate-loss test
+     * that drops inbound content must be able to drop what we overhear, or a transfer under a drop
+     * rule could quietly complete on snarfed bytes and the rule would read as broken (I.46). */
+    if (iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, val, (size_t)vlen))
+        return;
+    const uint32_t before = _iapp_transfer.stat_chunks;
+    if (iotdata_node_content_transfer_snarf(&_iapp_transfer, &_iapp_content, val, (size_t)vlen, now_ms) != IOTDATA_NODE_CONTENT_OK)
+        return;
+    uint32_t have = 0u, want = 0u;
+    iotdata_node_content_insert_progress(&_iapp_content, NULL, &have, &want);
+    ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " snarfed %" PRIu32 " chunk(s) from somebody else's answer -- %" PRIu32 " of %" PRIu32 " bytes, free of charge", _iapp_transfer.id,
+             _iapp_transfer.stat_chunks - before, have, want);
+}
+
 static int _iapp_node_content_inventory(uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
     return iotdata_node_content_inventory_build(&_iapp_content, &_iapp_offers, buf, size, sel, sellen, p, (uint32_t)hw_time_ms());
 }
@@ -369,6 +739,7 @@ static iapp_running_t _iapp_running = {
         .tx = _iapp_node_transmit,
         .control = _iapp_node_control,
         .content = _iapp_node_content,
+        .content_overheard = _iapp_node_content_overheard,
         .content_inventory = _iapp_node_content_inventory,
         .status_content = _iapp_node_content_status,
         .control_actions = _iapp_control_actions,
@@ -716,8 +1087,17 @@ static void iapp_node_receive(iapp_state_t *const as) {
         iotdata_node_diagnostics_tick(now_ms); /* clock + canary, and a DUMP that arrived in this window drains inside it */
         if (as->running->console_up)
             iotdata_node_console_tick(now_ms); /* a line typed at the console is read HERE, like any other input */
-        (void)iotdata_node_content_tick(&_iapp_content, now_ms);
+        _iapp_content_event(iotdata_node_content_tick(&_iapp_content, now_ms));
+        /* THE CONTINUOUS CLOCK, BEFORE THE TICK that may stamp a row. Fed here rather than once at
+           boot because an offer heard in this window must be dated against a clock that has moved
+           since -- a stale one would make every row in a long window look the same age. */
+        iotdata_node_content_manifests_clock(&_iapp_offers, iotdata_node_schedule_clock_ms(n));
         (void)iotdata_node_content_manifests_tick(&_iapp_offers, &_iapp_content, now_ms);
+        /* AND THE TRANSFER, WHICH ONLY MOVES HERE. This is the only loop on this device class that
+           holds the node with its radio up, so it is the only place a re-ask can be sent or an
+           answer heard -- see _iapp_content_inhibits_sleep for why the sleep path is not an
+           alternative. */
+        _iapp_content_transfer_tick(now_ms);
         int len = 0, rssi_dbm = 0;
         if (lora_read(as->running->packet_buffer, sizeof(as->running->packet_buffer), &len, &rssi_dbm, 0) == ESP_OK && len > 0) {
             frames++;
@@ -736,6 +1116,31 @@ static void iapp_node_receive(iapp_state_t *const as) {
                 iotdata_node_diagnostics_frame_rx(0, 0, (int16_t)rssi_dbm, as->running->packet_buffer, (size_t)len, IOTDATA_NODE_BB_FR_MALFORMED);
         }
         hw_delay_ms_yieldable(RECEIVE_POLL_MS); /* yield and pat the watchdog: the window is long by MCU standards */
+        /* AND THE NODE GETS ITS OWN CYCLE BACK, which is the half of "held awake" that is easy to
+         * forget. This loop is entered ONCE per cycle, so an inhibitor that holds it keeps it --
+         * and a 5 KB transfer holds it for minutes, across every reading and every report the node
+         * was supposed to send. A sensor that stops reporting because it is busy fetching has
+         * traded its whole purpose for a file.
+         *
+         * SO A HOLD YIELDS AT THE CYCLE BOUNDARY: once the WINDOW itself is over and the only thing
+         * keeping us here is an inhibitor, the loop returns as soon as the next cycle is due. The
+         * outer loop then measures, transmits and reports as usual -- and comes straight back in,
+         * because `receive` there is true while a transfer is active. The transfer resumes where it
+         * stopped; the grid is kept; nothing is starved.
+         *
+         * `cycle_due_ms` IS THE GRID AND NOT A TIMER, which is why it is the right signal: it is
+         * the absolute instant the next cycle is owed, kept in phase by iapp_sleep_remaining() even
+         * when a cycle overruns. Comparing against it therefore borrows the node's real cadence
+         * rather than inventing a second one that could drift against it.
+         *
+         * THE WINDOW IS NEVER CUT SHORT: this only applies once window_active() is already false.
+         * A receive window is a promise made to other stations in RECEIVE reports, and a node that
+         * closed one early to go and do its own work would be unreachable exactly when it had said
+         * it was listening. */
+        if (as->running->cycle_due_ms != 0u && !iotdata_node_window_active(n, now_ms) && (int32_t)(as->running->cycle_due_ms - now_ms) <= 0) {
+            ESP_LOGI(__tag_iapp, "receive: yielding a held window -- this cycle is due, and the hold resumes after it");
+            break;
+        }
     }
     iotdata_node_window_end(n);
     ESP_LOGI(__tag_iapp, "receive: window closed (%u frame(s) heard, %u for us)", frames, acted);
@@ -793,7 +1198,7 @@ static bool iapp_init(iapp_state_t *const as) {
     const esp_reset_reason_t reset_reason = esp_reset_reason();
     const bool restarted = (reset_reason != ESP_RST_DEEPSLEEP);
 
-    if (!iotdata_node_platform_diagnostics_begin(_iapp_diagnostics_emit))
+    if (!iotdata_node_platform_diagnostics_begin(_iapp_emit_log))
         ESP_LOGW(__tag_iapp, "diag: the recorder did not start");
 
     iotdata_node_t *const node = &as->operating->node;
@@ -872,6 +1277,15 @@ static bool iapp_init(iapp_state_t *const as) {
     // open the datastore and hydrate storage
     if (datastore_open(&as->running->datastore, "iotdata")) {
         iotdata_node_state_init(&as->running->node, &as->running->datastore, "state");
+        /* THE OFFERS IMAGE IS REGISTERED HERE AND NOT WITH THE STORE IT BELONGS TO, because the
+           order is load-bearing: iotdata_node_state_load() below fills every block that has been
+           registered by the time it runs, and the content store is not set up until much further
+           down this function. A block registered after the load would be left at its defaults and
+           the node would silently forget every offer -- which is the bug this whole mechanism
+           exists to fix, reintroduced by ordering. The table itself is restored FROM this image
+           later, once there is a table to restore into. */
+        if (!iotdata_node_state_insert(&as->running->node, IOTDATA_NODE_CONTENT_MANIFESTS_STATE_TAG, IOTDATA_NODE_CONTENT_MANIFESTS_STATE_VERSION, &_iapp_offers_image, sizeof(_iapp_offers_image), NULL))
+            ESP_LOGW(__tag_iapp, "state: the offers table will not persist (no room) -- heard offers will not survive a sleep");
         if (!iotdata_node_settings_attach(&as->running->node_settings, &as->running->node))
             ESP_LOGW(__tag_iapp, "state: persistence not available, protocol settings will not persist");
         if (!iotdata_node_bind(&as->operating->node, &as->running->node, IAPP_STATE_TAG))
@@ -961,9 +1375,30 @@ static bool iapp_init(iapp_state_t *const as) {
         const bool enabled = iotdata_node_config_bool(CONTENT_ENABLED);
         const d_filestore_t *const be = enabled ? filestore_esp32_mount(&_iapp_filestore) : NULL;
         iotdata_node_content_init(&_iapp_content, be);
+        /* SO THE CONTENT MODULE CAN BE HEARD AT ALL -- see _iapp_emit_log. Set beside the store's
+           own init, before anything can be asked of it, because the first thing a verb does is
+           speak. */
+        iotdata_node_content_emit_set(_iapp_emit_log);
         iotdata_node_content_control_init(&_iapp_content, NULL); /* no OTA device: not a target yet */
         iotdata_node_content_manifests_init(&_iapp_offers, be != NULL, iotdata_node_station(&as->operating->node));
         iotdata_node_content_control_offers_init(&_iapp_offers, NULL, NULL); /* cannot originate: see _iapp_node_content */
+        /* AND WHAT IT WAS TOLD BEFORE IT WENT DOWN. The clock first, because the restore dates every
+           row against it -- and after a DEEP SLEEP it is already carrying the accumulated span,
+           since iotdata_node_t lives in _iapp_operating, which is RTC-held. That is what makes an
+           offer's age survive a sleep exactly rather than approximately. */
+        iotdata_node_content_manifests_clock(&_iapp_offers, iotdata_node_schedule_clock_ms(&as->operating->node));
+        const int offers_back = iotdata_node_content_manifests_persist_restore(&_iapp_offers, &_iapp_offers_image, iotdata_node_schedule_clock_ms(&as->operating->node), (uint32_t)hw_time_ms());
+        if (offers_back > 0)
+            ESP_LOGI(__tag_iapp, "content: %d offer(s) remembered across the restart", offers_back);
+        /* AND IT CAN FETCH, SINCE 2026-12-12. The node pointer first, because the requester needs a
+           station and a sequence and the handlers it hangs off take no context. */
+        _iapp_content_node = &as->operating->node;
+        iotdata_node_content_control_fetch_init(_iapp_content_fetch);
+        /* A TRANSFER FORBIDS SLEEP while it is running. Registered unconditionally -- even where the
+           store did not mount -- because the predicate answers from the transfer's own state, and a
+           transfer cannot be active on a node that has no store: an inhibitor that exists only on
+           the happy path is one nobody tests. */
+        iotdata_node_sleep_inhibit_register(_iapp_content_inhibits_sleep);
         if (!enabled)
             ESP_LOGI(__tag_iapp, "content: disabled -- the store is not mounted");
         else if (be == NULL)
@@ -1029,7 +1464,25 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
                 iotdata_node_diagnostics_tick((uint32_t)hw_time_ms());
                 if (as->running->console_up)
                     iotdata_node_console_tick((uint32_t)hw_time_ms());
-                (void)iotdata_node_content_tick(&_iapp_content, (uint32_t)hw_time_ms());
+                _iapp_content_event(iotdata_node_content_tick(&_iapp_content, (uint32_t)hw_time_ms()));
+                /* AND THE TRANSFER, WITHOUT WHICH THIS LOOP CANNOT END -- found by reading, 2026-12-12,
+                   and the bench cannot reach it (I.54). A transfer in flight is an INHIBITOR, so it is
+                   one of the things that puts us in this loop; `active` is a plain flag that only
+                   iotdata_node_content_transfer_tick() ever clears; and that tick was not called here.
+                   So a transfer still live when the cycle ended held the node in this loop with no
+                   path out of it: awake, powered, radio already stopped by lora_stop() above, and
+                   nothing able to time the transfer out. On a battery node that is a hang, not a
+                   delay. Ticking it lets its own stall tolerance expire and the loop exits.
+                   IT CANNOT TRANSMIT FROM HERE, which is what makes this safe to call on a path with
+                   the radio down: _iapp_content_ask refuses unless the receive window has room left
+                   in it, and at the sleep decision the window is shut, so window_left_ms answers 0.
+                   Without that guard this call would try to air a re-ask into a stopped radio -- the
+                   same fault the console lock's note records as `uart driver error` from a locked
+                   sensor writing to a UART that did not exist yet.
+                   THIS IS A MITIGATION AND NOT THE FIX. It bounds the hang; it does not make the
+                   transfer work, because a held node here is DEAF and the transfer can only stall.
+                   I.54 sets out the two shapes of the real answer, which is a design choice. */
+                _iapp_content_transfer_tick((uint32_t)hw_time_ms());
                 hw_delay_ms_yieldable(10);
             }
             if (waited)
@@ -1101,7 +1554,12 @@ static bool iapp_exec(iapp_state_t *const as) {
     do {
         const uint32_t start_ms = hw_time_ms();
 
-        const bool receive = iotdata_node_window_pending(&as->operating->node);
+        /* OR A TRANSFER IS RUNNING, which is what makes the yield above safe to take: the window
+           loop is where a transfer lives, so a cycle that did not open one would abandon it to its
+           stall tolerance. Written here rather than inside window_pending() because it is this
+           application's reason for wanting the radio, not a fact about the protocol's windows --
+           and the window itself is still only BEGUN when one was genuinely pending. */
+        const bool receive = iotdata_node_window_pending(&as->operating->node) || iotdata_node_content_transfer_active(&_iapp_transfer);
 
         const int16_t battery_mv_was = as->operating->battery_mv;
         battery_reading_t battery_reading = { 0 };
@@ -1182,6 +1640,11 @@ static bool iapp_exec(iapp_state_t *const as) {
         ev = ad->func_exec_final != NULL ? ad->func_exec_final(&app_state, node, start_ms) : IAPP_EV_OK;
         if (ev == IAPP_EV_FAIL)
             return false;
+        /* THE IMAGE IS MADE CURRENT IMMEDIATELY BEFORE THE WRITE, and nothing is "touched": this
+           node's flush is write-through and runs every cycle, so the only thing that could go wrong
+           is writing a stale image -- which packing here makes impossible. A relay or a gateway,
+           whose state is written on a deferred tick, uses persist_sync() and touch() instead. */
+        (void)iotdata_node_content_manifests_persist_pack(&_iapp_offers, &_iapp_offers_image);
         iotdata_node_state_flush(&as->running->node);
         if (ev == IAPP_EV_SLEEP_LIGHT || ev == IAPP_EV_SLEEP_DEEP) {
             if (!iapp_sleep(as, start_ms, ev == IAPP_EV_SLEEP_DEEP))

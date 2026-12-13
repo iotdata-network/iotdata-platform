@@ -344,6 +344,25 @@ typedef struct {
        content module is what can see both the store and the offers. Absent, a CONTENT request is
        answered EMPTILY, which is the truth for a node that holds nothing. */
     iotdata_node_inventory_fn content_inventory;
+    /* Optional: A CONTENT TLV IN A FRAME ADDRESSED TO SOMEBODY ELSE. Opportunism -- "snarfing" --
+     * for the case §10's decoupling of asking from collecting makes ordinary: two nodes fetching
+     * the same object, one of them asks, and the answer goes past the other on a shared medium.
+     * The bytes are useful to both and cost the air nothing extra.
+     *
+     * WHY IT IS A SECOND CALLBACK AND NOT `content` CALLED TWICE. `content` is the door an offer
+     * comes through, and a frame addressed elsewhere MUST NOT reach the offers table -- "nothing
+     * off the air may touch an offer of ours" is the rule the 2026-12-11 manifest audit called
+     * chief, because one frame could otherwise destroy a gateway's image. Routing foreign frames
+     * into the same handler would hand a MANIFEST from a frame we were not sent straight at that
+     * table. So this seam exists to be NARROW: the application wires it to the snarf entry point,
+     * which takes CHUNKS of an object this node is ALREADY FETCHING and refuses everything else.
+     *
+     * AND IT COSTS A DECODE OF EVERY FOREIGN DOWN-FRAME, which is why it is optional and why the
+     * hook below is gated on its presence. On a windowed node that is a handful of frames per
+     * cycle; a relay sees far more, and already decodes them for the hold table. If a profile ever
+     * says this is too expensive, the gate wants a "would I want anything" predicate from the
+     * application -- not a cheaper decode. */
+    iotdata_node_content_fn content_overheard;
     /* Optional, and BOTH OR NEITHER: a count with no row builder would advertise rows nothing can
        produce, and a row builder with no count would never be asked for one. */
     iotdata_node_table_count_fn table_count;
@@ -838,6 +857,38 @@ static inline bool iotdata_node_window_active(const iotdata_node_t *const n, con
 static inline void iotdata_node_window_end(iotdata_node_t *const n) {
     assert(n);
     n->window_open = false;
+}
+
+/* HOW MUCH LONGER THIS NODE WILL BE LISTENING, in milliseconds -- which is a different question from
+   `window_active` and the one an outgoing REQUEST has to ask.
+ *
+ * WHY IT EXISTS (2026-12-12). A duty-cycled node that asks a question needs the answer to arrive
+ * while it is still awake, and an answer is not instant: the holder reads the ask on its own tick,
+ * builds a burst and airs it, measured at 5-10s on this bench. So an ask sent in the last second of
+ * a window cannot be answered, and the exchange is not merely slow, it is WASTED -- the ask spends
+ * airtime, stamps the quiet clock, and the re-ask period then has to elapse before anything is tried
+ * again. Measured: a 128-byte object whose fetch command landed 20ms before the window closed went
+ * `asked 3, served 0, chunks 0` and failed after 260s, while the gateway's journal shows it answered
+ * all three asks in full. The same object transfers in one exchange when the ask goes out 4s after a
+ * window opens.
+ *
+ * ZERO WHEN THE WINDOW IS SHUT, and UINT32_MAX for a node that is always listening -- there is no
+ * window to run out of, so "how long have I got" has no upper bound and every caller's comparison
+ * against a required margin is then trivially true, which is the correct answer for a relay.
+ *
+ * IT DOES NOT CONSIDER SLEEP INHIBITION, deliberately, and a caller that cares must ask separately.
+ * An inhibitor holds a node AWAKE, which is not the same as holding it LISTENING: the deep-sleep
+ * path's wait loop runs with the radio already stopped -- see the long notes on the console lock and
+ * on _iapp_content_inhibits_sleep, which is the same lesson twice. This answers only for the window,
+ * which is the one state in which frames actually arrive. */
+static inline uint32_t iotdata_node_window_left_ms(const iotdata_node_t *const n, const uint32_t now_ms) {
+    assert(n);
+    if (n->cfg != NULL && n->cfg->receive_always)
+        return UINT32_MAX;
+    if (!n->window_open)
+        return 0u;
+    const int32_t left = (int32_t)(n->window_end_ms - now_ms);
+    return (left > 0) ? (uint32_t)left : 0u;
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -1952,8 +2003,20 @@ static inline bool iotdata_node_on_frame(iotdata_node_t *const n, const uint8_t 
             return false;
         if (variant == IOTDATA_VARIANT_MESH || !iotdata_node_is_down(sequence))
             return false;
-        if (!iotdata_node_addressed_to(station, n->station))
+        if (!iotdata_node_addressed_to(station, n->station)) {
+            /* NOT OURS -- BUT ITS CONTENT MIGHT STILL BE WORTH HEARING. See `content_overheard`.
+               Nothing else about the frame is acted on: no counter moves, no report is made, and
+               the return is the same `false` it always was, so a node with no such callback behaves
+               exactly as it did before this hook existed. */
+            if (n->cfg && n->cfg->content_overheard && iotdata_decode(buf, len, &n->_decoder) == IOTDATA_OK) {
+                for (uint8_t i = 0; i < n->_decoder.tlv_count; i++) {
+                    const iotdata_decoder_tlv_t *const t = &n->_decoder.tlv[i];
+                    if (t->type == IOTDATA_NODE_TLV_CONTENT && t->format == IOTDATA_TLV_FMT_RAW)
+                        n->cfg->content_overheard(t->raw, t->length, now_ms);
+                }
+            }
             return false;
+        }
         if (iotdata_decode(buf, len, &n->_decoder) != IOTDATA_OK || n->_decoder.tlv_count == 0)
             return false;
         n->stat_rx++;

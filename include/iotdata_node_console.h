@@ -178,8 +178,15 @@ void iotdata_node_console_reply(const char *fmt, ...) {
 #ifndef IOTDATA_NODE_CONSOLE_TX_BYTES
 #define IOTDATA_NODE_CONSOLE_TX_BYTES 256
 #endif
+/* TWELVE WORDS, AND THE NUMBER IS SET BY THE LONGEST LEGAL COMMAND rather than chosen -- raised
+   from eight on 2026-12-12, when it was found to be SHORTER than one. `diag drop txrx ranges
+   ABCDEF chunk 7 every 3` is nine words; the tokeniser below truncated at eight, so the ninth was
+   dropped, the selector lost its count, and the rule armed WRONG while reporting ARMED.
+   WHOEVER ADDS A LONGER COMMAND MUST MOVE THIS. Four more pointers is thirty-two bytes on a node
+   with a quarter of a megabyte free; a console that cannot accept its own grammar costs an
+   afternoon. The overflow is also REFUSED now rather than truncated -- see the dispatch. */
 #ifndef IOTDATA_NODE_CONSOLE_ARGC_MAX
-#define IOTDATA_NODE_CONSOLE_ARGC_MAX 8
+#define IOTDATA_NODE_CONSOLE_ARGC_MAX 12
 #endif
 #ifndef IOTDATA_NODE_CONSOLE_LINE_MAX
 #define IOTDATA_NODE_CONSOLE_LINE_MAX 128
@@ -439,10 +446,26 @@ static void iotdata_node_console_dispatch(const uint32_t now_ms, char *const lin
     if (line) {
         char *argv[IOTDATA_NODE_CONSOLE_ARGC_MAX];
         int argc = 0;
-        for (char *tok = strtok(line, " \t"); tok && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
+        char *tok = strtok(line, " \t");
+        for (; tok && argc < IOTDATA_NODE_CONSOLE_ARGC_MAX; tok = strtok(NULL, " \t"))
             argv[argc++] = tok;
         if (argc == 0)
             return;
+        /* A LINE WITH MORE WORDS THAN WE CAN HOLD IS REFUSED, NOT TRUNCATED (2026-12-12). This used
+         * to drop the tail silently, which does not fail -- it executes a DIFFERENT command from
+         * the one that was typed, and the words a grammar puts last are its optional ones, which is
+         * where the parts most likely to be wrong live. It cost a wrong drop rule that reported
+         * itself ARMED: the ninth word went, the selector lost its count, and the orphaned selector
+         * word was then read as a content id (`every` is 0xE to strtoul, every character of it a
+         * hex digit).
+         *
+         * A CONSOLE MAY REFUSE; IT MAY NOT QUIETLY REWRITE. The same rule as the overflowing LINE
+         * above, which is swallowed to its newline and said out loud rather than executed in part.
+         * `tok` non-NULL here means strtok had more to give and the array was full. */
+        if (tok != NULL) {
+            iotdata_node_console_reply("too many words (max %d) -- nothing was run, because a command with its tail cut off is a different command\n", (int)IOTDATA_NODE_CONSOLE_ARGC_MAX);
+            return;
+        }
         if (!strcmp(argv[0], "help")) {
             IOTDATA_NODE_DIAG_CONSOLE("help", argc - 1, 0, IOTDATA_NODE_BB_NDC_RAN);
             iotdata_node_con_cmd_help(iotdata_node_console_reply);

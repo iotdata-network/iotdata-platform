@@ -524,6 +524,10 @@ static const iotdata_node_control_command_t iotdata_node_control_commands[] = {
     { "content-advertise", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE), IOTDATA_NODE_CONTROL_ARG_CONTENT_AUDIENCE, 0 },
     { "content-revoke", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_REVOKE), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
     { "content-forget", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FORGET), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
+    /* THE ONLY DOOR A SLEEPING NODE HAS ONTO "fetch this, now" -- a sensor's console is polled at
+       boot and in-window only, and reaching it resets the node, which discards the heard offer the
+       fetch would name. See IOTDATA_NODE_ACTION_CONTENT_FETCH. */
+    { "content-fetch", _CMD(IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FETCH), IOTDATA_NODE_CONTROL_ARG_CONTENT, 0 },
     /* --- mesh management --------------------------------------------------------------------- */
     { "mesh-peers-update", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_UPDATE), IOTDATA_NODE_CONTROL_ARG_STATION_ACTION, 0 },
     { "mesh-peers-clear", _CMD(IOTDATA_NODE_SUBJECT_MESH, IOTDATA_NODE_ACTION_MESH_PEERS_CLEAR), IOTDATA_NODE_CONTROL_ARG_NONE, 0 },

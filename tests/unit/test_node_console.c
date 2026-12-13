@@ -43,7 +43,12 @@ static int fails = 0;
 
 /* ------------------------------------------------------------------------------------------- */
 
-#define SEEN_ARGV_MAX 8
+/* AT LEAST AS WIDE AS THE CONSOLE'S OWN argv, or this harness silently records fewer arguments than
+   arrived -- the same class of defect as the one the boundary group below now tests for. Tied to
+   the real limit rather than to a literal so it cannot be left behind when that moves (it was a
+   bare 8 and the console's became 12 on 2026-12-12, which is a compile error here and not a quiet
+   short read, because the indexing below is checked). */
+#define SEEN_ARGV_MAX IOTDATA_NODE_CONSOLE_ARGC_MAX
 static struct {
     const char *who;
     int argc;
@@ -387,15 +392,24 @@ static void test_sink(void) {
 static void test_boundaries(void) {
     printf("\nthe limits: how many arguments fit, and how long a line may be\n");
 
-    /* ARGC_MAX ARGUMENTS, AND THE REST ARE SILENTLY LOST. Worth pinning rather than fixing: the
-       cap is what keeps argv on the stack, and no verb here takes eight arguments. But a caller
-       that ever does will find them missing with nothing said, so it is written down. */
-    feed("alpha a b c d e f g h");
-    CHECK(seen.argc == IOTDATA_NODE_CONSOLE_ARGC_MAX, "argc stops at ARGC_MAX");
-    CHECK(strcmp(seen.argv[IOTDATA_NODE_CONSOLE_ARGC_MAX - 1], "g") == 0, "the last argument that fits is the last one seen");
-
+    /* THIS BLOCK USED TO PIN THE TRUNCATION, and it is worth saying so rather than quietly
+     * rewriting it. Its words were: *"ARGC_MAX ARGUMENTS, AND THE REST ARE SILENTLY LOST. Worth
+     * pinning rather than fixing: the cap is what keeps argv on the stack, and no verb here takes
+     * eight arguments. But a caller that ever does will find them missing with nothing said, so it
+     * is written down."* Every clause of that was true and the conclusion was wrong. A verb that
+     * takes eight arguments arrived (`diag drop txrx ranges ABCDEF chunk 7 every 3`, nine words),
+     * the ninth went missing with nothing said, and the orphaned `every` was read as content id
+     * 0x00000E because every character of the word is a hex digit -- so the node armed a rule
+     * nobody asked for and reported it ARMED. Found on the bench, 2026-12-12, by the first item
+     * that typed the longest command this grammar has.
+     *
+     * A TEST THAT RECORDS CURRENT BEHAVIOUR IS INDISTINGUISHABLE FROM ONE THAT REQUIRES CORRECT
+     * BEHAVIOUR, which is the lesson and is already written down elsewhere in this tree. The cap
+     * still keeps argv on the stack; what changed is that exceeding it is a REFUSAL. See
+     * test_too_many_words above for the rule, and friction.md P.34 for the shape. */
     feed("alpha a b c d e f g");
-    CHECK(seen.argc == IOTDATA_NODE_CONSOLE_ARGC_MAX, "exactly ARGC_MAX tokens all arrive");
+    CHECK(seen.argc == 8, "a line well inside argv's width arrives whole");
+    CHECK(strcmp(seen.argv[7], "g") == 0, "with its last argument in place");
 
     /* THE LONGEST LINE THAT FITS, to the byte. The buffer is LINE_MAX and one byte of it is the
        terminator, so LINE_MAX-1 characters is the most that can be typed. */
@@ -499,9 +513,17 @@ static void test_null(void) {
     cap_begin();
     iotdata_node_console_init(app_cmds, sizeof(app_cmds) / sizeof(app_cmds[0]));
     (void)cap_end();
-    feed_static(1000u, "alpha a b c d e f g ZZZ YYY");
-    CHECK(seen.argc == IOTDATA_NODE_CONSOLE_ARGC_MAX, "argv filled up, so the tail of that line was never tokenised");
-    CHECK(ran_n == 1 && strcmp(ran[0], "alpha") == 0, "and the command itself ran");
+    /* LONGER THAN argv BY SEVERAL WORDS, which is the precondition and the reason the count is
+       written out rather than left at "a few more": the loop must STOP with strtok still holding a
+       pointer into the middle of this line. Since 2026-12-12 such a line is also REFUSED, which
+       changes what ran and changes nothing about the hazard -- the saved pointer is left mid-line
+       either way, so this is still the only shape that can reach the bug. */
+    cap_begin();
+    feed_static(1000u, "alpha a b c d e f g h i j k ZZZ YYY");
+    out = cap_end();
+    CHECK(seen.who == NULL, "a line with more words than argv holds runs NOTHING, so no handler sees a command with its tail cut off");
+    CHECK(strstr(out, "too many words") != NULL, "and it is said out loud rather than silently shortened");
+    CHECK(ran_n == 0, "nothing ran, and strtok is nevertheless left pointing into the middle of that line");
     seen_reset();
     cap_begin();
     iotdata_node_console_dispatch(1000u, NULL);
@@ -536,6 +558,41 @@ static void test_arguments(void) {
 
     feed("alpha   ");
     CHECK(seen.argc == 1, "trailing whitespace adds no empty argument");
+}
+
+/* TOO MANY WORDS IS A REFUSAL AND NOT A SHORTER COMMAND (2026-12-12).
+ *
+ * WHAT THIS COST, because the assertion is dull and the bug was not. The limit was EIGHT words and
+ * the longest legal command in the tree is NINE (`diag drop txrx ranges ABCDEF chunk 7 every 3`),
+ * so the tokeniser dropped the final word. Nothing failed: the drop parser read a selector with no
+ * count, fell through to its id branch, and `strtoul("every", NULL, 16)` returned 0xE -- every
+ * character of the word is a hex digit. The node armed a rule aimed at object 0x00000E, printed
+ * ARMED, and was indistinguishable from a healthy one.
+ *
+ * SO THE RULE IS GENERAL AND NOT ABOUT THAT COMMAND: a command with its tail cut off is a DIFFERENT
+ * command, and the words a grammar puts last are its optional ones -- which is exactly where the
+ * parts most likely to be wrong live. A console may refuse; it may not quietly rewrite. The
+ * overlong LINE path has always obeyed that (it is swallowed to its newline and said out loud);
+ * this is the same rule for the word count. */
+static void test_too_many_words(void) {
+    printf("\nmore words than argv can hold is REFUSED, not truncated to a different command\n");
+    /* ONE INSIDE THE LIMIT RUNS, so this pins the boundary and not merely the refusal. */
+    char at_max[160];
+    int at = (int)snprintf(at_max, sizeof(at_max), "alpha");
+    for (int i = 1; i < IOTDATA_NODE_CONSOLE_ARGC_MAX; i++)
+        at += snprintf(at_max + at, sizeof(at_max) - (size_t)at, " w%d", i);
+    feed(at_max);
+    CHECK(seen.who != NULL && seen.argc == IOTDATA_NODE_CONSOLE_ARGC_MAX, "a line of exactly argv's width runs, with every word");
+
+    char over[200];
+    (void)snprintf(over, sizeof(over), "%s overflow", at_max);
+    feed(over);
+    CHECK(seen.who == NULL, "one word more runs NOTHING -- the handler is never reached with a line it cannot see all of");
+
+    /* AND THE LIMIT IS BIG ENOUGH FOR THE GRAMMAR WE HAVE, which is the half an assertion on the
+       mechanism alone would miss: a console that refuses correctly and cannot accept its own
+       longest command is still a console nobody can drive. Nine words plus headroom. */
+    CHECK(IOTDATA_NODE_CONSOLE_ARGC_MAX >= 9, "and argv is at least as wide as the longest command in this tree (`diag drop` with every optional word)");
 }
 
 static void test_blank_and_unknown(void) {
@@ -620,6 +677,7 @@ int main(void) {
     iotdata_node_console_init(app_cmds, sizeof(app_cmds) / sizeof(app_cmds[0]));
     test_dispatch();
     test_arguments();
+    test_too_many_words();
     test_blank_and_unknown();
     test_help_is_not_overridable();
     test_builtins_are_on_every_platform();

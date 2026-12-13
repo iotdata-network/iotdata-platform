@@ -35,6 +35,11 @@
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
 #include "iotdata_node_diagnostics_power.h"   /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
+/* THE DELIBERATE-LOSS MODULE, BEFORE THE CONSOLE THAT COMPOSES ITS VERB. `diag drop` is guarded on
+   this header's own include guard rather than on a platform #if (the seam contract), so the include
+   ORDER is the dependency -- and a suite that included it afterwards would compile, run, and find
+   `diag drop` an unknown word. That is the failure this ordering is asserted against below. */
+#include "iotdata_node_drop.h"
 #include "iotdata_node_console_diagnostics.h" /* the `diag` console words moved here */
 
 static int fails = 0;
@@ -63,15 +68,19 @@ __attribute__((unused)) static bool said_contains(const char *const want) {
     return false;
 }
 
+/* TWELVE WORDS AND NOT EIGHT, since 2026-12-12: a complete drop rule is nine
+   (`diag drop txrx ranges 001011 chunk 7 every 3`) and the helper silently truncated at eight, so
+   the longest command the console accepts could not be typed at it here. A test harness that
+   quietly drops the end of a line tests a shorter command than the one written down. */
 static int argv_of(const char *const line, char *buf, size_t size, char **out) {
     snprintf(buf, size, "%s", line);
     int argc = 0;
-    for (char *p = strtok(buf, " "); p != NULL && argc < 8; p = strtok(NULL, " "))
+    for (char *p = strtok(buf, " "); p != NULL && argc < 12; p = strtok(NULL, " "))
         out[argc++] = p;
     return argc;
 }
 static bool console(const char *const line) {
-    char buf[128], *v[8];
+    char buf[160], *v[12];
     const int argc = argv_of(line, buf, sizeof(buf), v);
     return iotdata_node_diagnostics_console(1000u, argc, v);
 }
@@ -313,6 +322,41 @@ int main(void) {
     CHECK(console("diag filter off"),
           "left OFF for whatever runs next: a filter is global state, and a group that leaves one on breaks the NEXT group rather than itself -- which this one did on its first run, to the dump group three screens below");
 #undef _FILTER_CASE
+#endif
+
+#if IOTDATA_NODE_DIAGNOSTICS
+    /* --- `diag drop`: THE DOOR, NOT THE GRAMMAR ---------------------------------------------------
+     *
+     * WHAT IS BEING TESTED HERE AND NOT IN test_node_drop.c. The words themselves have a suite of
+     * their own, where the parse now lives (it moved out of this file on 2026-12-12, when the
+     * gateway needed the same verb through MQTT). What only THIS file can show is the SEAM: that
+     * the console's dispatch claims the word, and that it hands the module the words AFTER `drop`
+     * and not the whole line. `argv + 2` is one expression, it is the only console-specific code
+     * left, and getting it wrong would make every rule off by one word -- `drop` read as the
+     * direction, which refuses, so the symptom is a verb that never arms anything.
+     *
+     * AND THAT THE INCLUDE ORDER HOLDS. The verb exists only because iotdata_node_drop.h was
+     * included above this file; include it after, and the word is simply unknown. That is a silent
+     * failure in an application, so it is an assertion here. */
+    printf("`diag drop`, which is this file's door onto another module's words\n");
+    iotdata_node_drop_clear();
+    said_reset();
+    CHECK(console("diag drop"), "the console claims the word, which is what the include order above buys");
+    CHECK(said_contains("nothing armed"), "and an unarmed node says so rather than nothing at all");
+    said_reset();
+    CHECK(console("diag drop txrx ranges 001011 chunk 7 every 3"), "a complete rule, nine words of it, typed at the console");
+    CHECK(said_contains("ARMED"), "it arms");
+    /* THE PROOF THAT argv+2 IS RIGHT: every optional field arrived, in a command whose words would
+       all be shifted by one if the slice were wrong. */
+    CHECK(said_contains("001011") && said_contains("chunk 7") && said_contains("ranges every 3"), "and every word reached the module -- the whole of what the console's one expression has to get right");
+    said_reset();
+    CHECK(console("diag drop clear") && said_contains("cleared"), "`clear` reaches it too");
+    CHECK(!iotdata_node_drop_armed(), "and the table is empty afterwards, so this group leaves no global state for the next one");
+    /* THE HELP IS COMPOSED, NOT COPIED (IOTDATA_NODE_DROP_HELP), so it cannot describe a grammar
+       the module does not have. Asserted because a help text is how an operator at a bench finds
+       the verb at all, and the drop fragment is #define'd empty in a build without the module. */
+    CHECK(strstr(IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP, "drop ") != NULL, "and `diag`'s own help names the verb");
+    CHECK(strstr(IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP, "first|nth|every") != NULL, "with the module's own usage inside it");
 #endif
 
     printf("clearing it\n");

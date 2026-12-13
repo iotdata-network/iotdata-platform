@@ -114,6 +114,23 @@ static inline uint32_t _iotdata_node_sched_now(iotdata_node_t *const n, const ui
     return n->sched_clock_ms;
 }
 
+/* THE CONTINUOUS CLOCK, READ AND NOT ADVANCED -- the one clock on this node that means the same
+ * thing before and after a sleep. Everything above derives it as a side effect of being ticked;
+ * this is for a reader that needs the value and must not move it.
+ *
+ * WHY ANYTHING OUTSIDE THE SCHEDULE WANTS IT: a stamp taken on hw_time_ms() cannot be compared
+ * across a wake, because esp_timer restarts at zero -- so any span that outlives a sleep cycle
+ * (an offer's age, a transfer's hour-scale deadline) has to be measured on this instead. See the
+ * long note above and THE AGE OF A STORED OFFER in iotdata_node_content_manifest.h.
+ *
+ * IT IS RTC-HELD, NOT PERSISTED. A deep sleep keeps it; pulling the power does not. A reader that
+ * stores stamps must therefore cope with its own stamps appearing to be in the FUTURE after a cold
+ * boot, which is the signal that this clock restarted underneath them. */
+static inline uint32_t iotdata_node_schedule_clock_ms(const iotdata_node_t *const n) {
+    assert(n);
+    return n->sched_clock_ms;
+}
+
 /* A SPAN THE PLATFORM CLOCK WILL NOT SHOW: a deep sleep, told to the schedule before it happens,
    exactly as iotdata_node_window_advance() is told the same cycle. An always-on node never calls
    this and its clock is simply the platform's, offset. */

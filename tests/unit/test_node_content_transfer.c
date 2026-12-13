@@ -59,9 +59,12 @@ static int fails = 0;
    was handed more than a frame holds would be answering a question nobody can ask. */
 #define FRAME_VALUE 233u
 
-static filestore_ram_t holder_fs, fetcher_fs;
-static iotdata_node_content_t holder, fetcher;
-static iotdata_node_content_transfer_t tx;
+static filestore_ram_t holder_fs, fetcher_fs, peer_fs;
+static iotdata_node_content_t holder, fetcher, peer;
+/* `otx` IS ANOTHER NODE'S TRANSFER OF THE SAME OBJECT, which is what the snarf tests need and what
+   nothing else in this file has had: an answer carrying somebody else's tag can only be made by
+   somebody else asking for it. */
+static iotdata_node_content_transfer_t tx, otx;
 static uint8_t fixture[16384];
 
 /* Bytes that are a function of their offset, so a run written to the wrong place is visible rather
@@ -77,6 +80,10 @@ static void bench_reset(const uint32_t now_ms) {
     memset(&fetcher_fs, 0, sizeof(fetcher_fs));
     iotdata_node_content_init(&holder, filestore_ram_init(&holder_fs));
     iotdata_node_content_init(&fetcher, filestore_ram_init(&fetcher_fs));
+    memset(&peer_fs, 0, sizeof(peer_fs));
+    iotdata_node_content_init(&peer, filestore_ram_init(&peer_fs));
+    (void)iotdata_node_content_begin(&peer, now_ms);
+    otx = (iotdata_node_content_transfer_t){ 0 };
     (void)iotdata_node_content_begin(&holder, now_ms);
     (void)iotdata_node_content_begin(&fetcher, now_ms);
     tx = (iotdata_node_content_transfer_t){ 0 };
@@ -588,6 +595,70 @@ static void test_the_quiet_clock_is_paced_by_progress(void) {
     CHECK(iotdata_node_content_transfer_quiet_ms(&tx, now_ms) == 5000u, "and does not restart the clock: a duplicate is noise, not progress");
 }
 
+/* AND THE SAME CLOCK IS READ TWO WAYS, which is what `_due()` gained on 2026-12-12 and why the 5 K
+   rung is a ten-minute test rather than a forty-minute one. SILENCE costs a whole re-ask period --
+   unchanged, because a re-ask is a second request for bytes nobody sent. PROGRESS costs only the
+   settle delay, because a continuation is the SAME request moved earlier: the holder has just
+   demonstrated it is listening, and the object is incomplete.
+
+   WHAT IT COST TO LEARN. Paced on the old rule, a 5120-byte object to a sensor advanced one
+   768-byte burst per 120s re-ask period:
+
+       I (304766) content: fetching 00101e, 5120 byte(s), 160 chunk(s)
+       I (1457426) content: 00101e 4224 of 5120 bytes        <- nineteen minutes, four fifths there
+
+   with the medium idle for half of it, and the transfer was then abandoned under the store's
+   patience. The numbers in this item are that node's own: the window-aware floor in the sensor
+   template raises its policy to exactly these. */
+static void test_a_continuation_is_due_sooner_than_a_re_ask(void) {
+    printf("\nprogress buys a continuation; silence still costs a whole re-ask period\n");
+    uint32_t now_ms = 300000u;
+    bench_reset(now_ms);
+
+    const iotdata_node_content_transfer_policy_t pol = { .reask_s = 120u, .roundtrip_s = 80u, .stall_s = 320u };
+    iotdata_node_content_transfer_policy_set(&tx, &pol);
+    CHECK(filestore_ram_plant(&holder_fs, ID_BIG, fixture, 1024u), "the holder has 1 KiB");
+    CHECK(iotdata_node_content_transfer_begin(&tx, &fetcher, ID_BIG, 1024u, crc_of(fixture, 1024u), now_ms) == IOTDATA_NODE_CONTENT_OK, "a transfer begins");
+
+    uint8_t ask[FRAME_VALUE], answer[FRAME_VALUE];
+    size_t asklen = iotdata_node_content_transfer_ask(&tx, &fetcher, ask, sizeof(ask), 1u, now_ms);
+    CHECK(asklen > 0u, "and asks for the first run");
+
+    /* (1) SILENCE, AND IT IS NOT CHEAPER THAN IT WAS. There is nothing to continue: no answer to
+           this ask has arrived, so the only safe assumption is that asking again may be what is
+           needed -- and that is what the re-ask period is the patience for. */
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 8u * 1000u), "eight seconds of silence is not a continuation -- there is nothing to continue");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 119u * 1000u), "nor is a second short of the re-ask period");
+    CHECK(iotdata_node_content_transfer_due(&tx, now_ms + 120u * 1000u), "and silence still costs the whole of it");
+
+    /* (2) PROGRESS, after which the only open question is whether the answer has finished arriving.
+           One frame, so the object is a long way from complete and there is a next run to ask for. */
+    uint32_t served = 0u;
+    const size_t anslen = iotdata_node_content_transfer_answer_from(&holder, ask, asklen, answer, FRAME_VALUE, &served, 0u);
+    CHECK(anslen > 0u && served > 0u, "the holder answers with one frame of it");
+    now_ms += 2000u;
+    CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, answer, anslen, now_ms) == IOTDATA_NODE_CONTENT_OK, "and the run is written");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 1000u), "a second later nothing is due: the rest of the burst may still be in the air");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 7u * 1000u), "nor at seven seconds, which is inside the settle delay");
+    CHECK(iotdata_node_content_transfer_due(&tx, now_ms + 8u * 1000u), "AT THE SETTLE DELAY IT IS DUE -- the answer is complete and the object is not");
+
+    /* (3) AND THE FAST PATH IS SPENT BY THE ASK IT BUYS. This is what stops "ask sooner" becoming
+           "ask repeatedly": one answered ask buys one continuation, and the next ask starts from
+           silence again. A holder that stops talking therefore costs exactly what it used to. */
+    now_ms += 8u * 1000u;
+    asklen = iotdata_node_content_transfer_ask(&tx, &fetcher, ask, sizeof(ask), 1u, now_ms);
+    CHECK(asklen > 0u, "so it asks for the next run");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 8u * 1000u), "and eight seconds after THAT ask, with nothing arrived, nothing is due");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 119u * 1000u), "nor at any point inside the period");
+    CHECK(iotdata_node_content_transfer_due(&tx, now_ms + 120u * 1000u), "it waits the period out, exactly as silence must");
+
+    /* (4) AND A DUPLICATE IS NOT PROGRESS, which matters more under the new rule than the old one:
+           a run behind the high-water mark buys no continuation, so a holder sending the same bytes
+           for ever cannot keep a stalled transfer asking. */
+    CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, answer, anslen, now_ms + 1000u) != IOTDATA_NODE_CONTENT_OK, "a duplicate of the first run is refused");
+    CHECK(!iotdata_node_content_transfer_due(&tx, now_ms + 9u * 1000u), "and does not make a continuation due: it taught us nothing");
+}
+
 /* THE DESCRIPTOR'S OWN CEILING. A range names its length in a u8, so one range can ask for at
    most 255 chunks -- 8160 bytes -- however much of the object is outstanding. Worth pinning because
    the failure is silent and slow rather than loud: without the cap the count wraps in the cast, and
@@ -821,10 +892,110 @@ static void test_the_transfer_policy_is_configurable_and_cannot_break_the_retry(
     CHECK(!iotdata_node_content_transfer_due(NULL, now_ms), "and neither is one that does not exist");
 }
 
+
+/* ------------------------------------------------------------------------------------------- */
+
+/* OPPORTUNISM, AND THE CLAIM IS THE DIFFERENCE BETWEEN THE TWO DOORS. Two nodes fetch the same
+   object; one asks, the other is merely listening. The answer is addressed to the asker and carries
+   the ASKER'S tag, so to the listener it is somebody else's mail -- and the ordinary entry point
+   refuses it for exactly that reason, which this test asserts FIRST. The same bytes through the
+   snarf door land. That ordering is the point: it proves the snarf is what changed the outcome and
+   not, say, a tag that happened to match. */
+static void test_overhearing_an_answer_meant_for_somebody_else(void) {
+    printf("\noverhearing: the answer to another node's ask, about an object we want\n");
+    uint32_t now_ms = 10000u;
+    bench_reset(now_ms);
+
+    CHECK(filestore_ram_plant(&holder_fs, ID_SMALL, fixture, 128u), "the holder has the object");
+    const uint64_t want = crc_of(fixture, 128u);
+    CHECK(iotdata_node_content_transfer_begin(&tx, &fetcher, ID_SMALL, 128u, want, now_ms) == IOTDATA_NODE_CONTENT_OK, "we are fetching it");
+    CHECK(iotdata_node_content_transfer_begin(&otx, &peer, ID_SMALL, 128u, want, now_ms) == IOTDATA_NODE_CONTENT_OK, "and so is another node");
+
+    /* THEIR ask, not ours: ours is never sent, so our tag stays where begin() left it. */
+    uint8_t ask[FRAME_VALUE];
+    const size_t asklen = iotdata_node_content_transfer_ask(&otx, &peer, ask, sizeof(ask), 1u, now_ms);
+    CHECK(asklen > 0u, "the other node asks for it");
+    uint8_t kind = 0u, their_tag = 0u;
+    uint32_t id = 0u;
+    CHECK(iotdata_content_header_decode(ask, asklen, &kind, &their_tag, &id), "and its request decodes");
+    CHECK(their_tag != tx.tag, "carrying ITS attempt number, which is not ours -- the whole reason this is not ordinary mail");
+
+    uint32_t served = 0u;
+    uint8_t answer[FRAME_VALUE];
+    const size_t anslen = iotdata_node_content_transfer_answer(&holder, ask, asklen, answer, sizeof(answer), &served);
+    CHECK(anslen > 0u && served == 4u, "the holder answers THEM with all four chunks");
+
+    now_ms += 800u;
+    CHECK(iotdata_node_content_transfer_on_chunks(&tx, &fetcher, answer, anslen, now_ms) == IOTDATA_NODE_CONTENT_ERR_STATE, "the ORDINARY door refuses it: this is not an answer to anything we asked");
+    CHECK(tx.stat_stale == 1u, "and says why -- a stale tag, counted");
+    CHECK(tx.stat_chunks == 0u, "nothing was written");
+
+    CHECK(iotdata_node_content_transfer_snarf(&tx, &fetcher, answer, anslen, now_ms) == IOTDATA_NODE_CONTENT_OK, "THE SNARF DOOR TAKES THE SAME BYTES");
+    CHECK(tx.stat_chunks == 4u, "all four chunks written");
+    CHECK(tx.stat_snarfed == 1u, "counted as snarfed");
+    CHECK(tx.stat_served == 0u, "AND NOT AS SERVED -- we spent no ask on this, and the two figures must not be confused");
+    CHECK(iotdata_node_content_tick(&fetcher, now_ms) == IOTDATA_NODE_CONTENT_EVENT_ARRIVED, "and the object lands, whole, on bytes we never asked for");
+    uint64_t got = 0u;
+    uint32_t glen = 0u;
+    CHECK(iotdata_node_content_checksum(&fetcher, ID_SMALL, &got, &glen) == IOTDATA_NODE_CONTENT_OK && glen == 128u && got == want,
+          "with the checksum the manifest promised -- which is what keeps a snarf honest, not the tag");
+}
+
+/* AND IT IS SAFE TO OFFER EVERY FOREIGN FRAME TO, which is what makes it usable from a dispatcher's
+   hot path: the three refusals a snarf can make are all cheap and all silent. */
+static void test_what_a_snarf_refuses(void) {
+    printf("\nwhat a snarf refuses, so a dispatcher may offer it everything\n");
+    uint32_t now_ms = 20000u;
+    bench_reset(now_ms);
+
+    CHECK(filestore_ram_plant(&holder_fs, ID_SMALL, fixture, 128u), "the holder has one object");
+    CHECK(filestore_ram_plant(&holder_fs, ID_BIG, fixture, 256u), "and another");
+    CHECK(iotdata_node_content_transfer_begin(&otx, &peer, ID_BIG, 256u, crc_of(fixture, 256u), now_ms) == IOTDATA_NODE_CONTENT_OK, "another node fetches the second");
+    uint8_t ask[FRAME_VALUE], answer[FRAME_VALUE];
+    uint32_t served = 0u;
+    size_t asklen = iotdata_node_content_transfer_ask(&otx, &peer, ask, sizeof(ask), 1u, now_ms);
+    size_t anslen = iotdata_node_content_transfer_answer(&holder, ask, asklen, answer, sizeof(answer), &served);
+    CHECK(anslen > 0u, "and the holder answers it");
+
+    /* (1) NOTHING RUNNING HERE. */
+    CHECK(iotdata_node_content_transfer_snarf(&tx, &fetcher, answer, anslen, now_ms) == IOTDATA_NODE_CONTENT_ERR_STATE, "with no transfer of our own, a snarf refuses");
+
+    /* (2) A TRANSFER, BUT OF A DIFFERENT OBJECT. This is the common case on a shared channel and it
+           must not cost anything: an id that is not ours is refused before any assembly happens. */
+    CHECK(iotdata_node_content_transfer_begin(&tx, &fetcher, ID_SMALL, 128u, crc_of(fixture, 128u), now_ms) == IOTDATA_NODE_CONTENT_OK, "we fetch a DIFFERENT object");
+    CHECK(iotdata_node_content_transfer_snarf(&tx, &fetcher, answer, anslen, now_ms) == IOTDATA_NODE_CONTENT_ERR_ID, "and the answer about theirs is refused on the id");
+    CHECK(tx.stat_chunks == 0u && tx.stat_snarfed == 0u && tx.stat_stale == 0u, "with no counter disturbed at all -- not even stale, because it was never about us");
+
+    /* (3) THE SAME RUN TWICE, which is what overhearing a retransmission looks like. The second
+           copy is behind the high-water mark by then, so it is skipped exactly as a duplicate of
+           our own answer would be -- the sequential rule does not soften for a snarf.
+     *
+     * A FRESH BENCH, because the peer above is mid-transfer of the OTHER object and a store holds
+     * ONE insert: beginning a second transfer on it is refused, correctly, and that refusal is the
+     * invariant node.content_transfer_one_at_a_time exists to prove. Asking for a second peer store
+     * would be modelling two neighbours, which is not what this step is about. */
+    bench_reset(now_ms);
+    CHECK(filestore_ram_plant(&holder_fs, ID_SMALL, fixture, 128u), "a fresh bench, with the object on the holder");
+    CHECK(iotdata_node_content_transfer_begin(&tx, &fetcher, ID_SMALL, 128u, crc_of(fixture, 128u), now_ms) == IOTDATA_NODE_CONTENT_OK, "we are fetching it");
+    uint8_t ask2[FRAME_VALUE], ans2[FRAME_VALUE];
+    iotdata_node_content_transfer_t stx = { 0 };
+    CHECK(iotdata_node_content_transfer_begin(&stx, &peer, ID_SMALL, 128u, crc_of(fixture, 128u), now_ms) == IOTDATA_NODE_CONTENT_OK, "another node asks for OUR object");
+    const size_t ask2len = iotdata_node_content_transfer_ask(&stx, &peer, ask2, sizeof(ask2), 1u, now_ms);
+    const size_t ans2len = iotdata_node_content_transfer_answer(&holder, ask2, ask2len, ans2, sizeof(ans2), &served);
+    CHECK(ans2len > 0u, "and the holder answers them");
+    CHECK(iotdata_node_content_transfer_snarf(&tx, &fetcher, ans2, ans2len, now_ms) == IOTDATA_NODE_CONTENT_OK, "we take it");
+    CHECK(tx.stat_snarfed == 1u && tx.stat_chunks == 4u, "once");
+    CHECK(iotdata_node_content_transfer_snarf(&tx, &fetcher, ans2, ans2len, now_ms) == IOTDATA_NODE_CONTENT_ERR_OFFSET, "and a second copy of the very same run is refused");
+    CHECK(tx.stat_skipped == 1u, "skipped, because it no longer lands on the high-water mark");
+    CHECK(tx.stat_snarfed == 1u, "and not counted twice");
+}
+
 int main(void) {
     printf("test_node_content_transfer\n");
     fixture_fill();
     test_a_128_byte_object_in_one_exchange();
+    test_overhearing_an_answer_meant_for_somebody_else();
+    test_what_a_snarf_refuses();
     test_what_a_responder_says_nothing_about();
     test_a_partial_holder_serves_what_it_has();
     test_a_short_final_chunk_is_padded_and_clamped();
@@ -834,6 +1005,7 @@ int main(void) {
     test_the_resume_point_counts_what_was_served();
     test_a_resume_in_the_middle_then_a_further_range();
     test_the_quiet_clock_is_paced_by_progress();
+    test_a_continuation_is_due_sooner_than_a_re_ask();
     test_one_range_asks_for_at_most_255_chunks();
     test_what_a_fetcher_refuses();
     test_a_store_that_has_given_up_mid_answer();

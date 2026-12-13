@@ -78,7 +78,7 @@
     IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_LIST, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_DELETE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_INSPECT, IOTDATA_NODE_SUBJECT_STORE, \
         IOTDATA_NODE_ACTION_CONTENT_VALIDATE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_STATUS, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_OTA_APPLY, IOTDATA_NODE_SUBJECT_STORE, \
         IOTDATA_NODE_ACTION_CONTENT_MANIFEST_SET, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_MANIFEST_LIST, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_ADVERTISE, IOTDATA_NODE_SUBJECT_STORE, \
-        IOTDATA_NODE_ACTION_CONTENT_REVOKE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FORGET,
+        IOTDATA_NODE_ACTION_CONTENT_REVOKE, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FORGET, IOTDATA_NODE_SUBJECT_STORE, IOTDATA_NODE_ACTION_CONTENT_FETCH,
 
 static const uint8_t iotdata_node_content_control_actions[] = { IOTDATA_NODE_CONTENT_CONTROL_ACTION_PAIRS };
 #define IOTDATA_NODE_CONTENT_CONTROL_ACTIONS_COUNT ((uint8_t)(sizeof(iotdata_node_content_control_actions) / (2 * sizeof(iotdata_node_content_control_actions[0]))))
@@ -88,6 +88,23 @@ static const uint8_t iotdata_node_content_control_actions[] = { IOTDATA_NODE_CON
 static iotdata_node_content_t *_iotdata_node_content_control_store = NULL;
 static const iotdata_node_ota_device_t *_iotdata_node_content_control_device = NULL;
 static char _iotdata_node_content_control_line[IOTDATA_NODE_CONTENT_CONTROL_LINE_MAX];
+
+/* THE REQUESTER, WHICH IS THE APPLICATION'S AND CANNOT BE ANYTHING ELSE. Starting a transfer needs
+ * the transfer state, the offers table and -- the part only an application has -- a way to put a
+ * frame on the air, which differs at every node: a relay sends its own uplink, a sensor piggybacks
+ * or asks while it is held awake, and a gateway does not fetch at all. So this is a callback and
+ * not a function here.
+ *
+ * NO ctx, following the content seam's other handlers and for their reason: a node is one node, and
+ * the modules behind this are singletons already. The pointer is what says whether this build
+ * fetches; NULL is a legitimate answer and the verb refuses with a reason rather than going
+ * unknown, exactly as OTA_APPLY does on a build with no firmware consumer. */
+typedef iotdata_node_content_status_t (*iotdata_node_content_fetch_fn)(uint32_t id, uint32_t now_ms);
+static iotdata_node_content_fetch_fn _iotdata_node_content_control_fetch = NULL;
+
+static inline void iotdata_node_content_control_fetch_init(const iotdata_node_content_fetch_fn fn) {
+    _iotdata_node_content_control_fetch = fn;
+}
 
 /* `device` is what this build knows about itself, and NULL is a legitimate answer: inspect then
    parses the header and declines to judge it, rather than judging it against zeroes and calling a
@@ -564,6 +581,29 @@ static inline iotdata_node_control_result_t iotdata_node_content_control(const u
      * AND IT WORKS ON AN OFFER WE MERELY HEARD, which is the point of it: §8's rule keeps a frame
      * off the air from touching our rows, and says nothing about an operator at our own console
      * touching somebody else's. The reverse of revoke, which is ours only. */
+    /* START FETCHING ONE WE HAVE BEEN OFFERED. Everything about WHICH bytes to ask for comes from
+       the manifest, so this hands the id over and the requester refuses an id nobody has described
+       -- see IOTDATA_NODE_ACTION_CONTENT_FETCH for why this is a wire verb at all. */
+    case IOTDATA_NODE_ACTION_CONTENT_FETCH: {
+        if (_iotdata_node_content_control_fetch == NULL) {
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: no requester -- this build does not fetch");
+            _REFUSE("this build does not fetch");
+        }
+        if (!_iotdata_node_content_control_id(args, arglen, &id)) {
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: no id given");
+            _REFUSE("no id given");
+        }
+        const iotdata_node_content_status_t frc = _iotdata_node_content_control_fetch(id, now_ms);
+        if (frc != IOTDATA_NODE_CONTENT_OK) {
+            /* THE REASON IS THE MODULE'S OWN WORD, not a sentence invented here: ABSENT means no
+               manifest, STATE means we already hold it whole or an insert is open, BUSY means one
+               transfer is already running. An operator reading `refused: absent` can act on it. */
+            _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: fetch %06" PRIX32 " refused -- %s", id, iotdata_node_content_status_name(frc));
+            _REFUSE(iotdata_node_content_status_name(frc));
+        }
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: fetching %06" PRIX32, id);
+        return IOTDATA_NODE_CONTROL_RESULT_DONE;
+    }
     case IOTDATA_NODE_ACTION_CONTENT_FORGET: {
         if (_iotdata_node_content_control_offers == NULL) {
             _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: no offers table -- this build tracks none");

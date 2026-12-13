@@ -78,8 +78,19 @@
    was close to 512 and two settings blocks did not fit at all, which a host test discovered by
    failing rather than by being told. A 1KB static buffer is nothing on either platform this runs
    on, and the alternative is a store that silently refuses every write. Ask
-   iotdata_node_state_fits() once at startup and the question stops being silent either way. */
-#define IOTDATA_NODE_STATE_BYTES_MAX 1024
+   iotdata_node_state_fits() once at startup and the question stops being silent either way.
+
+   RAISED AGAIN, FROM 1024, when the OFFERS TABLE became state (2026-12-12). That block is ~604
+   bytes on its own -- eight descriptions, each a packed MANIFEST value plus the two continuous-clock
+   stamps that let an age survive a sleep -- and it had to join a store already holding settings, a
+   sequence and an OTA record. It is the largest single block in the store and likely to stay so,
+   because it is the only one that is a TABLE rather than a record.
+
+   WHY IT HAD TO BE IN HERE AT ALL: a heard offer has no bytes yet, so it cannot live in a sidecar
+   beside them, and the table is plain RAM -- which a deep sleep wipes. A sensor in the field
+   therefore forgot every offer about once a minute and could never be told to fetch one. See THE
+   WHOLE TABLE, ACROSS A RESTART in iotdata_node_content_manifest.h. */
+#define IOTDATA_NODE_STATE_BYTES_MAX 2048
 #endif
 #ifndef IOTDATA_NODE_STATE_SAVE_MS
 #define IOTDATA_NODE_STATE_SAVE_MS 60000u /* how often the tick may write, when anything is dirty */

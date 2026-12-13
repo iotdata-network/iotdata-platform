@@ -501,6 +501,27 @@ typedef struct {
        things again: the fleet may have changed while this node was down, and a node that came back
        up silent about everything it holds would be worse than one that repeats itself once. */
     uint8_t told;
+    /* THE AGE OF A STORED OFFER, which is why there are two clocks here and not one.
+     *
+     * `stated_ms` above is the platform tick, and it is the right clock for everything this module
+     * does WHILE RUNNING: expiry sweeps, re-advertise floors, listings. It is the wrong clock for
+     * anything that has to survive going down, because hw_time_ms() reads esp_timer and RESTARTS AT
+     * ZERO on every wake -- so a stored tick says nothing about how old an offer is, and comparing
+     * one to a fresh tick reads as an offer stated in the far future.
+     *
+     * THIS is the same instant on the node's CONTINUOUS clock (iotdata_node_schedule_clock_ms):
+     * RTC-held, monotonic, and fed the deep-sleep span, so a difference taken across a sleep is a
+     * real number of milliseconds. It exists ONLY so a persisted row can say how old it is.
+     *
+     * A STAMP, NOT AN AGE, deliberately. An age would have to be recomputed to stay true, and the
+     * image is packed when the table CHANGES -- so a table nobody touched would be restored with
+     * the age it had when it was last written, for ever, and an offer in a quiet node would never
+     * grow old. A stamp needs no refreshing: the age is taken at the moment it is read.
+     *
+     * ZERO MEANS UNSTAMPED, and is honest: a build whose owner never feeds the clock in gets rows
+     * with no stamp, and the restore treats those as age-unknown rather than as age-zero. */
+    uint32_t stated_clock_ms;
+    uint32_t advertised_clock_ms; /* the same, for the re-origination floor */
     char name[IOTDATA_NODE_CONTENT_NAME_MAX + 1];
 } iotdata_node_content_manifest_t;
 
@@ -536,6 +557,12 @@ typedef struct {
     uint32_t stat_foreign;    /* an id claimed by the wrong station -- either way round */
     uint32_t stat_toldEnough; /* an offer the cadence has stopped saying: it reached the cap */
     uint16_t station;         /* who we are, for §4's allocation; 0 = not told, checks off */
+    /* THE CONTINUOUS CLOCK AS LAST SHOWN TO THIS TABLE, so the row-stamping sites do not each need
+       a second argument threaded down to them -- see iotdata_node_content_manifests_clock(). An
+       owner that never calls it leaves this at zero and every row goes unstamped, which the
+       restore reads as age-unknown. */
+    uint32_t clock_ms;
+    bool clock_known;
     /* Both mean the node is misdimensioned or is being told nonsense, rather than that something
        went wrong, so they are counted and visible instead of logged once and lost. */
     uint32_t stat_full, stat_refused;
@@ -595,6 +622,24 @@ static inline void iotdata_node_content_manifests_init(iotdata_node_content_mani
  * the row's own MIN/MAX and nothing there knows IOTDATA_NODE_CONTENT_MANIFESTS_MAX: a value of 12
  * on an eight-row build is a legal row and an impossible policy. Clamping at the seam means the
  * rest of this file can treat the policy as true. */
+/* FEED THE CONTINUOUS CLOCK IN. Called by the owner beside its tick, which is the only place that
+ * has a node to read it from -- this module deliberately knows nothing about iotdata_node_t.
+ *
+ * A SEPARATE CALL AND NOT A TICK ARGUMENT, because the tick is not the only entry point that
+ * stamps a row: a manifest arriving off the air stamps one, and so does an origination, and both
+ * can happen between two ticks. Holding the value on the table means every one of those sites gets
+ * the right clock without a second parameter threaded through the module's whole surface.
+ *
+ * AN OWNER THAT NEVER CALLS THIS still works exactly as before: rows go unstamped, nothing is
+ * mis-dated, and a restore simply cannot say how old they are. That is the honest degradation --
+ * a host unit test and a build with no schedule both land there. */
+static inline void iotdata_node_content_manifests_clock(iotdata_node_content_manifests_t *const t, const uint32_t clock_ms) {
+    if (t != NULL) {
+        t->clock_ms = clock_ms;
+        t->clock_known = true;
+    }
+}
+
 static inline void iotdata_node_content_manifests_policy_set(iotdata_node_content_manifests_t *const t, const iotdata_node_content_offers_policy_t *const p) {
     if (t == NULL || p == NULL)
         return;
@@ -1296,8 +1341,13 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
        re-origination is measured, so letting an incoming manifest carry it would let an advertiser
        reset our rate limit by talking to us. */
     const uint32_t was_advertised_ms = row->advertised_ms;
+    const uint32_t was_advertised_clock_ms = row->advertised_clock_ms; /* its twin: see the row's note */
     *row = *in;
     row->stated_ms = now_ms;
+    /* AND THE SAME INSTANT ON THE CLOCK THAT SURVIVES A SLEEP -- see the row's own note. Taken from
+       the table rather than passed in, because `*in` is a decoded wire value and has no business
+       carrying one of our clocks. */
+    row->stated_clock_ms = t->clock_known ? t->clock_ms : 0u;
     /* THE CLAMPED EXPIRY, NOT THE ONE THAT ARRIVED. The cap above computes it; this is where it
        takes effect, and writing *in wholesale without it would honour the advertiser's figure
        after all. */
@@ -1306,6 +1356,7 @@ static inline iotdata_node_content_status_t _iotdata_node_content_manifest_apply
        the carry-over has to come through `in` when there is no row left to read it from -- and an
        incoming manifest carries 0 here, which is why the row's value wins whenever it has one. */
     row->advertised_ms = (was_advertised_ms != 0u) ? was_advertised_ms : in->advertised_ms;
+    row->advertised_clock_ms = (was_advertised_clock_ms != 0u) ? was_advertised_clock_ms : in->advertised_clock_ms;
     row->name[IOTDATA_NODE_CONTENT_NAME_MAX] = '\0';
     if (was_id == 0u) {
         if (in->local)
@@ -1346,6 +1397,216 @@ static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_cont
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// THE WHOLE TABLE, ACROSS A RESTART -- AS NODE STATE AND NOT AS A SIDECAR
+//
+// THE SIDECAR BELOW KEEPS AN AUTHORED OFFER BESIDE ITS BYTES, and that is the right home for one:
+// an advertiser's description belongs with the file it describes, and restoring it re-derives the
+// size and hash from the bytes that are actually there. But it cannot keep a HEARD offer, for a
+// structural reason rather than a policy one: a heard offer usually has NO BYTES YET -- hearing is
+// what comes before fetching -- so there is nothing for a sidecar to sit beside.
+//
+// AND A HEARD OFFER IS THE ONE A SLEEPY NODE CANNOT AFFORD TO LOSE. The table is plain RAM, a deep
+// sleep reboots the chip, and so a sensor in the field forgot every offer it had been told about
+// roughly once a minute. It could therefore never be TOLD TO FETCH one: by the time an operator's
+// command arrived the description it named was gone. The requester was unusable on exactly the
+// device class it was built for -- and the bench never showed it, because the bench builds with
+// NO_SLEEP_DEEP=1.
+//
+// SO THE TABLE IS NODE STATE (iotdata_node_state.h): native bytes, written and read by the firmware
+// only, keyed by a tag, defaulted on a layout change. Not CONFIG -- nobody sets it; not STATUS --
+// nobody asks for it. Exactly what that header was written to hold.
+//
+// WHAT IS STORED, AND WHAT DELIBERATELY IS NOT:
+//
+//   THE DESCRIPTION, as the MANIFEST TLV value the packer already builds. One encoder for the air,
+//   the sidecar and this, which is the rule the sidecar states and the reason it has no version
+//   byte of its own: a stored description and an advertised one cannot drift if neither has its
+//   own format.
+//
+//   `local` AND `told`, which are ours and are not on the wire. `local` has to survive because
+//   only a local row may be advertised -- restoring an authored offer as a heard one would silence
+//   an advertiser permanently.
+//
+//   THE TWO CONTINUOUS-CLOCK STAMPS, so an age survives. See the row's own note for why these are
+//   stamps rather than ages, and why they are not the platform tick.
+//
+//   NOT THE TICK STAMPS. A stored `stated_ms` is worse than nothing: it reads as an instant in the
+//   next boot's clock, which is a different clock. Leaving them out means a restore cannot
+//   accidentally trust one -- the field is structurally absent rather than present and ignored.
+//
+//   NOT THE SIZE OR THE HASH AS AUTHORITY. They ride along inside the packed value because that is
+//   what the packer emits, and a restored LOCAL row still has its bytes re-checked by the sidecar
+//   path, which is the one that owns that question.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* ONE PACKED DESCRIPTION. The sidecar's own buffer is D_FILESTORE_META_MAX (96) and carries the
+   same bytes; this is stated independently because node state has nothing to do with a filestore
+   and a build with no filestore at all still persists its table. The assert below is what keeps
+   the two honest. */
+#define IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_ROW_MAX 64u
+
+typedef struct {
+    uint8_t count;                                                                      /* rows in use, <= MANIFESTS_MAX */
+    uint8_t len[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                    /* packed bytes per row; 0 = empty */
+    uint8_t flags[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                  /* bit 0: authored here */
+    uint8_t told[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                   /* how often it has been said */
+    uint32_t stated_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                       /* continuous clock, not the tick */
+    uint32_t advertised_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                   /* the same, for the floor */
+    uint8_t row[IOTDATA_NODE_CONTENT_MANIFESTS_MAX][IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_ROW_MAX]; /* the MANIFEST value */
+} iotdata_node_content_manifests_state_t;
+
+#define IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_LOCAL 0x01u
+
+/* THE TAG AND THE VERSION. A tag is four characters so a dump is readable; the version is bumped
+   whenever this struct's LAYOUT moves, because the state loader defaults a block whose stored size
+   no longer matches rather than half-trusting it. */
+#define IOTDATA_NODE_CONTENT_MANIFESTS_STATE_TAG     0x4F464652u /* "OFFR" */
+#define IOTDATA_NODE_CONTENT_MANIFESTS_STATE_VERSION 1u
+
+/* PACK THE LIVE TABLE INTO THE IMAGE. Called whenever the table changed, which is cheap and in RAM;
+ * the write itself is the state store's business and happens on its own cadence.
+ *
+ * AN EMPTY ROW PACKS AS len 0 AND NOT AS A GAP TO BE CLOSED, so a row's slot is stable across a
+ * save: the table's own ordering carries meaning to nothing, but keeping slots still makes a
+ * restore diffable against what was stored, which is worth more than eight bytes. */
+static inline size_t iotdata_node_content_manifests_persist_pack(const iotdata_node_content_manifests_t *const t, iotdata_node_content_manifests_state_t *const out) {
+    if (t == NULL || out == NULL)
+        return 0u;
+    *out = (iotdata_node_content_manifests_state_t){ 0 };
+    size_t packed = 0u;
+    for (size_t i = 0; i < (size_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        const iotdata_node_content_manifest_t *const m = &t->m[i];
+        if (m->id == 0u)
+            continue;
+        /* THE STATED EXPIRY AND THE ROW'S OWN GENERATION, which is the sidecar's choice and is
+           right for the same reason: a restore must get back what was PROMISED, not what happens
+           to be left of it, and a generation that restarted would re-use a number relays still
+           remember -- the precise failure the generation exists to prevent. */
+        const size_t n = _iotdata_node_content_manifest_wire(m, m->generation, m->expiry_m, out->row[i], sizeof(out->row[i]));
+        if (n == 0u)
+            continue; /* would not fit or would not pack: a row we cannot store is left out, not half-stored */
+        out->len[i] = (uint8_t)n;
+        out->flags[i] = m->local ? (uint8_t)IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_LOCAL : 0u;
+        out->told[i] = m->told;
+        out->stated_clock_ms[i] = m->stated_clock_ms;
+        out->advertised_clock_ms[i] = m->advertised_clock_ms;
+        packed++;
+    }
+    out->count = (uint8_t)packed;
+    return packed;
+}
+
+/* AND BACK, INTO A TABLE THAT MAY ALREADY HOLD ROWS. Returns how many were taken.
+ *
+ * `clock_ms` IS THIS BOOT'S CONTINUOUS CLOCK and `now_ms` the platform tick. Both are needed and
+ * they answer different questions: the clock says how old a stored row is, the tick is what the
+ * row's live timing fields have to be expressed in from here on.
+ *
+ * THE THREE CASES, and the middle one is the whole reason the clock is stored:
+ *
+ *   A STAMP WE CAN USE (0 < stamp <= clock_ms): the row's age is clock_ms - stamp, and after a DEEP
+ *   SLEEP that is exact -- the clock is RTC-held and was fed the sleep. The row is re-anchored to
+ *   `now_ms - age`, so its expiry carries on from where it really was.
+ *
+ *   A STAMP IN THE FUTURE (stamp > clock_ms): this clock restarted under us, which is what pulling
+ *   the power does to RTC memory. The age cannot be known, so the row is re-anchored to NOW and
+ *   lives out its stated expiry again. Conservative in the one direction that cannot lose data: an
+ *   offer kept slightly too long can still be fetched or swept, where one expired too early is
+ *   simply gone.
+ *
+ *   NO STAMP AT ALL (0): the owner never fed a clock in. Same treatment, same reason.
+ *
+ * AGE IS CLAMPED TO THE STATED EXPIRY rather than allowed to exceed it, so a row restored past its
+ * promise expires on the next sweep instead of arriving with a negative life and reading as fresh
+ * through unsigned arithmetic. */
+static inline int iotdata_node_content_manifests_persist_restore(iotdata_node_content_manifests_t *const t, const iotdata_node_content_manifests_state_t *const in, const uint32_t clock_ms,
+                                                                const uint32_t now_ms) {
+    if (t == NULL || in == NULL)
+        return 0;
+    int taken = 0;
+    for (size_t i = 0; i < (size_t)IOTDATA_NODE_CONTENT_MANIFESTS_MAX; i++) {
+        if (in->len[i] == 0u || in->len[i] > sizeof(in->row[i]))
+            continue;
+        iotdata_content_manifest_t w = { 0 };
+        if (!iotdata_content_manifest_decode(in->row[i], (size_t)in->len[i], &w))
+            continue; /* a row we cannot read is dropped, not guessed at */
+        if (w.id == 0u)
+            continue;
+        /* THE LIVE ROW WINS, ALWAYS. slot(t, id) FINDS a row and does not make one -- so a non-NULL
+           answer here means this boot has already heard this id, and a stored description must not
+           overwrite something fresher off the air. Boot order is not guaranteed either way, so the
+           rule has to hold whichever happens first. */
+        if (_iotdata_node_content_manifest_slot(t, w.id) != NULL)
+            continue;
+        /* AND slot(t, 0) IS HOW A FREE ONE IS TAKEN, which is this module's own idiom for it (see
+           the full-table path in on_wire). NOTHING IS EVICTED to make room for a stored row: a live
+           offer outranks a remembered one, and a restore that displaced one would make a reboot a
+           way to lose what the node can currently hear. */
+        iotdata_node_content_manifest_t *const row = _iotdata_node_content_manifest_slot(t, 0u);
+        if (row == NULL) {
+            t->stat_full++;
+            continue;
+        }
+        const uint32_t stamp = in->stated_clock_ms[i];
+        const bool usable = (stamp != 0u) && (stamp <= clock_ms);
+        uint32_t age_ms = usable ? (clock_ms - stamp) : 0u;
+        const uint32_t life_ms = (w.expiry_m == IOTDATA_CONTENT_EXPIRY_INDEFINITE) ? 0u : ((uint32_t)w.expiry_m * 60u * 1000u);
+        if (life_ms != 0u && age_ms > life_ms)
+            age_ms = life_ms;
+        *row = (iotdata_node_content_manifest_t){
+            .id = w.id,
+            .size = w.size,
+            .hash = w.hash,
+            .sig_id = w.sig_id,
+            .expiry_m = w.expiry_m,
+            .generation = w.generation,
+            .encoding = w.encoding,
+            .stated_ms = now_ms - age_ms,
+            .stated_clock_ms = usable ? stamp : clock_ms,
+            .advertised_ms = 0u, /* unknown in this boot's tick: the floor starts again, which only ever delays an origination */
+            .advertised_clock_ms = in->advertised_clock_ms[i],
+            .local = (in->flags[i] & IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_LOCAL) != 0u,
+            .told = in->told[i],
+        };
+        _iotdata_node_content_manifest_name(row->name, w.name);
+        taken++;
+    }
+    return taken;
+}
+
+_Static_assert((unsigned)IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_ROW_MAX >= (unsigned)D_FILESTORE_META_MAX / 2u, "a persisted description is far smaller than the sidecar's buffer -- check the packer did not grow");
+/* PACK, AND SAY WHETHER ANYTHING MOVED. The one call an owner needs on its tick: it keeps the
+ * registered image current and returns true exactly when the stored bytes would differ.
+ *
+ * WHY CHANGE DETECTION AND NOT JUST touch(): the state store writes at most every
+ * IOTDATA_NODE_STATE_SAVE_MS when anything is dirty, so an owner that touched on every tick would
+ * rewrite flash every minute for the life of the node, for a table that changes a few times a week.
+ * A node is expected to run for years on one battery and one flash part; that is not a cost worth
+ * paying for an offer nobody restated.
+ *
+ * A CRC AND NOT A memcmp AGAINST A SECOND COPY, because the second copy would be another ~600 bytes
+ * of RAM on the smallest device here to answer a yes/no question. The mark is the caller's to hold
+ * and starts at zero, which no real packing collides with usefully -- a first call therefore always
+ * reports a change, which is correct: nothing has been written yet. */
+static inline bool iotdata_node_content_manifests_persist_sync(const iotdata_node_content_manifests_t *const t, iotdata_node_content_manifests_state_t *const image, uint64_t *const mark) {
+    if (t == NULL || image == NULL || mark == NULL)
+        return false;
+    (void)iotdata_node_content_manifests_persist_pack(t, image);
+    const uint64_t now = _iotdata_crc64((const uint8_t *)image, sizeof(*image), _IOTDATA_CRC64_INIT);
+    if (now == *mark)
+        return false;
+    *mark = now;
+    return true;
+}
+
+/* WHETHER IT FITS THE STATE STORE IS NOT ASSERTED HERE, deliberately. This module knows nothing
+   about iotdata_node_state.h -- the OWNER registers the block -- and an assert guarded on a macro
+   that may not be visible is worse than none: it would compile away silently on exactly the builds
+   that needed it. iotdata_node_state_insert() returns false when a block will not fit, and every
+   caller in this tree already checks that, which is a refusal at startup on the real figure
+   instead of a guess at compile time. */
 
 /* THE SIDECAR. A description beside the bytes, so it outlives a restart -- and it IS a MANIFEST
    TLV value, which means one encoder serves the air and the store both, and §3's forward
@@ -1493,6 +1754,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_manifest_author
         /* AND SO DOES WHEN WE LAST SAID IT, or re-describing an offer would reset the floor and a
            loop that re-authors could originate as fast as it liked. */
         .advertised_ms = (was != NULL) ? was->advertised_ms : 0u,
+        .advertised_clock_ms = (was != NULL) ? was->advertised_clock_ms : 0u,
         .encoding = encoding,
         .local = true,
     };
@@ -1634,9 +1896,13 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
        buffer would make the next one look like a refresh of something nobody ever heard. */
     row->generation = next;
     row->stated_ms = now_ms;      /* we are re-stating the offer, so the offset runs from now */
+    row->stated_clock_ms = t->clock_known ? t->clock_ms : 0u; /* and on the clock that outlives a sleep */
     row->advertised_ms = now_ms;  /* and the floor runs from here, not from when it was described */
     if (row->advertised_ms == 0u) /* a clock of exactly 0 would read as "never originated" */
         row->advertised_ms = 1u;
+    row->advertised_clock_ms = t->clock_known ? t->clock_ms : 0u;
+    if (t->clock_known && row->advertised_clock_ms == 0u)
+        row->advertised_clock_ms = 1u; /* the same sentinel, for the same reason, on the other clock */
     t->stat_advertised++;
     /* COUNTED HERE AND NOT IN due(), because this is the origination: an operator advertise goes
        through this same function and must count too, or `content-advertise` would reset the count

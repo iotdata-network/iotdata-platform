@@ -251,6 +251,169 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
+// THE VOCABULARY, ONCE, FOR EVERY DOOR THAT HAS TO SPEAK IT
+//
+// WHY THE PARSE LIVES HERE AND NOT AT A CONSOLE. It was at one, in iotdata_node_console_diagnostics.h,
+// and that was right while exactly one kind of node could be told to drop anything. Then the
+// GATEWAY needed to, because it is the holder in every transfer the bench runs -- and "a holder
+// that stops mid-answer" is unreachable without it -- and the gateway's console is stdin, which
+// under a service manager nobody is typing at. Its door is MQTT.
+//
+// TWO DOORS IS THE MOMENT A VOCABULARY HAS TO MOVE DOWN. The alternative was a second parser on the
+// gateway's control channel, and a second parser is not a copy of a parser: it is a copy that
+// drifts, so `nth` means one thing at a relay's console and another over MQTT, and the suite that
+// tells them apart is the one nobody writes. One function, two callers, and the words cannot
+// disagree because there is only one place that knows them.
+//
+// IT ALSO UNPICKS AN ACCIDENT. The verb used to be guarded on IOTDATA_NODE_DIAGNOSTICS, so a build
+// with the RECORDER compiled out had the drop module, the hooks, and no way to arm anything. The
+// module never needed the recorder for anything; it was living in its file.
+//
+// AN EMITTER RATHER THAN A RETURN, for the reason the recorder's own console surface takes one: the
+// answer is several lines on a good day, the caller owns the medium (a console line, an MQTT
+// response, a test's buffer), and a module that formatted for one of them would be wrong for the
+// others. The signature is deliberately identical to iotdata_node_diagnostics_emit_fn so that the
+// console passes its own `say` straight through with no adapter.
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+/* THE USAGE STRING, EXPORTED, because both doors show it and a help text that is copied is a help
+   text that lies about one of them. */
+#define IOTDATA_NODE_DROP_HELP "[<rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [first|nth|every <n>] | clear]"
+
+typedef void (*iotdata_node_drop_say_fn)(const char *line);
+
+/* ARM, SHOW OR FORGET, from words. `argv` is the words AFTER the verb -- the console hands over
+ * `argv + 2` of `diag drop ...`, the gateway hands over what it split out of a JSON string -- so
+ * this function never has to know what it is called or by whom.
+ *
+ * NO WORDS AT ALL SHOWS WHAT IS ARMED AND WHAT IT HAS DONE. The counts are the point: a rule that
+ * never matched looks exactly like a system that recovered, so a suite has to be able to read
+ * `dropped` and not merely trust that the rule was there. */
+static inline void iotdata_node_drop_command(const int argc, char **const argv, const iotdata_node_drop_say_fn say) {
+    if (say == NULL)
+        return;
+    char line[192];
+    if (argc <= 0 || argv == NULL) {
+        unsigned shown = 0;
+        for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_DROP_RULES_MAX; i++) {
+            const char *const str = iotdata_node_drop_str(line, sizeof(line), i);
+            if (str[0] != '\0') {
+                say(str);
+                shown++;
+            }
+        }
+        if (shown == 0u)
+            say("diag drop: nothing armed -- " IOTDATA_NODE_DROP_HELP);
+        return;
+    }
+    if (!strcmp(argv[0], "clear")) {
+        iotdata_node_drop_clear();
+        say("diag drop: cleared -- nothing is being dropped");
+        return;
+    }
+    uint8_t dir = 0u;
+    if (!strcmp(argv[0], "rx"))
+        dir = IOTDATA_NODE_DROP_RX;
+    else if (!strcmp(argv[0], "tx"))
+        dir = IOTDATA_NODE_DROP_TX;
+    else if (!strcmp(argv[0], "txrx") || !strcmp(argv[0], "rxtx"))
+        dir = IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX;
+    else {
+        say("diag drop: first word is rx, tx or txrx");
+        return;
+    }
+    /* THE KIND IS REQUIRED AND `any` MUST BE TYPED, rather than defaulting when it is left out. A
+       rule that drops every content value in both directions is the most destructive thing this
+       verb can arm, and it should not be what a half-finished command does. */
+    uint8_t kind = (uint8_t)IOTDATA_NODE_DROP_KIND_ANY;
+    if (argc < 2) {
+        say("diag drop: say which -- manifest, ranges, chunks, inventory or any");
+        return;
+    }
+    if (!strcmp(argv[1], "manifest"))
+        kind = IOTDATA_CONTENT_MANIFEST;
+    else if (!strcmp(argv[1], "ranges"))
+        kind = IOTDATA_CONTENT_RANGES;
+    else if (!strcmp(argv[1], "chunks"))
+        kind = IOTDATA_CONTENT_CHUNKS;
+    else if (!strcmp(argv[1], "inventory"))
+        kind = IOTDATA_CONTENT_INVENTORY;
+    else if (strcmp(argv[1], "any") != 0) {
+        say("diag drop: say which -- manifest, ranges, chunks, inventory or any");
+        return;
+    }
+    /* THE REST IS ORDER-FREE, because three optional arguments in a fixed order is a thing nobody
+       remembers: a bare hex word is the content id, `chunk <n>` names a chunk the value must cover,
+       and a selector word takes the count after it. */
+    uint32_t id = 0u;
+    int32_t chunk = IOTDATA_NODE_DROP_CHUNK_ANY;
+    uint8_t sel = (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST;
+    unsigned long n = 1u;
+    for (int i = 2; i < argc; i++) {
+        const bool is_chunk = (strcmp(argv[i], "chunk") == 0);
+        const bool is_first = (strcmp(argv[i], "first") == 0);
+        const bool is_nth = (strcmp(argv[i], "nth") == 0);
+        const bool is_every = (strcmp(argv[i], "every") == 0);
+        /* A WORD THAT TAKES A NUMBER AND HAS NONE IS REFUSED, not ignored (2026-12-12). It used to
+         * fall through to the id branch below, and that is how a truncated command came to arm a
+         * rule nobody asked for: `every` with its count cut off was read as a content id, because
+         * `strtoul("every", NULL, 16)` is 0xE -- every character of the word is a hex digit. The
+         * rule armed, said ARMED, and was aimed at object 0x00000E with the default selector. */
+        if ((is_chunk || is_first || is_nth || is_every) && i + 1 >= argc) {
+            (void)snprintf(line, sizeof(line), "diag drop: `%s` needs a number after it -- nothing armed", argv[i]);
+            say(line);
+            return;
+        }
+        if (is_chunk) {
+            char *end = NULL;
+            chunk = (int32_t)strtol(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0') {
+                (void)snprintf(line, sizeof(line), "diag drop: `chunk %s` is not a number -- nothing armed", argv[i]);
+                say(line);
+                return;
+            }
+        } else if (is_first || is_nth || is_every) {
+            sel = is_nth ? (uint8_t)IOTDATA_NODE_DROP_SEL_NTH : (is_every ? (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY : (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST);
+            char *end = NULL;
+            n = strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0') {
+                (void)snprintf(line, sizeof(line), "diag drop: `%s` is not a count -- nothing armed", argv[i]);
+                say(line);
+                return;
+            }
+        } else {
+            /* A BARE WORD IS THE ID, AND IT IS HEX like every id a console prints -- but it has to
+             * be WHOLLY hex, and that check is the whole lesson of the bug above: a misread word
+             * must be a refusal and never a silently different rule. `strtoul` stops at the first
+             * character it cannot use and reports success for what it got, so without the `end`
+             * test every typo in this grammar becomes a plausible content id. */
+            char *end = NULL;
+            const unsigned long v = strtoul(argv[i], &end, 16);
+            if (end == argv[i] || *end != '\0' || v > (unsigned long)IOTDATA_CONTENT_ID_MAX) {
+                (void)snprintf(line, sizeof(line), "diag drop: `%s` is not a word here, nor a content id -- nothing armed", argv[i]);
+                say(line);
+                return;
+            }
+            id = (uint32_t)v;
+        }
+    }
+    if (n == 0u || n > 0xFFFFu) {
+        say("diag drop: the count is 1..65535 -- a count of zero is a rule that cannot fire");
+        return;
+    }
+    const int at = iotdata_node_drop_add(dir, kind, id, chunk, sel, (uint16_t)n);
+    if (at < 0) {
+        (void)snprintf(line, sizeof(line), "diag drop: REFUSED -- the table holds %u and they are all armed (diag drop clear)", (unsigned)IOTDATA_NODE_DROP_RULES_MAX);
+        say(line);
+        return;
+    }
+    say(iotdata_node_drop_str(line, sizeof(line), (unsigned)at));
+    /* SAID OUT LOUD, because this is the one verb that makes a healthy node look broken. Somebody
+       debugging a transfer that will not finish needs the reason to be in the scrollback. */
+    say("diag drop: ARMED -- this node will now discard content it did receive. Not persisted: a reboot or `diag drop clear` ends it");
+}
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 #endif /* IOTDATA_NODE_DROP_H */

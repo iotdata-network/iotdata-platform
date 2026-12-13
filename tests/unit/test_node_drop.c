@@ -264,6 +264,221 @@ static void test_what_is_not_a_content_value_is_left_alone(void) {
     CHECK(_iotdata_node_drop_rules[0].seen == 0u, "and the rule saw none of them, so its counts stay about traffic it understood");
 }
 
+/* --- THE WORDS -----------------------------------------------------------------------------------
+ *
+ * WHY THE PARSE IS TESTED HERE AND IN DEPTH. It moved out of the recorder's console file on
+ * 2026-12-12, when the gateway needed the same verb through MQTT -- and the thing a second door
+ * threatens is not the module's arithmetic, which the sections above pin, but the GRAMMAR: that
+ * `nth 2` means the same rule whichever door it was typed at. One function is what makes that true,
+ * so this is the suite that holds the one function to its word.
+ *
+ * AND IT IS ASSERTED THROUGH BEHAVIOUR, not only through the line the command prints. A parse that
+ * reports "rx chunks nth 2" and arms `first 2` would pass any amount of string matching; so each
+ * case below also DRIVES the rule it just armed and checks which value is thrown away. That is the
+ * only assertion that cannot be satisfied by a convincing message. */
+
+static char g_said[16][192];
+static int g_lines = 0;
+static void say(const char *const line) {
+    if (g_lines < 16)
+        (void)snprintf(g_said[g_lines++], sizeof(g_said[0]), "%s", line);
+}
+static bool said(const char *const want) {
+    for (int i = 0; i < g_lines; i++)
+        if (strstr(g_said[i], want) != NULL)
+            return true;
+    return false;
+}
+
+/* `diag drop <words>` AS A CONSOLE WOULD HAND THEM OVER: the words AFTER the verb, which is the
+   module's contract and what keeps it ignorant of who called it. strtok writes into its argument,
+   so the copy is this function's and not the caller's string literal. */
+static void command(const char *const words) {
+    static char line[160]; /* NOT `buf`: that is the suite's fixture buffer, and -Wshadow is on */
+    char *argv[12];
+    int argc = 0;
+    g_lines = 0;
+    (void)snprintf(line, sizeof(line), "%s", words);
+    for (char *w = strtok(line, " "); w != NULL && argc < 12; w = strtok(NULL, " "))
+        argv[argc++] = w;
+    iotdata_node_drop_command(argc, argv, say);
+}
+
+static void test_the_words_arm_the_rule_they_describe(void) {
+    printf("\nthe words arm the rule they describe, and the rule then behaves that way\n");
+    iotdata_node_drop_clear();
+    command("rx chunks nth 2");
+    CHECK(said("ARMED"), "it says it is armed, which is the line a suite asserts on before trusting a run");
+    CHECK(said("rx"), "and the direction it took");
+    CHECK(said("chunks nth 2"), "and the rule it understood, in the words that were typed");
+    /* AND NOW DRIVE IT: `nth 2` must spare the first and take the second. ONE fixture, offered
+       twice, because the selector counts MATCHES and not distinct values -- and because chunks_of()
+       rewrites the shared buffer, so two lengths from two calls cannot both describe what is in
+       it (which the first draft of this section did, and would have asserted against the wrong
+       bytes while still passing). */
+    const size_t n = chunks_of(ID_A, 0u, 1u);
+    CHECK(n > 0u, "a chunks fixture");
+    CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, n), "the first answer is spared");
+    CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, n), "and the second is taken -- which `first 2` would not do, so the selector really landed");
+}
+
+static void test_a_direction_a_kind_an_id_a_chunk_and_a_count_all_survive_the_parse(void) {
+    printf("\nevery field a rule has can be reached from the words\n");
+    iotdata_node_drop_clear();
+    /* THE FULL SENTENCE, with the optional words in an order nobody would guess -- which is the
+       point of their being order-free: a chunk aim after a selector must parse as well as before. */
+    command("txrx ranges 001011 every 3 chunk 7");
+    CHECK(said("ARMED"), "armed");
+    CHECK(said("rxtx"), "both directions, which `txrx` and `rxtx` both say");
+    CHECK(said("001011"), "the id, in the hex a console prints");
+    CHECK(said("chunk 7"), "the chunk it is aimed at");
+    CHECK(said("ranges every 3"), "the kind and the selector with its count");
+    CHECK(_iotdata_node_drop_rules[0].id == ID_B, "and the id was read as HEX and not as decimal -- the one field where the base is not obvious");
+    CHECK(_iotdata_node_drop_rules[0].chunk == 7, "the chunk as DECIMAL, which is how a chunk index is written everywhere else");
+    CHECK(_iotdata_node_drop_rules[0].dir == (IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX), "and both direction bits are set");
+}
+
+static void test_words_that_cannot_be_obeyed_arm_nothing(void) {
+    printf("\nwords that cannot be obeyed arm nothing, and say which word was the problem\n");
+    /* THE FAILURE THIS GUARDS IS SILENT ARMING: a command the operator believes took effect, on a
+       node that is dropping nothing, makes every recovery assertion downstream pass for the wrong
+       reason. So each refusal is checked for BOTH halves -- it complains, and the table is empty. */
+    iotdata_node_drop_clear();
+    command("sideways chunks nth 1");
+    CHECK(said("first word is rx, tx or txrx"), "a direction that is not one");
+    CHECK(!iotdata_node_drop_armed(), "and nothing was armed");
+
+    iotdata_node_drop_clear();
+    command("rx");
+    CHECK(said("say which"), "a direction and no kind: the kind is required and `any` has to be typed");
+    CHECK(!iotdata_node_drop_armed(), "and nothing was armed -- a half-finished command must not arm the widest rule there is");
+
+    iotdata_node_drop_clear();
+    command("rx sausages nth 1");
+    CHECK(said("say which"), "a kind that is not one");
+    CHECK(!iotdata_node_drop_armed(), "and nothing was armed");
+
+    iotdata_node_drop_clear();
+    command("rx chunks nth 0");
+    CHECK(said("count is 1..65535"), "a count of zero, which no selector can read");
+    CHECK(!iotdata_node_drop_armed(), "and nothing was armed, rather than a rule that waits for ever");
+}
+
+/* THE BUG THE BENCH FOUND ON THIS ITEM'S FIRST RUN (2026-12-12), kept here because it is the most
+ * instructive failure this module has had.
+ *
+ * `IOTDATA_NODE_CONSOLE_ARGC_MAX` was EIGHT and the longest legal rule is NINE words, so the
+ * console dropped the final `3` of `... every 3`. The orphaned `every` then fell through to the id
+ * branch -- and `strtoul("every", NULL, 16)` is 0xE, because every character of the word is a hex
+ * digit. So the node armed a rule aimed at object 0x00000E with the default selector, printed
+ * ARMED, and looked entirely healthy. Three things had to be true at once for that, and only one of
+ * them was the console's fault.
+ *
+ * SO THE PARSE IS NOW STRICT IN BOTH DIRECTIONS: a word that takes a number and has none is a
+ * refusal, and a bare word is an id only if it is WHOLLY a hex number in range. That is the general
+ * rule and not a patch for one word: without the `end` check every typo in this grammar is a
+ * plausible content id, because strtoul stops at the first character it cannot use and reports
+ * success for the part it got. `first`, `chunk` and `nth` would have become 0xF, 0xC and 0 -- a
+ * rule that is wrong in a different way each time, and never loudly. */
+static void test_a_word_that_cannot_be_read_is_never_guessed_at(void) {
+    printf("\na word this grammar cannot read is refused, never turned into a plausible id\n");
+
+    /* THE EXACT SHAPE THE BENCH SAW: a selector whose count was cut off the end of the line. */
+    iotdata_node_drop_clear();
+    command("txrx ranges ABCDEF chunk 7 every");
+    CHECK(said("needs a number after it"), "a selector with its count cut off says so");
+    CHECK(!iotdata_node_drop_armed(), "and arms NOTHING -- the old behaviour armed a rule aimed at 0x00000E and called it ARMED");
+
+    /* AND EVERY OTHER WORD THAT TAKES ONE, because the fall-through was common to all of them. */
+    iotdata_node_drop_clear();
+    command("rx chunks chunk");
+    CHECK(said("needs a number after it") && !iotdata_node_drop_armed(), "`chunk` with nothing after it");
+    iotdata_node_drop_clear();
+    command("rx chunks nth");
+    CHECK(said("needs a number after it") && !iotdata_node_drop_armed(), "`nth` with nothing after it");
+    iotdata_node_drop_clear();
+    command("rx chunks first");
+    CHECK(said("needs a number after it") && !iotdata_node_drop_armed(), "`first` with nothing after it");
+
+    /* A BARE WORD THAT IS NOT WHOLLY HEX IS NOT AN ID. `sideways` begins with no hex digit at all,
+       `beef9zz` begins with four and then stops -- which is the dangerous one, because strtoul
+       succeeds on it. */
+    iotdata_node_drop_clear();
+    command("rx chunks sideways");
+    CHECK(said("is not a word here, nor a content id") && !iotdata_node_drop_armed(), "a word that is no part of this grammar");
+    iotdata_node_drop_clear();
+    command("rx chunks beef9zz");
+    CHECK(said("is not a word here, nor a content id"), "a word that STARTS as hex and then stops -- the case strtoul reports as a success");
+    CHECK(!iotdata_node_drop_armed(), "and it arms nothing rather than object 0xBEEF9");
+
+    /* AND AN ID TOO BIG TO BE ONE. §4 makes a content id 24 bits, so a 32-bit word is not a
+       narrower id -- it is a different number, and truncating it silently would aim the rule
+       somewhere nobody typed. */
+    iotdata_node_drop_clear();
+    command("rx chunks 1ABCDEF");
+    CHECK(said("is not a word here, nor a content id") && !iotdata_node_drop_armed(), "a number past the 24 bits §4 gives an id");
+
+    /* A COUNT THAT IS NOT A NUMBER, for the same reason in the other field. */
+    iotdata_node_drop_clear();
+    command("rx chunks nth two");
+    CHECK(said("is not a count") && !iotdata_node_drop_armed(), "a count that is a word");
+    iotdata_node_drop_clear();
+    command("rx chunks chunk seven");
+    CHECK(said("is not a number") && !iotdata_node_drop_armed(), "a chunk that is a word");
+
+    /* AND THE WHOLE RULE STILL WORKS, which is the half a strictness change can quietly break:
+       nine words, every optional field, in an order nobody would guess. */
+    iotdata_node_drop_clear();
+    command("txrx ranges ABCDEF chunk 7 every 3");
+    CHECK(said("ARMED"), "and the complete rule the bench could not type still arms");
+    CHECK(_iotdata_node_drop_rules[0].id == 0xABCDEFu, "with the id it was given");
+    CHECK(_iotdata_node_drop_rules[0].sel == IOTDATA_NODE_DROP_SEL_EVERY && _iotdata_node_drop_rules[0].n == 3u, "and the selector it was given");
+}
+
+static void test_the_table_fills_and_refuses_out_loud(void) {
+    printf("\nthe table fills and refuses out loud, naming the way out\n");
+    iotdata_node_drop_clear();
+    for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_DROP_RULES_MAX; i++) {
+        command("rx chunks first 1");
+        CHECK(said("ARMED"), "a rule the table had room for");
+    }
+    command("rx chunks first 1");
+    CHECK(said("REFUSED"), "and the one past the end is refused");
+    CHECK(said("diag drop clear"), "and the message names the way out, because an operator reading it is stuck otherwise");
+}
+
+static void test_no_words_is_the_question_a_suite_asks(void) {
+    printf("\nno words is the QUESTION -- what is armed, and what has it actually dropped\n");
+    iotdata_node_drop_clear();
+    command("");
+    CHECK(said("nothing armed"), "an empty table says so, and shows the usage rather than nothing at all");
+    CHECK(said("rx|tx|txrx"), "the usage comes from the module's own help, so it cannot describe a grammar the module does not have");
+
+    command("rx chunks every 1");
+    const size_t n = chunks_of(ID_A, 0u, 1u);
+    CHECK(n > 0u, "a chunks fixture");
+    CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, n), "one value goes");
+    CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_TX, buf, n), "and the other direction is not this rule's business");
+    command("");
+    /* THE COUNTS ARE THE WHOLE POINT. A lossiness suite reads `dropped` to verify its own premise,
+       so a listing that showed the rule but not what it had done would leave every such suite
+       asserting on an input it could not see. */
+    CHECK(said("seen 1, dropped 1"), "and the listing carries both counts, which is what every lossiness assertion reads");
+}
+
+static void test_clear_forgets_everything(void) {
+    printf("\n`clear` forgets everything, which is what a teardown depends on\n");
+    iotdata_node_drop_clear();
+    command("rx chunks every 1");
+    command("tx ranges every 1");
+    CHECK(iotdata_node_drop_armed(), "two rules armed");
+    command("clear");
+    CHECK(said("cleared"), "it says so");
+    CHECK(!iotdata_node_drop_armed(), "and the table really is empty -- a suite killed by an outer timeout leaves this behind, so it has to be one word and reliable (P.16)");
+    const size_t n = chunks_of(ID_A, 0u, 1u);
+    CHECK(n > 0u && !iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, n), "and nothing is being dropped afterwards");
+}
+
 int main(void) {
     printf("test_node_drop\n");
     test_nothing_is_dropped_until_something_is_armed();
@@ -274,6 +489,13 @@ int main(void) {
     test_a_single_chunk_can_be_aimed_at_through_whatever_frame_carries_it();
     test_several_rules_are_all_consulted();
     test_what_is_not_a_content_value_is_left_alone();
+    test_the_words_arm_the_rule_they_describe();
+    test_a_direction_a_kind_an_id_a_chunk_and_a_count_all_survive_the_parse();
+    test_words_that_cannot_be_obeyed_arm_nothing();
+    test_a_word_that_cannot_be_read_is_never_guessed_at();
+    test_the_table_fills_and_refuses_out_loud();
+    test_no_words_is_the_question_a_suite_asks();
+    test_clear_forgets_everything();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

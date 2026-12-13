@@ -130,106 +130,23 @@ static inline void iotdata_node_diagnostics_send(const int argc, char **const ar
         snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: %u byte(s) %s -- first=%02X last=%02X", (unsigned)len, ok ? "handed to the radio" : "REFUSED by the radio", raw[0], raw[len - 1]));
 }
 
-/* `diag drop` -- ARM, SHOW AND FORGET THE DELIBERATE-LOSS RULES (iotdata_node_drop.h).
+/* `diag drop` -- THE DELIBERATE-LOSS RULES (iotdata_node_drop.h), AT A CONSOLE.
+ *
+ * THE WORDS ARE THE MODULE'S AND NOT THIS FILE'S, which is the shape it took when the gateway
+ * needed the same verb through MQTT (2026-12-12). What is left here is the console's half: the
+ * verb's place in the dispatch, and the recorder's own emitter. See THE VOCABULARY, ONCE, FOR
+ * EVERY DOOR in iotdata_node_drop.h for why the parse moved down.
  *
  * GUARDED ON THE MODULE'S OWN HEADER GUARD AND NOT ON A PLATFORM #if, which is the seam contract:
  * an app that includes iotdata_node_drop.h before this file gets the verb, and one that does not
  * still compiles. The include ORDER is the dependency, exactly as the gateway's header tiers work.
  *
- * AND IT LIVES ON THE RECORDER'S CONSOLE SURFACE, beside `send`, because Matt asked for it in that
- * shape -- which does mean the verb is absent from a build with the recorder compiled out. That is
- * the same bargain `diag send` already makes, and the module itself is unconditional, so the hooks
- * in an application compile either way and simply never fire. */
+ * `argv + 2` IS THE CONTRACT: the module is handed the words after `drop` and never learns what it
+ * was called, so the same words mean the same thing at whichever door they were typed. The
+ * dispatch below guarantees argc >= 2, so the arithmetic cannot go negative. */
 #ifdef IOTDATA_NODE_DROP_H
 static inline void iotdata_node_diagnostics_drop(const int argc, char **const argv) {
-    char line[160];
-    /* BARE `diag drop` SHOWS WHAT IS ARMED AND WHAT IT HAS DONE. The counts are the point: a rule
-       that never matched looks exactly like a system that recovered, so a suite has to be able to
-       read `dropped` and not merely trust that the rule was there. */
-    if (argc < 3) {
-        unsigned shown = 0;
-        for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_DROP_RULES_MAX; i++) {
-            const char *const str = iotdata_node_drop_str(line, sizeof(line), i);
-            if (str[0] != '\0') {
-                _iotdata_node_diagnostics_say(str);
-                shown++;
-            }
-        }
-        if (shown == 0u)
-            _iotdata_node_diagnostics_say("diag drop: nothing armed -- <rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [first|nth|every <n>]");
-        return;
-    }
-    if (!strcmp(argv[2], "clear")) {
-        iotdata_node_drop_clear();
-        _iotdata_node_diagnostics_say("diag drop: cleared -- nothing is being dropped");
-        return;
-    }
-    uint8_t dir = 0u;
-    if (!strcmp(argv[2], "rx"))
-        dir = IOTDATA_NODE_DROP_RX;
-    else if (!strcmp(argv[2], "tx"))
-        dir = IOTDATA_NODE_DROP_TX;
-    else if (!strcmp(argv[2], "txrx") || !strcmp(argv[2], "rxtx"))
-        dir = IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX;
-    else {
-        _iotdata_node_diagnostics_say("diag drop: first word is rx, tx or txrx");
-        return;
-    }
-    /* THE KIND IS REQUIRED AND `any` MUST BE TYPED, rather than defaulting when it is left out. A
-       rule that drops every content value in both directions is the most destructive thing this
-       verb can arm, and it should not be what a half-finished command does. */
-    uint8_t kind = (uint8_t)IOTDATA_NODE_DROP_KIND_ANY;
-    if (argc < 4) {
-        _iotdata_node_diagnostics_say("diag drop: say which -- manifest, ranges, chunks, inventory or any");
-        return;
-    }
-    if (!strcmp(argv[3], "manifest"))
-        kind = IOTDATA_CONTENT_MANIFEST;
-    else if (!strcmp(argv[3], "ranges"))
-        kind = IOTDATA_CONTENT_RANGES;
-    else if (!strcmp(argv[3], "chunks"))
-        kind = IOTDATA_CONTENT_CHUNKS;
-    else if (!strcmp(argv[3], "inventory"))
-        kind = IOTDATA_CONTENT_INVENTORY;
-    else if (strcmp(argv[3], "any") != 0) {
-        _iotdata_node_diagnostics_say("diag drop: say which -- manifest, ranges, chunks, inventory or any");
-        return;
-    }
-    /* THE REST IS ORDER-FREE, because three optional arguments in a fixed order is a thing nobody
-       remembers: a bare hex word is the content id, `chunk <n>` names a chunk the value must cover,
-       and a selector word takes the count after it. */
-    uint32_t id = 0u;
-    int32_t chunk = IOTDATA_NODE_DROP_CHUNK_ANY;
-    uint8_t sel = (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST;
-    unsigned long n = 1u;
-    for (int i = 4; i < argc; i++) {
-        if (!strcmp(argv[i], "chunk") && i + 1 < argc)
-            chunk = (int32_t)strtol(argv[++i], NULL, 10);
-        else if (!strcmp(argv[i], "first") && i + 1 < argc) {
-            sel = (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST;
-            n = strtoul(argv[++i], NULL, 10);
-        } else if (!strcmp(argv[i], "nth") && i + 1 < argc) {
-            sel = (uint8_t)IOTDATA_NODE_DROP_SEL_NTH;
-            n = strtoul(argv[++i], NULL, 10);
-        } else if (!strcmp(argv[i], "every") && i + 1 < argc) {
-            sel = (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY;
-            n = strtoul(argv[++i], NULL, 10);
-        } else
-            id = (uint32_t)strtoul(argv[i], NULL, 16); /* a bare word is the id, and it is HEX like every id a console prints */
-    }
-    if (n == 0u || n > 0xFFFFu) {
-        _iotdata_node_diagnostics_say("diag drop: the count is 1..65535 -- a count of zero is a rule that cannot fire");
-        return;
-    }
-    const int at = iotdata_node_drop_add(dir, kind, id, chunk, sel, (uint16_t)n);
-    if (at < 0) {
-        _iotdata_node_diagnostics_say(snprintf_inline(line, sizeof(line), "diag drop: REFUSED -- the table holds %u and they are all armed (diag drop clear)", (unsigned)IOTDATA_NODE_DROP_RULES_MAX));
-        return;
-    }
-    _iotdata_node_diagnostics_say(iotdata_node_drop_str(line, sizeof(line), (unsigned)at));
-    /* SAID OUT LOUD, because this is the one console verb that makes a healthy node look broken.
-       Somebody debugging a transfer that will not finish needs the reason to be in the scrollback. */
-    _iotdata_node_diagnostics_say("diag drop: ARMED -- this node will now discard content it did receive. Not persisted: a reboot or `diag drop clear` ends it");
+    iotdata_node_drop_command(argc - 2, argv + 2, _iotdata_node_diagnostics_say);
 }
 #endif
 
@@ -285,7 +202,7 @@ static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) cons
 }
 
 #ifdef IOTDATA_NODE_DROP_H
-#define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP_DROP " | drop [<rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [first|nth|every <n>] | clear] (discard content ON PURPOSE, to test the recovery -- not persisted)"
+#define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP_DROP " | drop " IOTDATA_NODE_DROP_HELP " (discard content ON PURPOSE, to test the recovery -- not persisted)"
 #else
 #define IOTDATA_NODE_DIAGNOSTICS_CONSOLE_HELP_DROP ""
 #endif

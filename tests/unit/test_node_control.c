@@ -399,6 +399,11 @@ static void test_media_agree(void) {
         /* no audience named: everybody, which is what an advertisement normally is */
         { "{\"cmd\":\"content-advertise\",\"content\":\"1a2b3c\"}", 3, { "content", "advertise", "1a2b3c" } },
         { "{\"cmd\":\"content-revoke\",\"content\":\"1a2b3c\"}", 3, { "content", "revoke", "1a2b3c" } },
+        /* FETCH, which exists because a sleeping node has no other door onto "start now": reaching
+           a sensor's console resets it, and a reset discards the heard offer the fetch would name.
+           Here for the same reason every other content verb is -- the two media must resolve to
+           identical bytes, or a manager and a console disagree about what was asked. */
+        { "{\"cmd\":\"content-fetch\",\"content\":\"1a2b3c\"}", 3, { "content", "fetch", "1a2b3c" } },
         { "{\"cmd\":\"content-manifests\"}", 2, { "content", "manifests" } },
         /* §15's two scopes, through both media: `cont manifests` asks a node OVER THE AIR what it
            offers, where `content manifests` above prints to the node's own console. */
