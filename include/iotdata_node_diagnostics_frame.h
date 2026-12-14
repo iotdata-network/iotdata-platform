@@ -122,14 +122,34 @@ static inline int iotdata_node_blackbox_frame_tx(blackbox_handle_t *h, const uin
 
 #if IOTDATA_NODE_DIAGNOSTICS
 
+/* AND THE DECODED TRACE RIDES THE SAME TWO HOOKS (iotdata_node_trace.h), which is the whole reason
+ * it needs no wiring of its own: these are already called on every frame in both directions on
+ * every class, for the recorder's sake. A trace mounted anywhere else would be a trace with a path
+ * missing, and the missing path would be whichever one was added last.
+ *
+ * GUARDED ON THE MODULE'S OWN MACRO, so an application that does not include it is unaffected --
+ * the include-order-is-the-dependency-graph rule, the same way `diag drop` is admitted.
+ *
+ * AND IT RUNS EVEN WHEN THE RECORDER IS NOT READY, deliberately: `_iotdata_node_diagnostics_ready`
+ * is about the blackbox having a store to write to, which has nothing to do with whether somebody
+ * at a console asked to watch frames go by. Tying the two together would make the trace silently
+ * dead on exactly the node whose store failed to mount -- which is a node somebody is debugging. */
 static inline void iotdata_node_diagnostics_frame_rx(const uint16_t station, const uint16_t sequence, const int16_t rssi_dbm, const uint8_t *const buf, const size_t len, const iotdata_node_bb_fr_result_t result) {
     if (_iotdata_node_diagnostics_ready)
         (void)iotdata_node_blackbox_frame_rx(&_iotdata_node_diagnostics_handle, station, sequence, rssi_dbm, buf, len, result);
+#ifdef IOTDATA_NODE_TRACE_H
+#define IOTDATA_NODE_TRACE_HOOKED 1 /* proof, for the umbrella's static assert, that the trace was
+                                       visible HERE and not merely included somewhere later */
+    iotdata_node_trace_frame(_iotdata_node_trace_emit, false, station, sequence, rssi_dbm, buf, len);
+#endif
 }
 
 static inline void iotdata_node_diagnostics_frame_tx(const uint16_t station, const uint16_t sequence, const uint8_t *const buf, const size_t len, const iotdata_node_bb_ft_result_t result, const uint8_t reason) {
     if (_iotdata_node_diagnostics_ready)
         (void)iotdata_node_blackbox_frame_tx(&_iotdata_node_diagnostics_handle, station, sequence, buf, len, result, reason);
+#ifdef IOTDATA_NODE_TRACE_H
+    iotdata_node_trace_frame(_iotdata_node_trace_emit, true, station, sequence, 0, buf, len);
+#endif
 }
 
 #else /* !IOTDATA_NODE_DIAGNOSTICS -- compiled out, and every call site still type-checks */

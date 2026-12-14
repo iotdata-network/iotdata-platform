@@ -110,6 +110,11 @@ test:
 ## ORDER the trace seam depends on -- reorder its includes and it fails to compile, by #error.
 	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics_instrument.c $(TEST_VERSION_DEFS) -o $(TEST_DIR)/test_node_diagnostics_instrument -lm
 	@$(TEST_DIR)/test_node_diagnostics_instrument
+## THE BURST SENDER, which is the SENDER half of every assertion the radio-layer suite makes
+## (iotdata-testing/doc/radio.md). A sender that lies about its denominator looks exactly like a
+## lossy link, so this one asserts the BYTES handed to a fake radio and not the module's counters.
+	@$(TEST_CC) $(TEST_CFLAGS) -DIOTDATA_NODE_DIAGNOSTICS=1 -I$(IOTDATA_SRC_BLACKBOX) test_node_diagnostics_burst.c $(TEST_VERSION_DEFS) -o $(TEST_DIR)/test_node_diagnostics_burst -lm
+	@$(TEST_DIR)/test_node_diagnostics_burst
 ## THE UMBRELLA ITSELF, which no other suite here includes: every one of them names its own headers
 ## in its own order, so until 2026-12-04 nothing compiled iotdata_node_platform.h on a host and the
 ## two functions it adds -- the boot pair all five applications call -- had no reference in any suite
@@ -187,6 +192,16 @@ test:
 # stream of values to discard -- and every lossiness test built on it inherits that correctness.
 	@$(TEST_CC) $(TEST_CFLAGS) test_node_drop.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_drop -lm
 	@$(TEST_DIR)/test_node_drop
+# THE OTHER DELIBERATE FAULT: taking a node off the air so a PAIR of other nodes can be read without
+# it. A time comparison and an expiry, both of which have a history here -- `now > until` picks the
+# wrong answer across the 24.855-day wrap, and an expiry nothing calls never fires.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_offline.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_offline -lm
+	@$(TEST_DIR)/test_node_offline
+# THE DECODED FRAME TRACE, validated against frames the library's own encoders built -- P.11, because
+# a trace is an instrument and a mislabelled range sends a reader after the wrong thing for an
+# afternoon while wearing the uniform of evidence.
+	@$(TEST_CC) $(TEST_CFLAGS) test_node_trace.c $(LIB_MAPS) $(IOTDATA_SRC_LIBRARY)/iotdata.c -o $(TEST_DIR)/test_node_trace -lm
+	@$(TEST_DIR)/test_node_trace
 # the console and CONTROL words over that same backend. The one suite here that catches stdout,
 # because for a download the reply IS the protocol that esp32-tool parses.
 	@$(TEST_CC) $(TEST_CFLAGS) -I$(IOTDATA_SRC_PLATFORM)/include/device test_node_console_content.c -o $(TEST_DIR)/test_node_console_content -lm

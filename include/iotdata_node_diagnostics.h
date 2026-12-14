@@ -639,9 +639,16 @@ static inline bool iotdata_node_diagnostics_pump(void) {
 // read later in the pass -- starts draining on the next one, which is milliseconds away.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
+/* DECLARED HERE AND DEFINED BELOW, beside the inject seam and the fill pattern it needs -- both of
+   which live past this point in the file. Reordering the file to avoid one forward declaration
+   would move three working blocks to make one new one read in sequence. */
+static inline void _iotdata_node_diagnostics_burst_tick(uint32_t now_ms);
+
+
 static inline void iotdata_node_diagnostics_tick(const uint32_t now_ms) {
-    _iotdata_node_diagnostics_tick(now_ms); /* the clock, and the pool's guard bands */
-    (void)iotdata_node_diagnostics_pump();  /* and one chunk of a dump, if one is running */
+    _iotdata_node_diagnostics_tick(now_ms);          /* the clock, and the pool's guard bands */
+    (void)iotdata_node_diagnostics_pump();           /* and one chunk of a dump, if one is running */
+    _iotdata_node_diagnostics_burst_tick(now_ms);    /* and one probe frame, if a burst is armed */
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -711,6 +718,368 @@ static inline void iotdata_node_diagnostics_inject_set(const iotdata_node_diagno
    hex dump rather than merely wrong. The same shape the content fixtures use. */
 static inline uint8_t _iotdata_node_diagnostics_fill(const size_t i) {
     return (uint8_t)((i * 7u + 11u) & 0xFFu);
+}
+
+/* -----------------------------------------------------------------------------------------------
+ * THE BURST -- the same instrument with a CLOCK, and a frame the far end can COUNT.
+ *
+ * WHY (Matt, 2026-12-14, designing the radio-layer suite): *"the diag send commands might need
+ * some extension e.g. to specify a periodicity/rate/count: e.g. send 20 240 sized frames with a
+ * spacing of 500ms between them."* One frame answers "did this size cross"; a radio suite asks
+ * "how many of twenty crossed, at what spacing, and at what signal", and that needs a sender with
+ * a clock. See iotdata-testing/doc/radio.md for the suite this is the instrument for.
+ *
+ * IT DOES NOT BLOCK, AND THAT IS NOT AN OPTIMISATION. Twenty frames at 500ms is ten seconds. A
+ * console handler that slept through them would stall the app loop, the mesh tick and eventually
+ * the watchdog -- and would destroy the measurement at the same time, because A NODE THAT IS NOT
+ * RUNNING ITS LOOP IS NOT THE NODE UNDER TEST. The faults this hunts are interactions between the
+ * radio and everything else the node is doing, so the loop keeps running and the burst is a state
+ * machine ticked from iotdata_node_diagnostics_tick() -- which every class already calls every
+ * pass, so no application needs a new call site.
+ *
+ * TWO FORMS, AND THEY MEASURE DIFFERENT THINGS.
+ *
+ *   RAW      bytes of fill pattern, not a valid frame. The far end's driver logs what it READ
+ *            before it decodes anything, so the pair of numbers -- written, arrived -- is the whole
+ *            measurement with no protocol in it. This is what found the 119-byte tear.
+ *   FRAME    a real iotdata frame the far end DECODES and COUNTS. Matt: *"it's also probably
+ *            useful for us to use iotdata to encode the frames still, since as a side effect then
+ *            it also tests the iotdata encode/decode functions."* It does, on every probe.
+ *
+ * AND THE FRAME FORM NEEDED NO NEW PROTOCOL, which is the finding that made the suite cheap. A
+ * frame carrying ONE DISCRIMINATOR TLV (0x08, opaque bytes of arbitrary length) is already in
+ * every node's receive mask, and the action a receiver takes on one is, in full, `// ignored`
+ * (iotdata_node_runtime.h). So it encodes, it decodes, it moves `stat_rx`, and NOTHING acts on it
+ * -- which is exactly "receive frames and do not act upon them" with no new state to go wrong.
+ *
+ * IT MUST BE A `DOWN` FRAME ADDRESSED TO THE RECEIVER, and that is forced rather than chosen:
+ * iotdata_node_on_frame() returns early, with no counter moving, for any frame that is not DOWN or
+ * not addressed to this node. IOTDATA_STATION_BROADCAST is the one-to-many form, which makes "do
+ * all the devices hear each other" ONE transmission instead of a matrix of them.
+ *
+ * WHICH COSTS THE SENDER'S IDENTITY, because in a DOWN frame the header's station field is the
+ * ADDRESSEE and the sender is anonymous on the wire. So the value carries a four-byte probe header
+ * -- sender station, then the frame's index within its burst -- and that pays for itself twice: a
+ * concurrent soak can attribute a frame to a sender, and "frame 7 never arrived" is distinguishable
+ * from "frame 7 arrived torn".
+ *
+ * THE SIZE ASKED FOR IS THE SIZE ON THE WIRE. The frame form works backwards from the total: it
+ * encodes, measures what came out, corrects by the difference and encodes again. Computing the
+ * overhead by hand here would duplicate arithmetic that lives in the encoder and would rot the
+ * first time a header bit moved.
+ *
+ * NOTHING IS CLAMPED TO THE RADIO'S CEILING, DELIBERATELY. This platform header must not know a
+ * device constant (the seam contract), and a size the radio refuses is better evidence than a size
+ * silently reduced: `armed 20, sent 0, refused 20` locates the ceiling, which is a measurement.
+ * The `refused` count is why that is safe to say.
+ */
+
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_MAX      1000u  /* frames in one burst                      */
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_GAP_MAX  60000u /* ms between them                          */
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE    4u     /* sender station BE16, then index BE16     */
+#define IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET  0xFFFFu
+
+typedef struct {
+    uint16_t armed, sent, refused; /* the DENOMINATOR, and the two ways a frame leaves */
+    uint16_t size;                 /* bytes per frame, as asked for                    */
+    uint16_t wire;                 /* and as it actually came out -- see below         */
+    uint16_t gap_ms;
+    uint16_t to;                   /* addressee; _STATION_UNSET means the RAW form     */
+    uint32_t next_ms;
+    bool running;
+} iotdata_node_diagnostics_burst_t;
+
+static iotdata_node_diagnostics_burst_t _iotdata_node_diagnostics_burst = { 0, 0, 0, 0, 0, 0, 0, 0, false };
+
+/* THIS NODE'S OWN STATION, because the probe header must name a sender the wire cannot.
+   SET BY THE NODE LAYER AND NOT BY AN APPLICATION: iotdata_node_runtime.h mirrors it here at the
+   three places a station is ever set (init, restore, adopt), so it cannot be forgotten by a new
+   application and cannot go stale when a station is adopted over the air.
+   UNSET IS A REFUSAL AND NOT A ZERO. A build that never set it refuses to arm the frame form and
+   says why, rather than transmitting a thousand probes claiming to come from station 0x000 -- a
+   wrong answer wearing the shape of an answer is the failure mode this project keeps paying for.
+   The same reasoning as IOTDATA_NODE_TRACE_HOOKED's static assert, checked at arm time because a
+   runtime mirror cannot be checked at compile time. */
+static uint16_t _iotdata_node_diagnostics_station = IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET;
+static inline void iotdata_node_diagnostics_station_set(const uint16_t station) {
+    _iotdata_node_diagnostics_station = station;
+}
+
+/* Builds one probe frame into `buf`, sized to `want` bytes EXACTLY where the geometry allows it.
+   Returns the length written, or 0. `index` goes in the probe header. */
+static inline size_t _iotdata_node_diagnostics_probe(uint8_t *const buf, const size_t size, const uint16_t to, const uint16_t want, const uint16_t index) {
+    /* THE VALUE OUTLIVES THE ENCODE, which is not a style choice: iotdata_encode_tlv() RETAINS the
+       caller's pointer and reads through it at iotdata_encode_end(). A value staged in a local that
+       died would ship dead stack -- this project has made that exact mistake twice. */
+    static uint8_t value[IOTDATA_TLV_VALUE_MAX];
+    /* THE FLOOR IS THE PROBE HEADER ITSELF, and it is checked with a COMPARISON rather than a
+       subtraction. `want - PROBE` is size_t arithmetic: a 6-byte ask gave vlen = 2, which is below
+       the 4 bytes the probe header occupies, and the shrink branch below then underflowed
+       `vlen - cut` into a value near SIZE_MAX and the fill loop ran off the end of `value`. A
+       segfault, found by the unit test added for a COSMETIC reporting fix. Every bound in here is
+       now phrased so that nothing is ever subtracted from a value that might be smaller. */
+    size_t vlen = (size_t)IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE;
+    if ((size_t)want > 2u * (size_t)IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE)
+        vlen = (size_t)want - IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE;
+    if (vlen > sizeof(value))
+        vlen = sizeof(value);
+    for (int pass = 0; pass < 2; pass++) {
+        iotdata_encoder_t enc;
+        size_t out = 0;
+        value[0] = (uint8_t)(_iotdata_node_diagnostics_station >> 8);
+        value[1] = (uint8_t)(_iotdata_node_diagnostics_station & 0xFFu);
+        value[2] = (uint8_t)(index >> 8);
+        value[3] = (uint8_t)(index & 0xFFu);
+        for (size_t i = IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE; i < vlen; i++)
+            value[i] = _iotdata_node_diagnostics_fill(i);
+        if (iotdata_encode_begin(&enc, buf, size, 0u, to, (uint16_t)IOTDATA_SEQUENCE_DOWN) != IOTDATA_OK)
+            return 0;
+        if (iotdata_encode_tlv(&enc, IOTDATA_NODE_TLV_DISCRIMINATOR, value, (uint8_t)vlen) != IOTDATA_OK)
+            return 0;
+        if (iotdata_encode_end(&enc, &out) != IOTDATA_OK || out == 0u)
+            return 0;
+        /* PASS TWO CORRECTS THE OVERHEAD rather than assuming it. If the first encode came out
+           short or long of what was asked for, move the value length by the difference and encode
+           again; if that still cannot hit it (the ask is below the floor, or above the budget),
+           what comes back is the closest the geometry allows and the caller reports the real size. */
+        if (out == (size_t)want || pass == 1)
+            return out;
+        if (out < (size_t)want) {
+            const size_t room = sizeof(value) - vlen;
+            const size_t add = (size_t)want - out;
+            vlen += (add > room) ? room : add;
+        } else {
+            const size_t cut = out - (size_t)want;
+            /* COMPARED, NEVER SUBTRACTED: `vlen - PROBE` underflows the moment vlen is at the floor,
+               and `cut >= that` then reads as false and shrinks vlen into nonsense. */
+            if (vlen <= (size_t)IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE + cut)
+                return out; /* already at the floor: this is the smallest probe frame there is */
+            vlen -= cut;
+        }
+    }
+    return 0;
+}
+
+/* ARM. `to` is IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET for the raw form. Returns the reason it
+   refused, or NULL when it armed -- a string rather than a bool so every door says the same thing
+   for the same refusal, which is the lesson `diag drop` wrote down. */
+static inline const char *iotdata_node_diagnostics_burst_arm(const uint16_t to, const uint16_t size, const uint16_t count, const uint16_t gap_ms, const uint32_t now_ms) {
+    if (_iotdata_node_diagnostics_inject == NULL)
+        return "this node registered no transmitter";
+    if (size == 0u || size > IOTDATA_MAX_PACKET_SIZE)
+        return "size: 1..256 bytes";
+    if (count == 0u || count > IOTDATA_NODE_DIAGNOSTICS_BURST_MAX)
+        return "count: 1..1000 frames";
+    if (gap_ms > IOTDATA_NODE_DIAGNOSTICS_BURST_GAP_MAX)
+        return "gap: 0..60000 ms";
+    if (to != IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET && _iotdata_node_diagnostics_station == IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET)
+        return "this build never registered its own station -- a probe cannot name its sender";
+    _iotdata_node_diagnostics_burst.armed = count;
+    _iotdata_node_diagnostics_burst.sent = 0;
+    _iotdata_node_diagnostics_burst.refused = 0;
+    _iotdata_node_diagnostics_burst.size = size;
+    _iotdata_node_diagnostics_burst.wire = 0; /* not known until the first one is built */
+    _iotdata_node_diagnostics_burst.gap_ms = gap_ms;
+    _iotdata_node_diagnostics_burst.to = to;
+    _iotdata_node_diagnostics_burst.next_ms = now_ms; /* the first one goes on the next tick */
+    _iotdata_node_diagnostics_burst.running = true;
+    return NULL;
+}
+
+static inline void iotdata_node_diagnostics_burst_stop(void) {
+    _iotdata_node_diagnostics_burst.running = false;
+}
+
+static inline bool iotdata_node_diagnostics_burst_running(void) {
+    return _iotdata_node_diagnostics_burst.running;
+}
+
+/* THE STATE, ALWAYS, AND NEVER AN ACKNOWLEDGEMENT -- the same rule `diag offline` and `diag trace`
+   follow, so a bare verb is a safe way to ask what is going on. `armed` is the denominator every
+   assertion in the radio suite divides by: a burst that quietly emitted 17 of 20 and said nothing
+   would make every count at the far end a measurement of the wrong thing (P.57). */
+static inline const char *iotdata_node_diagnostics_burst_str(char *const out, const size_t size) {
+    const iotdata_node_diagnostics_burst_t *const b = &_iotdata_node_diagnostics_burst;
+    if (b->armed == 0u) {
+        (void)snprintf(out, size, "burst: idle");
+        return out;
+    }
+    char who[24];
+    if (b->to == IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET)
+        (void)snprintf(who, sizeof(who), "raw");
+    else if (b->to == (uint16_t)IOTDATA_STATION_BROADCAST)
+        (void)snprintf(who, sizeof(who), "frames to ALL");
+    else
+        (void)snprintf(who, sizeof(who), "frames to %03X", (unsigned)b->to);
+    /* THE SIZE REPORTED IS THE SIZE THAT WENT OUT, not the size that was asked for, and the two can
+       differ: the frame form works backwards from a total, and below the smallest frame the
+       geometry admits there is nothing to subtract -- a 6-byte ask comes out as whatever the header
+       and one TLV need. For 15..240 bytes they are identical (the unit suite pins every size in the
+       radio sweep), so the parenthesis appears only when it has something to say. Reporting the ASK
+       would be reporting the instruction rather than the act, and every count at the far end is
+       divided by this number. */
+    char asked[24];
+    asked[0] = '\0';
+    if (b->wire != 0u && b->wire != b->size)
+        (void)snprintf(asked, sizeof(asked), " (asked %ub)", (unsigned)b->size);
+    (void)snprintf(out, size, "burst: %s, armed %u, sent %u, refused %u, %ub%s every %ums -- %s", who, (unsigned)b->armed, (unsigned)b->sent, (unsigned)b->refused,
+                   (unsigned)(b->wire != 0u ? b->wire : b->size), asked, (unsigned)b->gap_ms, b->running ? "RUNNING" : "done");
+    return out;
+}
+
+/* ONE FRAME PER TICK AT MOST, which is what makes the spacing mean anything: catching up after a
+   late tick by emitting two back to back would turn a 500ms pacing test into a back-to-back test
+   silently. A late tick makes the gap longer, never shorter, and the radio suite reads the gap it
+   ASKED for as a floor rather than a guarantee. */
+static inline void _iotdata_node_diagnostics_burst_tick(const uint32_t now_ms) {
+    iotdata_node_diagnostics_burst_t *const b = &_iotdata_node_diagnostics_burst;
+    if (!b->running || _iotdata_node_diagnostics_inject == NULL)
+        return;
+    if ((int32_t)(now_ms - b->next_ms) < 0)
+        return;
+    /* A GAP OF ZERO MEANS BACK TO BACK, IN ONE PASS, and that is a deliberate meaning (2026-12-14).
+     *
+     * It used to mean "no added delay", which still emitted ONE frame per tick -- so the frames went
+     * out one app-loop apart, tens of milliseconds, and the receiver read them as two. That made the
+     * one condition I.64 is about UNREPRODUCIBLE on demand: measured, two 15-byte frames at `gap 0`
+     * arrived as two separate 15-byte reads.
+     *
+     * HANDING BOTH TO THE RADIO WITHOUT RETURNING TO THE LOOP is the only way a test can ask for the
+     * frames to be adjacent. Whether they then ARRIVE adjacent is the module's business and the whole
+     * question -- but the sender has to stop being the reason they are not.
+     *
+     * BOUNDED BY THE BURST'S OWN COUNT, so this cannot become an unbounded transmit loop: `armed` is
+     * capped at IOTDATA_NODE_DIAGNOSTICS_BURST_MAX when the burst is armed, and a caller asking for
+     * back-to-back frames is asking for exactly as many as it said. */
+    do {
+        uint8_t raw[IOTDATA_MAX_PACKET_SIZE];
+        size_t len = 0;
+        if (b->to == IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET) {
+            len = (size_t)b->size;
+            for (size_t i = 0; i < len; i++)
+                raw[i] = _iotdata_node_diagnostics_fill(i);
+        } else
+            len = _iotdata_node_diagnostics_probe(raw, sizeof(raw), b->to, b->size, b->sent);
+        if (len == 0u || !_iotdata_node_diagnostics_inject(raw, len))
+            b->refused++;
+        else {
+            b->sent++;
+            b->wire = (uint16_t)len; /* what the radio was actually handed, which is what gets reported */
+        }
+    } while (b->gap_ms == 0u && (uint16_t)(b->sent + b->refused) < b->armed);
+    b->next_ms = now_ms + b->gap_ms;
+    if ((uint16_t)(b->sent + b->refused) >= b->armed) {
+        b->running = false;
+        char line[128];
+        _iotdata_node_diagnostics_say(iotdata_node_diagnostics_burst_str(line, sizeof(line)));
+    }
+}
+
+/* THE `diag send` GRAMMAR, AND IT LIVES WITH THE BURST RATHER THAN WITH THE CONSOLE (moved here
+ * 2026-12-14). It began in iotdata_node_console_diagnostics.h because the console was its only
+ * caller -- and then the gateway grew an MQTT door onto the same verb, and the grammar was reachable
+ * only by including a CONSOLE header into a ctrl path that must not depend on one (the gateway
+ * enforces a header DAG, and that edge would have been a back-edge).
+ *
+ * MOVING IT WAS THE FIX, NOT RE-PARSING IT AT THE SECOND DOOR. Every symbol this needs -- the say
+ * sink, the line buffer, the inject seam, the burst itself -- was already in this file; the function
+ * was simply in the wrong one. A copy in the gateway would have been a second definition of
+ * `frame <to|all> <bytes> [count] [gap_ms]`, which is the drift control/Makefile's `make check`
+ * exists to catch on exactly this vocabulary.
+ *
+ * It still takes a console's (argc, argv) because that is what BOTH doors have: the console passes
+ * its own, and the gateway synthesises `diag send ...` from the words that arrived over MQTT. */
+static inline void iotdata_node_diagnostics_send(const int argc, char **const argv, const uint32_t now_ms) {
+    uint8_t raw[IOTDATA_MAX_PACKET_SIZE];
+    size_t len = 0;
+    if (_iotdata_node_diagnostics_inject == NULL) {
+        _iotdata_node_diagnostics_say("diag send: this node registered no transmitter");
+        return;
+    }
+    /* `diag send` WITH NO ARGUMENT REPORTS, like `diag offline` and `diag trace` -- and here it
+       reports the BURST, because that is the only part of this verb with state to ask about. A bare
+       verb must be safe to type when what you want is to know what is going on. */
+    if (argc == 2) {
+        char line[128];
+        _iotdata_node_diagnostics_say(iotdata_node_diagnostics_burst_str(line, sizeof(line)));
+        _iotdata_node_diagnostics_say("diag send: <bytes> [count] [gap_ms] | frame <to|all> <bytes> [count] [gap_ms] | raw <hex> | stop");
+        return;
+    }
+    if (!strcmp(argv[2], "stop")) {
+        iotdata_node_diagnostics_burst_stop();
+        char line[128];
+        _iotdata_node_diagnostics_say(iotdata_node_diagnostics_burst_str(line, sizeof(line)));
+        return;
+    }
+    /* `diag send frame <to|all> <bytes> [count] [gap_ms]` -- A REAL IOTDATA FRAME the far end
+       decodes and counts (see THE BURST in iotdata_node_diagnostics.h for what is in it and why a
+       DISCRIMINATOR carries it). `all` spells the broadcast rather than making anybody remember
+       that 0xFFF is the station that means everybody. */
+    if (argc >= 4 && !strcmp(argv[2], "frame")) {
+        const uint16_t to = !strcmp(argv[3], "all") ? (uint16_t)IOTDATA_STATION_BROADCAST : (uint16_t)strtoul(argv[3], NULL, 16);
+        const uint16_t bytes = (argc >= 5) ? (uint16_t)strtoul(argv[4], NULL, 10) : 240u;
+        const uint16_t count = (argc >= 6) ? (uint16_t)strtoul(argv[5], NULL, 10) : 1u;
+        const uint16_t gap = (argc >= 7) ? (uint16_t)strtoul(argv[6], NULL, 10) : 500u;
+        const char *const why = iotdata_node_diagnostics_burst_arm(to, bytes, count, gap, now_ms);
+        if (why != NULL) {
+            _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send frame: %s", why));
+            return;
+        }
+        char line[128];
+        _iotdata_node_diagnostics_say(iotdata_node_diagnostics_burst_str(line, sizeof(line)));
+        return;
+    }
+    /* `diag send <bytes> <count> [gap_ms]` -- the RAW form as a burst. A count is what makes this a
+       burst rather than the single frame below; one frame with no count still goes out of the
+       original path, synchronously, because that is the instrument the 119-byte tear was measured
+       with and nothing is gained by putting a tick between the typing and the bytes. */
+    if (argc >= 4 && strcmp(argv[2], "raw") != 0) {
+        const uint16_t bytes = (uint16_t)strtoul(argv[2], NULL, 10);
+        const uint16_t count = (uint16_t)strtoul(argv[3], NULL, 10);
+        const uint16_t gap = (argc >= 5) ? (uint16_t)strtoul(argv[4], NULL, 10) : 500u;
+        const char *const why = iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, bytes, count, gap, now_ms);
+        if (why != NULL) {
+            _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: %s", why));
+            return;
+        }
+        char line[128];
+        _iotdata_node_diagnostics_say(iotdata_node_diagnostics_burst_str(line, sizeof(line)));
+        return;
+    }
+    if (argc >= 4 && !strcmp(argv[2], "raw")) {
+        /* EXACT BYTES, for when the pattern matters -- a header to make the far end decode it, or a
+           byte sequence a previous capture showed going wrong. */
+        const char *h = argv[3];
+        while (h[0] != '\0' && h[1] != '\0' && len < sizeof(raw)) {
+            char byte[3] = { h[0], h[1], '\0' };
+            char *end = NULL;
+            const unsigned long v = strtoul(byte, &end, 16);
+            if (end != byte + 2) {
+                _iotdata_node_diagnostics_say("diag send raw: not hex");
+                return;
+            }
+            raw[len++] = (uint8_t)v;
+            h += 2;
+        }
+        if (len == 0u) {
+            _iotdata_node_diagnostics_say("diag send raw: <hex> with no 0x and an even number of digits");
+            return;
+        }
+    } else if (argc >= 3) {
+        const unsigned long want = strtoul(argv[2], NULL, 10);
+        if (want == 0u || want > sizeof(raw)) {
+            _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: 1..%u bytes", (unsigned)sizeof(raw)));
+            return;
+        }
+        for (len = 0; len < (size_t)want; len++)
+            raw[len] = _iotdata_node_diagnostics_fill(len);
+    } else {
+        _iotdata_node_diagnostics_say("diag send: <bytes> [count] [gap_ms] | frame <to|all> <bytes> [count] [gap_ms] | raw <hex> | stop");
+        return;
+    }
+    const bool ok = _iotdata_node_diagnostics_inject(raw, len);
+    _iotdata_node_diagnostics_say(
+        snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: %u byte(s) %s -- first=%02X last=%02X", (unsigned)len, ok ? "handed to the radio" : "REFUSED by the radio", raw[0], raw[len - 1]));
 }
 
 /*

@@ -754,6 +754,15 @@ static bool _lora_rx_desynced = false;
 #if LORA_RX_FORENSICS
 static uint32_t _lora_rx_reads = 0, _lora_rx_bytes = 0, _lora_rx_last_ms = 0, _lora_tx_last_ms = 0;
 
+/* THE THREE FAULTS, COUNTED AND NOT ONLY LOGGED. Every one of these was reported to the console from
+ * the day the forensics went in and TALLIED NOWHERE, so "six fragments" had no denominator: nobody
+ * could say whether that was six in sixty frames or six in six thousand, and no test could assert
+ * that the radio had not got worse. A log line is an anecdote; a counter is a measurement, and this
+ * project's own rule is to assert counters rather than moments.
+ *
+ * THEY ARE WHY THE 119-BYTE FRAME TEAR COST WHAT IT DID: the evidence was being printed all along. */
+static uint32_t _lora_rx_fragments = 0, _lora_rx_tails = 0, _lora_rx_rssi_floor = 0, _lora_rx_filled = 0, _lora_rx_capped = 0;
+
 /* `prev_rx_ms` is passed rather than read from the global because the global is advanced as soon
    as this read ends, and every caller below that point would otherwise measure the gap against
    itself. */
@@ -763,6 +772,53 @@ static void _lora_rx_forensic(const char *const why, const uint32_t started_ms, 
              prev_rx_ms ? started_ms - prev_rx_ms : 0, _lora_tx_last_ms ? now - _lora_tx_last_ms : 0, now - started_ms, (unsigned)hw_uart_available(E22_UART_PORT));
 }
 #endif
+
+/* THE RADIO'S OWN HEALTH, AS NUMBERS, BELOW THE PROTOCOL ENTIRELY. This is the layer the system
+ * suite has never had: every existing item asserts something about iotdata -- a transfer completed,
+ * an offer was heard -- so a radio that tears one frame in fifty is invisible until it breaks a
+ * transfer, and then it looks like a content bug. These five numbers are the denominator and the
+ * faults together, so a test can say "no worse than before" about the radio ITSELF.
+ *
+ * `reads` IS THE DENOMINATOR AND IT IS NOT A FRAME COUNT: a fragment is a read too, which is the
+ * point -- the ratio of faults to reads is the figure of merit. A caller wanting frames subtracts.
+ *
+ * ZEROES WHEN THE FORENSICS ARE COMPILED OUT, rather than refusing: a reader that has to ask
+ * whether the instrument exists before asking what it says gets written once and wrong. */
+typedef struct {
+    uint32_t reads;     /* every read that returned bytes, fragments included */
+    uint32_t bytes;     /* every byte handed up, RSSI byte included           */
+    uint32_t fragments; /* a packet split across the inter-byte gap           */
+    uint32_t tails;     /* the remainder of a split packet, discarded         */
+    uint32_t rssi_floor;/* the RSSI byte was below the sensitivity floor      */
+    uint32_t filled;    /* the read filled the buffer: the frame is truncated */
+    uint32_t capped;    /* stopped at the protocol maximum: more frames queued */
+} lora_rx_health_t;
+
+static inline void lora_rx_health(lora_rx_health_t *const out) {
+    if (out == NULL)
+        return;
+#if LORA_RX_FORENSICS
+    out->reads = _lora_rx_reads;
+    out->bytes = _lora_rx_bytes;
+    out->fragments = _lora_rx_fragments;
+    out->tails = _lora_rx_tails;
+    out->rssi_floor = _lora_rx_rssi_floor;
+    out->filled = _lora_rx_filled;
+    out->capped = _lora_rx_capped;
+#else
+    memset(out, 0, sizeof(*out));
+#endif
+}
+
+/* ONE LINE, FOR A CONSOLE OR A LOG. Written so a run directory carries the radio's tally without a
+   new door: a sensor has neither console nor ctrl channel, but its serial log is collected. */
+static inline const char *lora_rx_health_str(char *const out, const size_t size) {
+    lora_rx_health_t h;
+    lora_rx_health(&h);
+    (void)snprintf(out, size, "radio: %" PRIu32 " read(s), %" PRIu32 " byte(s), %" PRIu32 " fragment(s), %" PRIu32 " tail(s), %" PRIu32 " rssi-floor, %" PRIu32 " filled, %" PRIu32 " capped", h.reads, h.bytes, h.fragments,
+                   h.tails, h.rssi_floor, h.filled, h.capped);
+    return out;
+}
 
 static const char *_lora_rx_hex(char *const out, const size_t size, const uint8_t *const buf, const size_t len) {
     size_t at = 0;
@@ -791,21 +847,62 @@ esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, in
 #endif
     if (hw_uart_read(E22_UART_PORT, buf, 1, first_byte_timeout_ms) <= 0)
         return ESP_OK;
+    /* THE READ STOPS AT WHAT ONE FRAME CAN BE, AND THAT IS THE FIX FOR I.64 (2026-12-14, Matt's).
+     *
+     * This loop used to run to `max`, the CALLER's buffer size -- 256 bytes at the gateway. So when
+     * a second frame began inside the `_LORA_RX_GAP_MS` window that ends a read, its bytes were
+     * appended to the first frame's and handed up as ONE packet. The decoder walked the first frame,
+     * succeeded, and never looked further: the second frame was never decoded, never counted, and
+     * nothing recorded that it had existed. Measured three times on 2026-12-14, always behind a
+     * 240-byte frame, and on this bench the thing that disappeared was a mesh ACK.
+     *
+     * WHY THE CAP AND NOT A DECODE. The obvious fix -- decode frame one, see how many bytes it
+     * consumed, re-decode the remainder -- needs to know where the frame ENDS, and that needs the
+     * VARIANT MAP: the fields come before the TLVs and you cannot skip them without knowing their
+     * layout. A node receiving an unfamiliar variant has no such knowledge, so the computation is
+     * simply not available to it. **The protocol maximum needs no such knowledge.** 240 is what a
+     * frame can be, by protocol, for every variant that exists or ever will -- so a read that stops
+     * there is correct everywhere, costs nothing, and cannot be wrong about a frame it cannot parse.
+     *
+     * +1 FOR THE RSSI BYTE, which the module appends after the frame and `total -= 1` below strips.
+     * A cap of 240 would take a maximum-size frame's last byte for its RSSI and hand up 239 -- a new
+     * bug in place of the old one. The raw read is frame + rssi, so the raw cap is packet_size + 1.
+     *
+     * AND THE REMAINDER IS NOT DISCARDED: hw_uart_read takes one byte at a time from the UART's own
+     * buffer, so stopping early leaves everything after the cap queued, and the NEXT call collects
+     * it as the separate frame it always was.
+     *
+     * WHAT THIS DOES NOT FIX, STATED PLAINLY: two SMALL frames merging still fit under the cap and
+     * are still delivered as one. That class is undetectable from the length alone -- which is the
+     * honest argument for a length byte in the protocol, recorded in I.64 rather than acted on. */
+    size_t cap = (size_t)_LORA_CONFIG(packet_size) + 1u;
+    if (cap > max)
+        cap = max;
     size_t total = 1;
-    while (total < max && hw_uart_read(E22_UART_PORT, buf + total, 1, _LORA_RX_GAP_MS) > 0)
+    while (total < cap && hw_uart_read(E22_UART_PORT, buf + total, 1, _LORA_RX_GAP_MS) > 0)
         total++;
 #if LORA_RX_FORENSICS
     _lora_rx_reads++;
     _lora_rx_bytes += (uint32_t)total;
     const uint32_t forensic_prev_rx_ms = _lora_rx_last_ms; /* the gap BEFORE this read */
     _lora_rx_last_ms = hw_time_ms();
-    if (total >= max)
+    if (total >= max) {
+        _lora_rx_filled++;
         _lora_rx_forensic("READ FILLED THE BUFFER -- the rest of this frame is still in the uart", forensic_started_ms, forensic_prev_rx_ms);
+    } else if (total >= cap) {
+        /* A DIFFERENT EVENT FROM A FULL BUFFER, AND A HEALTHY ONE. This is the I.64 cap doing its
+           job: a frame reached the protocol maximum and more bytes were waiting, so they belong to
+           the NEXT frame and are left queued for it. Counted separately because the rate is the
+           measurement nobody had -- it is how often two frames would have been merged before. */
+        _lora_rx_capped++;
+        _lora_rx_forensic("READ CAPPED AT THE PROTOCOL MAXIMUM -- what follows is another frame, left in the uart for the next read", forensic_started_ms, forensic_prev_rx_ms);
+    }
 #endif
     if (total >= (size_t)_LORA_RX_FRAME_MIN + 1) {
         if (_lora_rx_desynced) {
             _lora_rx_desynced = false;
 #if LORA_RX_FORENSICS
+            _lora_rx_tails++;
             _lora_rx_forensic("DROPPING THE TAIL", forensic_started_ms, forensic_prev_rx_ms);
 #endif
             char hex[3 * 8 + 1];
@@ -819,13 +916,30 @@ esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, in
            below any receiver, -1 dBm above any signal we could survive. Either means the byte we
            took for RSSI is not one -- and unlike a fragment, this is happening often enough to
            correlate against something. */
-        if (_e22_rssi_dbm(buf[total - 1]) >= 0) /* every real reading is negative; 0 is the saturation flag */
-            _lora_rx_forensic("RSSI WRAPPED (saturated: the sender is very close), reported as 0dBm", forensic_started_ms, forensic_prev_rx_ms);
+        /* WHAT THIS ACTUALLY OBSERVED, AND WHAT IT DOES NOT KNOW. The test is that the computed
+           value fell BELOW the receiver's sensitivity floor -- an impossibly WEAK reading. Calling
+           that "the sender is very close" is one INFERENCE (a strong signal whose byte wrapped
+           around), and the comment above names the other: the byte we took for RSSI is not an RSSI
+           byte at all, which is a framing or length fault and lives in firmware, not in the air.
+           The old message asserted the first and cost a day's reasoning on 2026-12-13, because a
+           log line that states a cause gets quoted as evidence for it.
+           SO IT NOW REPORTS THE RAW BYTE, which is the datum that tells the two apart: a genuine
+           wrap clusters in a narrow low range, while mis-framed payload is scattered. */
+        if (_e22_rssi_dbm(buf[total - 1]) >= 0) {
+            _lora_rx_rssi_floor++;
+            char rssi_why[160];
+            /* THE RAW BYTE IS THE POINT: a genuine wrap clusters in a narrow low range, mis-framed
+               payload is scattered. The verdict is deliberately left open in the wording. */
+            (void)snprintf(rssi_why, sizeof(rssi_why), "RSSI BYTE BELOW THE FLOOR: raw=0x%02" PRIX8 " -> %ddBm, reported as 0dBm (wrapped strong signal, OR not an RSSI byte)", buf[total - 1],
+                           -(256 - (int)buf[total - 1]));
+            _lora_rx_forensic(rssi_why, forensic_started_ms, forensic_prev_rx_ms);
+        }
 #endif
         total -= 1;
     } else {
         _lora_rx_desynced = true;
 #if LORA_RX_FORENSICS
+        _lora_rx_fragments++;
         _lora_rx_forensic("FRAGMENT", forensic_started_ms, forensic_prev_rx_ms);
 #endif
         /* A fragment. Hand back every byte read, with no RSSI claimed, so the caller counts it as

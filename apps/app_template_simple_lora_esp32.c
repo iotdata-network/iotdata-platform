@@ -1095,6 +1095,18 @@ static void _iapp_node_status(__attribute__((unused)) const uint16_t station, io
    packet. The station and the sequence come out of the frame's own header rather than from the
    node, so what is recorded is what went on the air and not what we meant to send. */
 static bool _iapp_node_transmit(const uint8_t *const packet, const size_t len) {
+    /* OFF THE AIR ON PURPOSE (iotdata_node_offline.h), so that a pair of other nodes can be read
+       without this one's reports and offers interleaved through the log. It is withheld HERE, at the
+       one place a frame reaches the radio, rather than at each of the dozen callers that build one:
+       a silence enforced per caller is a silence with a hole in it, and the hole is whichever path
+       got added last.
+       REPORTED AS A SUCCESSFUL SEND, which is the one subtle part. The node did everything asked of
+       it and the frame did not fly for a reason this node chose -- so the callers' accounting stays
+       truthful about their own behaviour, and the withheld count (`diag offline`) is where the air's
+       truth lives. Returning false here would have every caller log a transmit FAILURE and several
+       of them retry, which would be a fault injected rather than a node made quiet. */
+    if (iotdata_node_offline_withholds((uint32_t)hw_time_ms()))
+        return true;
     const bool ok = lora_write_complete(packet, len, /*wait_complete=*/true) == ESP_OK;
     if (len >= IOTDATA_MIN_PACKET_SIZE)
         iotdata_node_diagnostics_frame_tx((uint16_t)(((uint16_t)(packet[0] & 0x0F) << 8) | packet[1]), (uint16_t)(((uint16_t)packet[2] << 8) | packet[3]), packet, len, ok ? IOTDATA_NODE_BB_FT_SENT : IOTDATA_NODE_BB_FT_FAILED, 0);
@@ -1233,6 +1245,14 @@ static void iapp_node_receive(iapp_state_t *const as) {
     }
     iotdata_node_window_end(n);
     ESP_LOGI(__tag_iapp, "receive: window closed (%u frame(s) heard, %u for us)", frames, acted);
+    /* AND THE RADIO'S OWN TALLY, once a window, because a sensor has no console and no ctrl channel
+       and its serial log is the only thing a run collects. Cumulative since boot, so a reader takes
+       the difference across a transfer -- and the FAULTS ARRIVE WITH THEIR DENOMINATOR, which is
+       the whole point: "6 fragments" is an anecdote, "6 in 1_400 reads" is a measurement. */
+    {
+        char radio[160];
+        ESP_LOGI(__tag_iapp, "%s", lora_rx_health_str(radio, sizeof(radio)));
+    }
 
     if (reboot) {
         ESP_LOGW(__tag_iapp, "node: REBOOT commanded -- restarting");
@@ -1289,6 +1309,11 @@ static bool iapp_init(iapp_state_t *const as) {
 
     if (!iotdata_node_platform_diagnostics_begin(_iapp_emit_log))
         ESP_LOGW(__tag_iapp, "diag: the recorder did not start");
+    /* AND WHERE A TRACE LINE GOES (`diag trace on`). Set beside the recorder because the two mount
+       on the same pair of frame hooks, and set UNCONDITIONALLY -- the recorder failing to start
+       says the blackbox has no store, which has nothing to do with whether somebody at a console
+       wants to watch frames go past on a node they are debugging. */
+    iotdata_node_trace_emitter(_iapp_emit_log);
 
     iotdata_node_t *const node = &as->operating->node;
 
@@ -1571,6 +1596,44 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
 
     const uint32_t awake_ms = hw_time_ms() - start_ms;
     uint32_t sleep_ms = 0;
+    /* AND IT IS ASKED BEFORE THE LIGHT/DEEP BRANCH, WHICH IS A FIX (2026-12-14).
+     *
+     * This block used to sit inside the `else` below, and the comment inside it claimed it was "the
+     * one place every ordinary sleep passes through". It was not: the LIGHT sleep branch is directly
+     * above and consulted nothing. **The bench builds NO_SLEEP_DEEP=1**, so the bench only ever
+     * takes the light branch -- which means a console lock could not hold a node awake on the one
+     * set of hardware every system test runs on, while working correctly on a release image.
+     *
+     * MEASURED, not reasoned: sensor2 with `lock 300` held logged `sleep light 30000ms` at 93.9s of
+     * uptime, 206 seconds before that lock was due to expire. Found while checking whether a locked
+     * sensor can be used as a radio-test sender (iotdata-testing/doc/radio.md).
+     *
+     * IT IS THE SAME SHAPE AS THE OFFERS-TABLE BUG: a bench-only build path that bypasses logic the
+     * release path runs, so the bench can never find it and the comment above it says it cannot
+     * happen. Hoisting is the whole fix -- both paths now ask, which is what the note already said.
+     */
+    {
+        const char *why = NULL;
+        bool waited = false;
+        while (iotdata_node_sleep_inhibited((uint32_t)hw_time_ms(), &why)) {
+            if (!waited) {
+                ESP_LOGW(__tag_iapp, "sleep: NOT ALLOWED (%s) -- deferring", (why != NULL) ? why : "unnamed");
+                waited = true;
+            }
+            /* THE SAME WORK THE AWAKE LOOP DOES: held awake and doing nothing is the one outcome
+               nobody wants. The radio is already stopped by the cycle above on BOTH paths, so a node
+               held here is deaf and a transfer can only stall -- see I.54. Ticking the transfer is
+               what lets its own stall tolerance expire so this loop can end. */
+            iotdata_node_diagnostics_tick((uint32_t)hw_time_ms());
+            if (as->running->console_up)
+                iotdata_node_console_tick((uint32_t)hw_time_ms());
+            _iapp_content_event(iotdata_node_content_tick(&_iapp_content, (uint32_t)hw_time_ms()));
+            _iapp_content_transfer_tick((uint32_t)hw_time_ms());
+            hw_delay_ms_yieldable(10);
+        }
+        if (waited)
+            ESP_LOGI(__tag_iapp, "sleep: allowed again -- sleeping as normal");
+    }
     if (!deep) {
         if (ad->func_sleep && ad->func_sleep(&app_state, node, &sleep_ms, start_ms, awake_ms, false) != IAPP_EV_OK)
             return false;
@@ -1581,54 +1644,17 @@ static bool iapp_sleep(iapp_state_t *const as, const uint32_t start_ms, bool dee
         hw_delay_ms_yieldable(CONSOLE_DRAIN_MS);
         hw_delay_ms_yieldable(iapp_sleep_remaining(as, start_ms, awake_ms + sleep_ms));
     } else {
-        /* THE LOCK IS CONSULTED AT THE DECISION TO SLEEP, and not only by the loops that lead here.
-           Those loops extend while a lock is held, which is what keeps a conversation alive -- but a
-           guard placed only there is a guard that the NEXT path to sleep will not have. This is the
-           one place every ordinary sleep passes through, so this is where "am I blocked?" belongs.
-           Asked BEFORE func_sleep so the cycle's arithmetic is computed once the node is actually
-           free to go, rather than against an instant the lock then invalidated.
+        /* THE LOCK IS CONSULTED ABOVE, before this branch -- see the note there. It used to be asked
+           HERE, in this branch only, under a comment claiming it was "the one place every ordinary
+           sleep passes through"; the light branch above was the counter-example and the bench only
+           ever takes that one. Both paths now ask, once, before either runs, so the arithmetic in
+           func_sleep is still computed only once the node is actually free to go.
 
-           NOT ON THE BROWNOUT PATH, DELIBERATELY. The other esp_deep_sleep() in this file is the
-           brownout guard, and that sleep means the supply is already failing. Honouring a console
-           lock there would hold a node awake precisely when staying awake is what harms it -- so a
-           brownout sleeps through a lock, and the lock expires on its own while it does. */
-        {
-            const char *why = NULL;
-            bool waited = false;
-            while (iotdata_node_sleep_inhibited((uint32_t)hw_time_ms(), &why)) {
-                if (!waited) {
-                    ESP_LOGW(__tag_iapp, "sleep: NOT ALLOWED (%s) -- deferring", (why != NULL) ? why : "unnamed");
-                    waited = true;
-                }
-                /* THE SAME WORK THE AWAKE LOOP DOES, for the reason in the note on that loop: held
-                   awake and doing nothing is the one outcome nobody wants. */
-                iotdata_node_diagnostics_tick((uint32_t)hw_time_ms());
-                if (as->running->console_up)
-                    iotdata_node_console_tick((uint32_t)hw_time_ms());
-                _iapp_content_event(iotdata_node_content_tick(&_iapp_content, (uint32_t)hw_time_ms()));
-                /* AND THE TRANSFER, WITHOUT WHICH THIS LOOP CANNOT END -- found by reading, 2026-12-12,
-                   and the bench cannot reach it (I.54). A transfer in flight is an INHIBITOR, so it is
-                   one of the things that puts us in this loop; `active` is a plain flag that only
-                   iotdata_node_content_transfer_tick() ever clears; and that tick was not called here.
-                   So a transfer still live when the cycle ended held the node in this loop with no
-                   path out of it: awake, powered, radio already stopped by lora_stop() above, and
-                   nothing able to time the transfer out. On a battery node that is a hang, not a
-                   delay. Ticking it lets its own stall tolerance expire and the loop exits.
-                   IT CANNOT TRANSMIT FROM HERE, which is what makes this safe to call on a path with
-                   the radio down: _iapp_content_ask refuses unless the receive window has room left
-                   in it, and at the sleep decision the window is shut, so window_left_ms answers 0.
-                   Without that guard this call would try to air a re-ask into a stopped radio -- the
-                   same fault the console lock's note records as `uart driver error` from a locked
-                   sensor writing to a UART that did not exist yet.
-                   THIS IS A MITIGATION AND NOT THE FIX. It bounds the hang; it does not make the
-                   transfer work, because a held node here is DEAF and the transfer can only stall.
-                   I.54 sets out the two shapes of the real answer, which is a design choice. */
-                _iapp_content_transfer_tick((uint32_t)hw_time_ms());
-                hw_delay_ms_yieldable(10);
-            }
-            if (waited)
-                ESP_LOGI(__tag_iapp, "sleep: allowed again -- sleeping as normal");
-        }
+           NOT ON THE BROWNOUT PATH, DELIBERATELY, and that is still true of the hoisted block. The
+           other esp_deep_sleep() in this file is the brownout guard, and that sleep means the supply
+           is already failing. Honouring a console lock there would hold a node awake precisely when
+           staying awake is what harms it -- so a brownout sleeps through a lock, and the lock
+           expires on its own while it does. */
         if (ad->func_sleep && ad->func_sleep(&app_state, node, &sleep_ms, start_ms, awake_ms, true) != IAPP_EV_OK)
             return false;
         iapp_cycle_elapsed(as, awake_ms, sleep_ms);

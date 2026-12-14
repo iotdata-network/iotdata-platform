@@ -31,7 +31,18 @@
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
 #include "iotdata_node_diagnostics_power.h"
+/* THE DECODED FRAME TRACE COMES FIRST, and the ordering is load-bearing rather than tidy:
+   iotdata_node_diagnostics_frame.h mounts the trace behind `#ifdef IOTDATA_NODE_TRACE_H`, so an
+   include placed AFTER it compiles perfectly and traces nothing whatsoever. I made exactly that
+   mistake while writing this, which is why the static assert below exists rather than a comment
+   asking the next person to be careful. */
+/* the MESH frame family, which the trace names so that a beacon does not read as corruption. A
+   library header, self-contained, header-only -- and it must precede the trace for the same reason
+   the trace precedes the frame hooks. */
+#include "iotdata_mesh.h"
+#include "iotdata_node_trace.h"
 #include "iotdata_node_diagnostics_frame.h"
+_Static_assert(IOTDATA_NODE_TRACE_HOOKED, "iotdata_node_trace.h must be included BEFORE iotdata_node_diagnostics_frame.h or the trace is silently inert");
 #include "iotdata_node_diagnostics_node.h"
 #include "iotdata_node_settings.h"
 
@@ -46,6 +57,10 @@
    That is the include-order-is-the-dependency-graph rule doing its job, and the reason the guard is
    the module's own macro rather than a platform #if. */
 #include "iotdata_node_drop.h"
+/* AND `diag offline` BY THE SAME RULE, for the same reason, in the same place: the module before the
+   console that exposes it. It is next to `drop` because the two are siblings -- deliberate faults
+   you ask a node to inflict on itself so that a test can see something. */
+#include "iotdata_node_offline.h"
 #include "iotdata_node_console_diagnostics.h"
 #include "iotdata_node_console_content.h"
 

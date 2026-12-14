@@ -87,48 +87,9 @@ static inline void iotdata_node_diagnostics_filter(const int argc, char **const 
    callers is a seam the other cannot reach -- and the module is included before this file, so the
    control handler could not see it here at all. */
 
-static inline void iotdata_node_diagnostics_send(const int argc, char **const argv) {
-    uint8_t raw[IOTDATA_MAX_PACKET_SIZE];
-    size_t len = 0;
-    if (_iotdata_node_diagnostics_inject == NULL) {
-        _iotdata_node_diagnostics_say("diag send: this node registered no transmitter");
-        return;
-    }
-    if (argc >= 4 && !strcmp(argv[2], "raw")) {
-        /* EXACT BYTES, for when the pattern matters -- a header to make the far end decode it, or a
-           byte sequence a previous capture showed going wrong. */
-        const char *h = argv[3];
-        while (h[0] != '\0' && h[1] != '\0' && len < sizeof(raw)) {
-            char byte[3] = { h[0], h[1], '\0' };
-            char *end = NULL;
-            const unsigned long v = strtoul(byte, &end, 16);
-            if (end != byte + 2) {
-                _iotdata_node_diagnostics_say("diag send raw: not hex");
-                return;
-            }
-            raw[len++] = (uint8_t)v;
-            h += 2;
-        }
-        if (len == 0u) {
-            _iotdata_node_diagnostics_say("diag send raw: <hex> with no 0x and an even number of digits");
-            return;
-        }
-    } else if (argc >= 3) {
-        const unsigned long want = strtoul(argv[2], NULL, 10);
-        if (want == 0u || want > sizeof(raw)) {
-            _iotdata_node_diagnostics_say(snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: 1..%u bytes", (unsigned)sizeof(raw)));
-            return;
-        }
-        for (len = 0; len < (size_t)want; len++)
-            raw[len] = _iotdata_node_diagnostics_fill(len);
-    } else {
-        _iotdata_node_diagnostics_say("diag send: <bytes> | raw <hex>");
-        return;
-    }
-    const bool ok = _iotdata_node_diagnostics_inject(raw, len);
-    _iotdata_node_diagnostics_say(
-        snprintf_inline(_iotdata_node_diagnostics_line, sizeof(_iotdata_node_diagnostics_line), "diag send: %u byte(s) %s -- first=%02X last=%02X", (unsigned)len, ok ? "handed to the radio" : "REFUSED by the radio", raw[0], raw[len - 1]));
-}
+/* `diag send` -- THE GRAMMAR MOVED TO iotdata_node_diagnostics.h (2026-12-14), beside the burst
+ * state it drives, so the gateway's MQTT door can reach it without including a console header.
+ * The console still owns the VERB; it no longer owns the parse. */
 
 /* `diag drop` -- THE DELIBERATE-LOSS RULES (iotdata_node_drop.h), AT A CONSOLE.
  *
@@ -150,7 +111,38 @@ static inline void iotdata_node_diagnostics_drop(const int argc, char **const ar
 }
 #endif
 
-static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) const uint32_t now_ms, const int argc, char **const argv) {
+#ifdef IOTDATA_NODE_OFFLINE_H
+/* `diag offline` -- TAKE THIS NODE OFF THE AIR (iotdata_node_offline.h), AT A CONSOLE.
+ *
+ * `forever` IS SPELT OUT AND IS NOT THE DEFAULT, which is the whole of the grammar's opinion. A
+ * bare `diag offline` with no duration would be the easiest thing to type and the easiest thing to
+ * walk away from, so a duration is required and an indefinite mute has to be ASKED for by name.
+ * The over-air door refuses `forever` outright -- see the module's header for why nothing could
+ * deliver the command that undid it.
+ *
+ * AND IT ALWAYS REPORTS THE RESULTING STATE rather than acknowledging the instruction, so that
+ * `diag offline` with no argument is a safe way to ask "am I muted, and for how much longer". */
+static inline void iotdata_node_diagnostics_offline(const int argc, char **const argv, const uint32_t now_ms) {
+    char buf[96];
+    if (argc >= 3) {
+        if (!strcmp(argv[2], "online"))
+            iotdata_node_offline_clear();
+        else if (!strcmp(argv[2], "forever"))
+            iotdata_node_offline_set(IOTDATA_NODE_OFFLINE_FOREVER, now_ms);
+        else {
+            const long s = strtol(argv[2], NULL, 10);
+            if (s <= 0 || s > 86400) {
+                _iotdata_node_diagnostics_say("offline: a duration in seconds (1-86400), `forever`, or `online`");
+                return;
+            }
+            iotdata_node_offline_set((uint32_t)s, now_ms);
+        }
+    }
+    _iotdata_node_diagnostics_say(iotdata_node_offline_str(buf, sizeof(buf), now_ms));
+}
+#endif
+
+static inline bool iotdata_node_diagnostics_console(const uint32_t now_ms, const int argc, char **const argv) {
     if (argc >= 2 && argv) {
         if (!strcmp(argv[1], "stat"))
             iotdata_node_diagnostics_stat();
@@ -160,10 +152,39 @@ static inline bool iotdata_node_diagnostics_console(__attribute__((unused)) cons
         } else if (!strcmp(argv[1], "filter"))
             iotdata_node_diagnostics_filter(argc, argv);
         else if (!strcmp(argv[1], "send"))
-            iotdata_node_diagnostics_send(argc, argv);
+            iotdata_node_diagnostics_send(argc, argv, now_ms);
 #ifdef IOTDATA_NODE_DROP_H
         else if (!strcmp(argv[1], "drop"))
             iotdata_node_diagnostics_drop(argc, argv);
+#endif
+#ifdef IOTDATA_NODE_TRACE_H
+        else if (!strcmp(argv[1], "trace")) {
+            /* `diag trace` WITH NO ARGUMENT REPORTS rather than toggling, for the same reason
+               `diag offline` does: a bare verb should be safe to type when what you want is to know
+               the state. The line count is included because it is the cheap proof that the trace is
+               actually seeing frames -- a trace switched on at a node whose radio is stopped prints
+               nothing, and "nothing" needs telling apart from "off". */
+            char buf[64];
+            if (argc >= 3 && !strcmp(argv[2], "on"))
+                iotdata_node_trace_set(true);
+            else if (argc >= 3 && !strcmp(argv[2], "off"))
+                iotdata_node_trace_set(false);
+            (void)snprintf(buf, sizeof(buf), "trace: %s, %" PRIu32 " line(s) so far", iotdata_node_trace_enabled() ? "ON" : "off", iotdata_node_trace_lines());
+            _iotdata_node_diagnostics_say(buf);
+        }
+#endif
+#ifdef IOTDATA_NODE_OFFLINE_H
+        else if (!strcmp(argv[1], "offline") || !strcmp(argv[1], "online")) {
+            /* BOTH WORDS REACH THE SAME HANDLER, because `diag online` is what somebody types when
+               they want the node back and should not have to remember that the state is spelt the
+               other way. `online` with no argument is rewritten into the clearing form. */
+            if (!strcmp(argv[1], "online")) {
+                iotdata_node_offline_clear();
+                char buf[96];
+                _iotdata_node_diagnostics_say(iotdata_node_offline_str(buf, sizeof(buf), now_ms));
+            } else
+                iotdata_node_diagnostics_offline(argc, argv, now_ms);
+        }
 #endif
         else if (!strcmp(argv[1], "panic")) {
             /* DELIBERATELY CRASH THIS NODE, which is a diagnostic and not a prank (I.12). The one

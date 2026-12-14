@@ -717,6 +717,17 @@ static inline bool iotdata_node_bind(iotdata_node_t *const n, iotdata_node_state
 static inline void iotdata_node_init(iotdata_node_t *const n, const uint16_t station, iotdata_node_state_t *const state, const uint32_t tag) {
     assert(n);
     *n = (iotdata_node_t){ .station = station };
+#ifdef IOTDATA_NODE_DIAGNOSTICS_H
+    /* AND THE RECORDER IS TOLD, because the burst sender's probe frames must name their sender in
+       their PAYLOAD: a probe is a DOWN frame, and in a DOWN frame the header's station field is the
+       ADDRESSEE, so the sender is anonymous on the wire (see THE BURST in
+       iotdata_node_diagnostics.h). MIRRORED AT THE THREE PLACES THE STATION IS EVER SET -- here,
+       _restore and _adopt -- rather than registered by each application at startup: a registration
+       can be forgotten by a new application and goes stale the moment a station is adopted over the
+       air, and both failures are silent in the one direction that matters -- a thousand probes
+       claiming to come from station 0x000. */
+    iotdata_node_diagnostics_station_set(station);
+#endif
     (void)iotdata_node_bind(n, state, tag);
 }
 
@@ -735,6 +746,9 @@ static inline bool iotdata_node_station_restore(iotdata_node_t *const n, const i
         if (station == n->station || station == 0u || station >= IOTDATA_STATION_MAX)
             return false;
         n->station = station;
+#ifdef IOTDATA_NODE_DIAGNOSTICS_H
+        iotdata_node_diagnostics_station_set(station); /* see iotdata_node_init() for why */
+#endif
         return true;
     }
     return false;
@@ -744,6 +758,9 @@ static inline bool iotdata_node_station_adopt(iotdata_node_t *const n, const uin
     assert(n);
     if (station != n->station && station != 0u && station < IOTDATA_STATION_MAX) {
         n->station = station;
+#ifdef IOTDATA_NODE_DIAGNOSTICS_H
+        iotdata_node_diagnostics_station_set(station); /* see iotdata_node_init() for why */
+#endif
         n->sequence = 0;
         if (n->state)
             (void)iotdata_node_state_flush(n->state);
