@@ -226,7 +226,7 @@ static inline bool _filestore_esp32_resume(void *const ctx, const uint32_t id, c
         return false;
     uint32_t size = 0u;
     if (!_filestore_esp32_size(id, &size) || size > total)
-        return false; /* nothing there, or more there than the manifest promised: not resumable */
+        return false;                 /* nothing there, or more there than the manifest promised: not resumable */
     _filestore_esp32_release(fs, id); /* a reader of it holds an offset that is about to move */
     _filestore_esp32_wr_close(fs);    /* one insert at a time, as `create` has it */
     char path[FILESTORE_ESP32_PATH_MAX];

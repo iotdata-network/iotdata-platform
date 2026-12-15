@@ -622,8 +622,7 @@ static inline iotdata_node_control_result_t iotdata_node_content_control(const u
            verbs are one letter apart in a log and could not be further apart in effect. */
         uint32_t total = 0u, held = 0u;
         const bool bytes = iotdata_node_content_stat(c, id, &total, &held);
-        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " offer forgotten%s -- %s", id, (was == 1) ? " (ours; its sidecar too, so a restart will not bring it back)" : "",
-                                          bytes ? "the bytes are KEPT" : "nothing was held under it");
+        _IOTDATA_NODE_CONTENT_CONTROL_SAY("content: %06" PRIx32 " offer forgotten%s -- %s", id, (was == 1) ? " (ours; its sidecar too, so a restart will not bring it back)" : "", bytes ? "the bytes are KEPT" : "nothing was held under it");
         /* AND IT DOES NOT STOP A TRANSFER, WHICH AN OPERATOR WOULD REASONABLY ASSUME IT DID. Nothing
            breaks -- `transfer_begin` COPIES the size and hash it was given, so a fetch in flight
            verifies against its own copy and completes whatever happens to the row -- but it then

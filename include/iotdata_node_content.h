@@ -572,8 +572,8 @@ static inline iotdata_node_content_status_t iotdata_node_content_insert_begin(io
 static inline iotdata_node_content_status_t iotdata_node_content_insert_resume(iotdata_node_content_t *const c, const uint32_t id, const uint32_t scratch, const uint32_t size, const uint64_t crc, const uint32_t stall_s,
                                                                                const uint32_t now_ms) {
     if (c == NULL || c->backend == NULL || c->backend->resume == NULL || c->backend->read == NULL)
-        return IOTDATA_NODE_CONTENT_ERR_STATE; /* a store that cannot reopen is not a failure: the
-                                                  caller starts the object again */
+        return IOTDATA_NODE_CONTENT_ERR_STATE;         /* a store that cannot reopen is not a failure: the
+                                                          caller starts the object again */
     if (c->rx.active || _iotdata_node_content_busy(c)) /* THE ONE ACTIVE JOB RULE, unchanged */
         return IOTDATA_NODE_CONTENT_ERR_STATE;
     if (!iotdata_node_content_id_is_valid(id) || !iotdata_node_content_id_is_scratch(scratch))

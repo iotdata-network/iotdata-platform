@@ -644,11 +644,10 @@ static inline bool iotdata_node_diagnostics_pump(void) {
    would move three working blocks to make one new one read in sequence. */
 static inline void _iotdata_node_diagnostics_burst_tick(uint32_t now_ms);
 
-
 static inline void iotdata_node_diagnostics_tick(const uint32_t now_ms) {
-    _iotdata_node_diagnostics_tick(now_ms);          /* the clock, and the pool's guard bands */
-    (void)iotdata_node_diagnostics_pump();           /* and one chunk of a dump, if one is running */
-    _iotdata_node_diagnostics_burst_tick(now_ms);    /* and one probe frame, if a burst is armed */
+    _iotdata_node_diagnostics_tick(now_ms);       /* the clock, and the pool's guard bands */
+    (void)iotdata_node_diagnostics_pump();        /* and one chunk of a dump, if one is running */
+    _iotdata_node_diagnostics_burst_tick(now_ms); /* and one probe frame, if a burst is armed */
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -774,17 +773,17 @@ static inline uint8_t _iotdata_node_diagnostics_fill(const size_t i) {
  * The `refused` count is why that is safe to say.
  */
 
-#define IOTDATA_NODE_DIAGNOSTICS_BURST_MAX      1000u  /* frames in one burst                      */
-#define IOTDATA_NODE_DIAGNOSTICS_BURST_GAP_MAX  60000u /* ms between them                          */
-#define IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE    4u     /* sender station BE16, then index BE16     */
-#define IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET  0xFFFFu
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_MAX     1000u  /* frames in one burst                      */
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_GAP_MAX 60000u /* ms between them                          */
+#define IOTDATA_NODE_DIAGNOSTICS_BURST_PROBE   4u     /* sender station BE16, then index BE16     */
+#define IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET 0xFFFFu
 
 typedef struct {
     uint16_t armed, sent, refused; /* the DENOMINATOR, and the two ways a frame leaves */
     uint16_t size;                 /* bytes per frame, as asked for                    */
     uint16_t wire;                 /* and as it actually came out -- see below         */
     uint16_t gap_ms;
-    uint16_t to;                   /* addressee; _STATION_UNSET means the RAW form     */
+    uint16_t to; /* addressee; _STATION_UNSET means the RAW form     */
     uint32_t next_ms;
     bool running;
 } iotdata_node_diagnostics_burst_t;
@@ -922,8 +921,8 @@ static inline const char *iotdata_node_diagnostics_burst_str(char *const out, co
     asked[0] = '\0';
     if (b->wire != 0u && b->wire != b->size)
         (void)snprintf(asked, sizeof(asked), " (asked %ub)", (unsigned)b->size);
-    (void)snprintf(out, size, "burst: %s, armed %u, sent %u, refused %u, %ub%s every %ums -- %s", who, (unsigned)b->armed, (unsigned)b->sent, (unsigned)b->refused,
-                   (unsigned)(b->wire != 0u ? b->wire : b->size), asked, (unsigned)b->gap_ms, b->running ? "RUNNING" : "done");
+    (void)snprintf(out, size, "burst: %s, armed %u, sent %u, refused %u, %ub%s every %ums -- %s", who, (unsigned)b->armed, (unsigned)b->sent, (unsigned)b->refused, (unsigned)(b->wire != 0u ? b->wire : b->size), asked, (unsigned)b->gap_ms,
+                   b->running ? "RUNNING" : "done");
     return out;
 }
 

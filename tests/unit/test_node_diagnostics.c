@@ -34,7 +34,7 @@
 
 #define IOTDATA_NODE_BLACKBOX_IMPLEMENTATION
 #include "iotdata_node_diagnostics.h"
-#include "iotdata_node_diagnostics_power.h"   /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
+#include "iotdata_node_diagnostics_power.h" /* a SECOND tag to filter on: one mandatory addition, which is what the filter words need to be testable at all */
 /* THE DELIBERATE-LOSS MODULE, BEFORE THE CONSOLE THAT COMPOSES ITS VERB. `diag drop` is guarded on
    this header's own include guard rather than on a platform #if (the seam contract), so the include
    ORDER is the dependency -- and a suite that included it afterwards would compile, run, and find

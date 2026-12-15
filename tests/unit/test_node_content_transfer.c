@@ -984,7 +984,6 @@ static void test_the_transfer_policy_is_configurable_and_cannot_break_the_retry(
     CHECK(!iotdata_node_content_transfer_due(NULL, now_ms), "and neither is one that does not exist");
 }
 
-
 /* ------------------------------------------------------------------------------------------- */
 
 /* OPPORTUNISM, AND THE CLAIM IS THE DIFFERENCE BETWEEN THE TWO DOORS. Two nodes fetch the same
@@ -1029,8 +1028,7 @@ static void test_overhearing_an_answer_meant_for_somebody_else(void) {
     CHECK(iotdata_node_content_tick(&fetcher, now_ms) == IOTDATA_NODE_CONTENT_EVENT_ARRIVED, "and the object lands, whole, on bytes we never asked for");
     uint64_t got = 0u;
     uint32_t glen = 0u;
-    CHECK(iotdata_node_content_checksum(&fetcher, ID_SMALL, &got, &glen) == IOTDATA_NODE_CONTENT_OK && glen == 128u && got == want,
-          "with the checksum the manifest promised -- which is what keeps a snarf honest, not the tag");
+    CHECK(iotdata_node_content_checksum(&fetcher, ID_SMALL, &got, &glen) == IOTDATA_NODE_CONTENT_OK && glen == 128u && got == want, "with the checksum the manifest promised -- which is what keeps a snarf honest, not the tag");
 }
 
 /* AND IT IS SAFE TO OFFER EVERY FOREIGN FRAME TO, which is what makes it usable from a dispatcher's

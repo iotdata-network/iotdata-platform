@@ -581,8 +581,7 @@ static iotdata_node_content_status_t _iapp_content_fetch(const uint32_t id, cons
      * the numbers: it was the difference between a transfer that completed and one that did not,
      * and the old suffix said "configured" in both cases because every row reads as stated. */
     ESP_LOGI(__tag_iapp, "content: pacing -- re-ask %" PRIu32 "s, round trip %" PRIu32 "s, store patience %" PRIu32 "s (cycle %" PRIu32 "s%s)", iotdata_node_content_transfer_reask_s(&_iapp_transfer),
-             iotdata_node_content_transfer_roundtrip_s(&_iapp_transfer), iotdata_node_content_transfer_stall_s(&_iapp_transfer), cycle_s,
-             raised ? ", raised to what a window allows" : ", as configured");
+             iotdata_node_content_transfer_roundtrip_s(&_iapp_transfer), iotdata_node_content_transfer_stall_s(&_iapp_transfer), cycle_s, raised ? ", raised to what a window allows" : ", as configured");
     const iotdata_node_content_status_t rc = iotdata_node_content_transfer_begin(&_iapp_transfer, &_iapp_content, id, m->size, m->hash, now_ms);
     if (rc != IOTDATA_NODE_CONTENT_OK)
         return rc;
@@ -615,8 +614,8 @@ static void _iapp_content_transfer_tick(const uint32_t now_ms) {
            against `chunks` would otherwise find arithmetic that does not close. It also rules the
            snarf door in or out when a transfer goes wrong, which took a journal and two logs to do
            the first time. */
-        ESP_LOGI(__tag_iapp, "content: transfer of %06" PRIx32 " ended (asked %" PRIu32 ", served %" PRIu32 ", snarfed %" PRIu32 ", chunks %" PRIu32 ", skipped %" PRIu32 ", stale %" PRIu32 ")", _iapp_transfer.id,
-                 _iapp_transfer.stat_asked, _iapp_transfer.stat_served, _iapp_transfer.stat_snarfed, _iapp_transfer.stat_chunks, _iapp_transfer.stat_skipped, _iapp_transfer.stat_stale);
+        ESP_LOGI(__tag_iapp, "content: transfer of %06" PRIx32 " ended (asked %" PRIu32 ", served %" PRIu32 ", snarfed %" PRIu32 ", chunks %" PRIu32 ", skipped %" PRIu32 ", stale %" PRIu32 ")", _iapp_transfer.id, _iapp_transfer.stat_asked,
+                 _iapp_transfer.stat_served, _iapp_transfer.stat_snarfed, _iapp_transfer.stat_chunks, _iapp_transfer.stat_skipped, _iapp_transfer.stat_stale);
         return;
     }
     /* THE HOLDER HAS TOLD US, REPEATEDLY, THAT IT HAS NONE OF IT -- I.56. Three refusals a round
@@ -722,8 +721,7 @@ static void _iapp_node_content_overheard(const uint8_t *const val, const uint8_t
         return;
     uint32_t have = 0u, want = 0u;
     iotdata_node_content_insert_progress(&_iapp_content, NULL, &have, &want);
-    ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " snarfed %" PRIu32 " chunk(s) from somebody else's answer -- %" PRIu32 " of %" PRIu32 " bytes, free of charge", _iapp_transfer.id,
-             _iapp_transfer.stat_chunks - before, have, want);
+    ESP_LOGI(__tag_iapp, "content: %06" PRIx32 " snarfed %" PRIu32 " chunk(s) from somebody else's answer -- %" PRIu32 " of %" PRIu32 " bytes, free of charge", _iapp_transfer.id, _iapp_transfer.stat_chunks - before, have, want);
 }
 
 static int _iapp_node_content_inventory(uint8_t *const buf, const size_t size, const uint8_t *const sel, const uint8_t sellen, iotdata_node_partial_t *const p) {
@@ -1552,8 +1550,7 @@ static bool iapp_init(iapp_state_t *const as) {
              * every case the object is simply fetched again, which costs airtime and cannot corrupt
              * anything -- the reason `insert_resume()` re-sums rather than trusting a retained crc. */
             if (!cold_boot && _iapp_insert_keep.magic == IAPP_INSERT_KEEP_MAGIC && iotdata_node_content_transfer_active(&_iapp_transfer)) {
-                const iotdata_node_content_status_t rrc =
-                    iotdata_node_content_insert_resume(&_iapp_content, _iapp_insert_keep.id, _iapp_insert_keep.scratch, _iapp_insert_keep.size, _iapp_insert_keep.crc, 0u, (uint32_t)hw_time_ms());
+                const iotdata_node_content_status_t rrc = iotdata_node_content_insert_resume(&_iapp_content, _iapp_insert_keep.id, _iapp_insert_keep.scratch, _iapp_insert_keep.size, _iapp_insert_keep.crc, 0u, (uint32_t)hw_time_ms());
                 if (rrc == IOTDATA_NODE_CONTENT_OK) {
                     uint32_t rid = 0u, rhave = 0u, rwant = 0u;
                     iotdata_node_content_insert_progress(&_iapp_content, &rid, &rhave, &rwant);

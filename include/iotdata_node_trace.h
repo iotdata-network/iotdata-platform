@@ -114,11 +114,20 @@ static inline size_t _iotdata_node_trace_content(char *const out, const size_t s
     }
     const char *name = "?";
     switch (kind) {
-    case IOTDATA_CONTENT_MANIFEST: name = "MANIFEST"; break;
-    case IOTDATA_CONTENT_RANGES: name = "RANGES"; break;
-    case IOTDATA_CONTENT_CHUNKS: name = "CHUNKS"; break;
-    case IOTDATA_CONTENT_INVENTORY: name = "INVENTORY"; break;
-    default: break;
+    case IOTDATA_CONTENT_MANIFEST:
+        name = "MANIFEST";
+        break;
+    case IOTDATA_CONTENT_RANGES:
+        name = "RANGES";
+        break;
+    case IOTDATA_CONTENT_CHUNKS:
+        name = "CHUNKS";
+        break;
+    case IOTDATA_CONTENT_INVENTORY:
+        name = "INVENTORY";
+        break;
+    default:
+        break;
     }
     at += (size_t)snprintf(out + at, (at < size) ? size - at : 0u, " %s/%06" PRIx32 " t%u", name, id, (unsigned)tag);
 
@@ -223,7 +232,7 @@ static inline void iotdata_node_trace_frame(void (*const emit)(const char *), co
         _iotdata_node_trace_lines++;
         return;
     }
-#endif /* IOTDATA_MESH_H -- and test_node_trace.c asserts a beacon IS named, so a translation unit
+#endif /* IOTDATA_MESH_H -- and test_node_trace.c asserts a beacon IS named, so a translation unit \
           that forgets iotdata_mesh.h fails a test rather than quietly mislabelling live traffic */
 
     static iotdata_decoder_t dec;

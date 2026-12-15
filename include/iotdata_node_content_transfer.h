@@ -613,8 +613,8 @@ static inline size_t iotdata_node_content_transfer_ask(iotdata_node_content_tran
  * where their progress happens to meet. That is a real limit and not a bug to be fixed here: see
  * content-assembly-is-sequential, and the 5 K rung is where its value gets measured rather than
  * assumed. */
-static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
-                                                                                 const bool overheard, const uint32_t now_ms) {
+static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen, const bool overheard,
+                                                                                  const uint32_t now_ms) {
     uint8_t kind = 0u, tag = 0u;
     uint32_t id = 0u;
     if (t == NULL || !t->active || c == NULL)
@@ -704,8 +704,7 @@ static inline iotdata_node_content_status_t _iotdata_node_content_transfer_chunk
 }
 
 /* AN ANSWER TO OUR OWN ASK. */
-static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
-                                                                                   const uint32_t now_ms) {
+static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chunks(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen, const uint32_t now_ms) {
     return _iotdata_node_content_transfer_chunks(t, c, val, vlen, false, now_ms);
 }
 
@@ -716,8 +715,7 @@ static inline iotdata_node_content_status_t iotdata_node_content_transfer_on_chu
  *
  * IT IS SAFE TO CALL ON EVERY FOREIGN FRAME, which is what makes it usable from a hot path: with no
  * transfer running it refuses on the first test, and for any other id it refuses on the third. */
-static inline iotdata_node_content_status_t iotdata_node_content_transfer_snarf(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen,
-                                                                               const uint32_t now_ms) {
+static inline iotdata_node_content_status_t iotdata_node_content_transfer_snarf(iotdata_node_content_transfer_t *const t, iotdata_node_content_t *const c, const uint8_t *const val, const size_t vlen, const uint32_t now_ms) {
     return _iotdata_node_content_transfer_chunks(t, c, val, vlen, true, now_ms);
 }
 

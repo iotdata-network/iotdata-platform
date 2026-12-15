@@ -135,16 +135,16 @@ static inline bool iotdata_node_config_content_changed(__attribute__((unused)) c
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CFGID_CONTENT_ENABLED           0x68
-#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED       0x69
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY    0x6A
-#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES    0x6B
+#define IOTDATA_NODE_CFGID_CONTENT_ENABLED              0x68
+#define IOTDATA_NODE_CFGID_CONTENT_OTA_ENABLED          0x69
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_DIRECTORY       0x6A
+#define IOTDATA_NODE_CFGID_CONTENT_FILE_MAX_BYTES       0x6B
 /* THE OFFERS POLICY, and it fills content's block exactly: 0x68-0x6F is eight ids and these are the
    last four of them. */
-#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_MAX        0x6C
-#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_ORIGIN_PCT 0x6D
-#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_EXPIRE_M   0x6E
-#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_FULL       0x6F
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_MAX           0x6C
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_ORIGIN_PCT    0x6D
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_EXPIRE_M      0x6E
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_FULL          0x6F
 /* AND CONTENT SPILLS INTO A SECOND BLOCK AT 0x70, which is the next free sixteen -- the shared
    blocks have been marching up in sixteens since 0x020 and nothing had reached 0x70 yet. It is
    deliberately not squeezed into BATT's spare three (0x65-0x67): a row in another subject's block
@@ -153,7 +153,7 @@ static inline bool iotdata_node_config_content_changed(__attribute__((unused)) c
  * IT IS ALSO KNOWN TO BE TEMPORARY. These ids are being refactored into SETTINGS with a recursive
  * KVR, which re-keys the whole space; until then a subject that outgrows its sixteen takes the next
  * free one rather than holding up the work that needed the row. (Matt, 2026-12-11.) */
-#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_DUP        0x70
+#define IOTDATA_NODE_CFGID_CONTENT_OFFERS_DUP           0x70
 /* AND THE TRANSFER HALF TAKES THE NEXT THREE. Content's second block (0x70) now carries the offers
    duplicate rule and the transfer timings together, which is a sixteen shared by two subjects -- it
    is the honest grouping until the SETTINGS/KVR refactor re-keys the space, and holding the work up
@@ -187,12 +187,12 @@ static inline bool iotdata_node_config_content_changed(__attribute__((unused)) c
       "when a cap bites: rule in the low nibble (0 refuse, 1 oldest, 2 newest) | 0x10 keep claimed | 0x20 keep held") \
     X(CONTENT_OFFERS_DUP, IOTDATA_NODE_CFGID_CONTENT_OFFERS_DUP, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_OFFERS_DUP, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
       "one file offered in several encodings: which packing to keep (0 all, 1 smallest, 2 largest, 3 first heard, 4 last heard)") \
-    X(CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_REASK_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
-      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "ask a holder again after this much quiet, seconds (0 = the build's)") \
-    X(CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_ROUNDTRIP_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
-      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "what one exchange needs, seconds -- the holder's drain tick, not the air (0 = the build's)") \
-    X(CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_STALL_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, \
-      IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, "abandon a transfer after this much quiet, seconds -- raised if it cannot admit two re-asks (0 = the build's)")
+    X(CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_REASK_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_REASK_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "ask a holder again after this much quiet, seconds (0 = the build's)") \
+    X(CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_ROUNDTRIP_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_ROUNDTRIP_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "what one exchange needs, seconds -- the holder's drain tick, not the air (0 = the build's)") \
+    X(CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CFGID_CONTENT_TRANSFER_STALL_S, U16, 0, 0xFFFF, IOTDATA_NODE_CONFIG_CONTENT_TRANSFER_STALL_S, IOTDATA_NODE_CONFIG_FLAG_NONE, NULL, IOTDATA_NODE_CONFIG_CONTENT_NOTIFY, \
+      "abandon a transfer after this much quiet, seconds -- raised if it cannot admit two re-asks (0 = the build's)")
 
 /* TWO SWITCHES AND NOT ONE, because holding a bundle and running it are different risks. A relay is
    a useful place to park a firmware image for the nodes behind it, and whether it HOLDS one is a

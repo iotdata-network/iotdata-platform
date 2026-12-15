@@ -138,8 +138,9 @@ static inline void iotdata_node_diagnostics_frame_rx(const uint16_t station, con
     if (_iotdata_node_diagnostics_ready)
         (void)iotdata_node_blackbox_frame_rx(&_iotdata_node_diagnostics_handle, station, sequence, rssi_dbm, buf, len, result);
 #ifdef IOTDATA_NODE_TRACE_H
-#define IOTDATA_NODE_TRACE_HOOKED 1 /* proof, for the umbrella's static assert, that the trace was
-                                       visible HERE and not merely included somewhere later */
+#define IOTDATA_NODE_TRACE_HOOKED \
+    1 /* proof, for the umbrella's static assert, that the trace was \
+         visible HERE and not merely included somewhere later */
     iotdata_node_trace_frame(_iotdata_node_trace_emit, false, station, sequence, rssi_dbm, buf, len);
 #endif
 }

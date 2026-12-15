@@ -1617,8 +1617,7 @@ static void test_a_revoke_lands_while_the_bytes_are_still_coming(void) {
 
     /* THE TRANSFER OBJECT ITSELF MUST NOT STILL BE ASKING for something nobody offers any more.
        Its own tick is what notices, exactly as it does for a store that timed the insert out. */
-    CHECK(!iotdata_node_content_transfer_tick(&s1->tx, &s1->content) || !iotdata_node_content_transfer_active(&s1->tx),
-          "and the revoked transfer is not left asking the air for an object that has been withdrawn");
+    CHECK(!iotdata_node_content_transfer_tick(&s1->tx, &s1->content) || !iotdata_node_content_transfer_active(&s1->tx), "and the revoked transfer is not left asking the air for an object that has been withdrawn");
 }
 
 static void test_a_node_is_told_over_the_air_to_offer_what_it_holds(void) {

@@ -57,8 +57,8 @@
 /* WHICH WAY. A mask rather than an enum, because `txrx` is a real and common thing to want -- the
    same rule aimed at both halves of one exchange -- and the alternative is two rules that have to
    be kept in step by hand. */
-#define IOTDATA_NODE_DROP_RX 0x1u
-#define IOTDATA_NODE_DROP_TX 0x2u
+#define IOTDATA_NODE_DROP_RX        0x1u
+#define IOTDATA_NODE_DROP_TX        0x2u
 
 /* WHICH MATCH TO TAKE, and the three are not interchangeable:
  *
@@ -226,11 +226,11 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
         return out;
     const iotdata_node_drop_rule_t *const r = &_iotdata_node_drop_rules[i];
     const char *const kind = (r->kind == (uint8_t)IOTDATA_NODE_DROP_KIND_ANY) ? "any"
-                             : (r->kind == IOTDATA_CONTENT_MANIFEST)         ? "manifest"
-                             : (r->kind == IOTDATA_CONTENT_RANGES)           ? "ranges"
-                             : (r->kind == IOTDATA_CONTENT_CHUNKS)           ? "chunks"
-                             : (r->kind == IOTDATA_CONTENT_INVENTORY)        ? "inventory"
-                                                                            : "?";
+                             : (r->kind == IOTDATA_CONTENT_MANIFEST)          ? "manifest"
+                             : (r->kind == IOTDATA_CONTENT_RANGES)            ? "ranges"
+                             : (r->kind == IOTDATA_CONTENT_CHUNKS)            ? "chunks"
+                             : (r->kind == IOTDATA_CONTENT_INVENTORY)         ? "inventory"
+                                                                              : "?";
     const char *const sel = (r->sel == IOTDATA_NODE_DROP_SEL_NTH) ? "nth" : (r->sel == IOTDATA_NODE_DROP_SEL_EVERY) ? "every" : "first";
     /* PLAIN `snprintf` AND NOT THE PLATFORM'S `snprintf_inline`, which is the one dependency this
        header deliberately does not take: console_diagnostics.h can rely on an app having pulled
@@ -245,8 +245,8 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
         (void)snprintf(chbuf, sizeof(chbuf), " chunk %" PRId32, r->chunk);
     else
         chbuf[0] = '\0';
-    (void)snprintf(out, size, "[%u] %s%s%s%s %s %s %u -- seen %" PRIu32 ", dropped %" PRIu32, i, ((r->dir & IOTDATA_NODE_DROP_RX) != 0u) ? "rx" : "",
-                   ((r->dir & IOTDATA_NODE_DROP_TX) != 0u) ? "tx" : "", idbuf, chbuf, kind, sel, (unsigned)r->n, r->seen, r->dropped);
+    (void)snprintf(out, size, "[%u] %s%s%s%s %s %s %u -- seen %" PRIu32 ", dropped %" PRIu32, i, ((r->dir & IOTDATA_NODE_DROP_RX) != 0u) ? "rx" : "", ((r->dir & IOTDATA_NODE_DROP_TX) != 0u) ? "tx" : "", idbuf, chbuf, kind, sel,
+                   (unsigned)r->n, r->seen, r->dropped);
     return out;
 }
 

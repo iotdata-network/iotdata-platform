@@ -785,13 +785,13 @@ static void _lora_rx_forensic(const char *const why, const uint32_t started_ms, 
  * ZEROES WHEN THE FORENSICS ARE COMPILED OUT, rather than refusing: a reader that has to ask
  * whether the instrument exists before asking what it says gets written once and wrong. */
 typedef struct {
-    uint32_t reads;     /* every read that returned bytes, fragments included */
-    uint32_t bytes;     /* every byte handed up, RSSI byte included           */
-    uint32_t fragments; /* a packet split across the inter-byte gap           */
-    uint32_t tails;     /* the remainder of a split packet, discarded         */
-    uint32_t rssi_floor;/* the RSSI byte was below the sensitivity floor      */
-    uint32_t filled;    /* the read filled the buffer: the frame is truncated */
-    uint32_t capped;    /* stopped at the protocol maximum: more frames queued */
+    uint32_t reads;      /* every read that returned bytes, fragments included */
+    uint32_t bytes;      /* every byte handed up, RSSI byte included           */
+    uint32_t fragments;  /* a packet split across the inter-byte gap           */
+    uint32_t tails;      /* the remainder of a split packet, discarded         */
+    uint32_t rssi_floor; /* the RSSI byte was below the sensitivity floor      */
+    uint32_t filled;     /* the read filled the buffer: the frame is truncated */
+    uint32_t capped;     /* stopped at the protocol maximum: more frames queued */
 } lora_rx_health_t;
 
 static inline void lora_rx_health(lora_rx_health_t *const out) {
@@ -815,8 +815,8 @@ static inline void lora_rx_health(lora_rx_health_t *const out) {
 static inline const char *lora_rx_health_str(char *const out, const size_t size) {
     lora_rx_health_t h;
     lora_rx_health(&h);
-    (void)snprintf(out, size, "radio: %" PRIu32 " read(s), %" PRIu32 " byte(s), %" PRIu32 " fragment(s), %" PRIu32 " tail(s), %" PRIu32 " rssi-floor, %" PRIu32 " filled, %" PRIu32 " capped", h.reads, h.bytes, h.fragments,
-                   h.tails, h.rssi_floor, h.filled, h.capped);
+    (void)snprintf(out, size, "radio: %" PRIu32 " read(s), %" PRIu32 " byte(s), %" PRIu32 " fragment(s), %" PRIu32 " tail(s), %" PRIu32 " rssi-floor, %" PRIu32 " filled, %" PRIu32 " capped", h.reads, h.bytes, h.fragments, h.tails,
+                   h.rssi_floor, h.filled, h.capped);
     return out;
 }
 
@@ -930,8 +930,7 @@ esp_err_t lora_read(uint8_t *const buf, const size_t max, int *const out_len, in
             char rssi_why[160];
             /* THE RAW BYTE IS THE POINT: a genuine wrap clusters in a narrow low range, mis-framed
                payload is scattered. The verdict is deliberately left open in the wording. */
-            (void)snprintf(rssi_why, sizeof(rssi_why), "RSSI BYTE BELOW THE FLOOR: raw=0x%02" PRIX8 " -> %ddBm, reported as 0dBm (wrapped strong signal, OR not an RSSI byte)", buf[total - 1],
-                           -(256 - (int)buf[total - 1]));
+            (void)snprintf(rssi_why, sizeof(rssi_why), "RSSI BYTE BELOW THE FLOOR: raw=0x%02" PRIX8 " -> %ddBm, reported as 0dBm (wrapped strong signal, OR not an RSSI byte)", buf[total - 1], -(256 - (int)buf[total - 1]));
             _lora_rx_forensic(rssi_why, forensic_started_ms, forensic_prev_rx_ms);
         }
 #endif

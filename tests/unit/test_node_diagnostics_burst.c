@@ -57,7 +57,7 @@ static int fails = 0;
 // and not the counters -- see the header note.
 // ------------------------------------------------------------------------------------------------------------------------
 
-#define RADIO_MAX 64
+#define RADIO_MAX    64
 static struct {
     uint8_t frame[RADIO_MAX][IOTDATA_MAX_PACKET_SIZE];
     size_t len[RADIO_MAX];
@@ -111,7 +111,8 @@ static void test_it_refuses_what_it_cannot_do(void) {
     CHECK(iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, 300u, 10u, 100u, 0u) != NULL, "a size past the protocol's own maximum is refused");
     CHECK(iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, 64u, 0u, 100u, 0u) != NULL, "a zero count is refused");
     CHECK(iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, 64u, 5000u, 100u, 0u) != NULL, "a count past the cap is refused");
-    CHECK(iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, 64u, 10u, 65000u, 0u) != NULL, "a gap past the cap is refused -- 65000 fits a u16 and still exceeds 60000, which is why the cap is below the type's own ceiling");
+    CHECK(iotdata_node_diagnostics_burst_arm(IOTDATA_NODE_DIAGNOSTICS_STATION_UNSET, 64u, 10u, 65000u, 0u) != NULL,
+          "a gap past the cap is refused -- 65000 fits a u16 and still exceeds 60000, which is why the cap is below the type's own ceiling");
     CHECK(!iotdata_node_diagnostics_burst_running(), "and NONE of those armed anything");
     CHECK(radio.count == 0u, "and nothing reached the radio");
 

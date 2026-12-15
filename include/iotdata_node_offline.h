@@ -133,8 +133,8 @@ static inline const char *iotdata_node_offline_str(char *const out, const size_t
     else if (_iotdata_node_offline.forever)
         (void)snprintf(out, size, "OFFLINE indefinitely, %" PRIu32 "s so far, %" PRIu32 " frame(s) withheld", (now_ms - _iotdata_node_offline.set_ms) / 1000u, _iotdata_node_offline.stat_muted);
     else
-        (void)snprintf(out, size, "OFFLINE, %" PRIu32 "s left of %" PRIu32 "s, %" PRIu32 " frame(s) withheld", (_iotdata_node_offline.until_ms - now_ms) / 1000u,
-                       (_iotdata_node_offline.until_ms - _iotdata_node_offline.set_ms) / 1000u, _iotdata_node_offline.stat_muted);
+        (void)snprintf(out, size, "OFFLINE, %" PRIu32 "s left of %" PRIu32 "s, %" PRIu32 " frame(s) withheld", (_iotdata_node_offline.until_ms - now_ms) / 1000u, (_iotdata_node_offline.until_ms - _iotdata_node_offline.set_ms) / 1000u,
+                       _iotdata_node_offline.stat_muted);
     return out;
 }
 

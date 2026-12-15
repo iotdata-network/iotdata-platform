@@ -424,12 +424,12 @@
 // makes for the signature stream -- mandatory to provide, optional to use.
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-#define IOTDATA_NODE_CONTENT_DUP_RULE_MASK 0x000Fu
-#define IOTDATA_NODE_CONTENT_DUP_KEEP_ALL  0x0000u /* hold every packing and choose at fetch: a relay, and the old behaviour */
-#define IOTDATA_NODE_CONTENT_DUP_SMALLEST  0x0001u /* the fewest bytes on the air */
-#define IOTDATA_NODE_CONTENT_DUP_LARGEST   0x0002u /* the fewest bytes to UNPACK: a plain image needs no inflate, no scratch and no second buffer */
-#define IOTDATA_NODE_CONTENT_DUP_FIRST     0x0003u /* whichever we heard first: no churn, and the same answer every time */
-#define IOTDATA_NODE_CONTENT_DUP_LAST      0x0004u /* whichever we heard last: the advertiser's latest word wins */
+#define IOTDATA_NODE_CONTENT_DUP_RULE_MASK         0x000Fu
+#define IOTDATA_NODE_CONTENT_DUP_KEEP_ALL          0x0000u /* hold every packing and choose at fetch: a relay, and the old behaviour */
+#define IOTDATA_NODE_CONTENT_DUP_SMALLEST          0x0001u /* the fewest bytes on the air */
+#define IOTDATA_NODE_CONTENT_DUP_LARGEST           0x0002u /* the fewest bytes to UNPACK: a plain image needs no inflate, no scratch and no second buffer */
+#define IOTDATA_NODE_CONTENT_DUP_FIRST             0x0003u /* whichever we heard first: no churn, and the same answer every time */
+#define IOTDATA_NODE_CONTENT_DUP_LAST              0x0004u /* whichever we heard last: the advertiser's latest word wins */
 
 /* AN UNRECOGNISED RULE READS AS KEEP_ALL, WHICH IS THE OPPOSITE OF WHAT THE FULL POLICY DOES WITH
    ONE -- and the two are worth telling apart, because they look like the same question asked twice.
@@ -460,11 +460,11 @@ static inline uint16_t _iotdata_node_content_dup_rule(const uint16_t dup) {
 /* THE POLICY ITSELF, which an application fills from CONFIG and hands over. Held by value in the
    table so that reading it costs nothing on the path that matters -- every arriving manifest. */
 typedef struct {
-    uint8_t offers_max;  /* rows this node will fill; 0 = hold none */
-    uint8_t origin_pct;  /* one station's share of that, 0..100 */
-    uint16_t expire_m;   /* forget a heard offer older than this; 0 = off */
-    uint16_t full;       /* the rule and its modifiers */
-    uint16_t dup;        /* which packing of one file to keep; 0 = keep every one */
+    uint8_t offers_max; /* rows this node will fill; 0 = hold none */
+    uint8_t origin_pct; /* one station's share of that, 0..100 */
+    uint16_t expire_m;  /* forget a heard offer older than this; 0 = off */
+    uint16_t full;      /* the rule and its modifiers */
+    uint16_t dup;       /* which packing of one file to keep; 0 = keep every one */
 } iotdata_node_content_offers_policy_t;
 
 /* Long enough for every field a describe() states, with the name at its full width. */
@@ -542,21 +542,21 @@ typedef struct {
     uint32_t stat_authored, stat_heard, stat_refreshed, stat_superseded, stat_revoked, stat_expired, stat_advertised;
     /* WHAT THE CAPS DID, counted rather than logged: a run of these is a neighbour behaving badly
        or an advertiser in a loop, and that is a thing to be able to read off a node. */
-    uint32_t stat_capped;     /* an arriving expiry clamped to what this node will honour */
-    uint32_t stat_crowded;    /* refused: that originator already has its share of the table */
-    uint32_t stat_evicted;    /* a row given up to make room, by the full policy's rule */
-    uint32_t stat_busy;       /* refused: the bytes it contradicts are in use, so the description cannot be made true */
-    uint32_t stat_disowned;   /* an offer of ours dropped because this node was re-stationed out from under it */
-    uint32_t stat_redundant;  /* refused: another packing of a file we already describe, and not the packing we want */
+    uint32_t stat_capped;       /* an arriving expiry clamped to what this node will honour */
+    uint32_t stat_crowded;      /* refused: that originator already has its share of the table */
+    uint32_t stat_evicted;      /* a row given up to make room, by the full policy's rule */
+    uint32_t stat_busy;         /* refused: the bytes it contradicts are in use, so the description cannot be made true */
+    uint32_t stat_disowned;     /* an offer of ours dropped because this node was re-stationed out from under it */
+    uint32_t stat_redundant;    /* refused: another packing of a file we already describe, and not the packing we want */
     uint32_t stat_contradicted; /* refused: a re-statement that disagreed about the bytes it was re-stating */
-    uint32_t stat_forgotten;  /* an offer an operator dropped by hand, bytes kept */
-    uint32_t stat_displaced;  /* a row given up for a better packing of the same file -- the only one of these that destroys no bytes */
-    uint32_t stat_swept;      /* a heard offer forgotten for age alone, whatever it claimed */
-    uint32_t stat_tooSoon;    /* an origination refused for coming round again too fast */
-    uint32_t stat_stale;      /* an offer dropped because the bytes under it had been replaced */
-    uint32_t stat_foreign;    /* an id claimed by the wrong station -- either way round */
-    uint32_t stat_toldEnough; /* an offer the cadence has stopped saying: it reached the cap */
-    uint16_t station;         /* who we are, for §4's allocation; 0 = not told, checks off */
+    uint32_t stat_forgotten;    /* an offer an operator dropped by hand, bytes kept */
+    uint32_t stat_displaced;    /* a row given up for a better packing of the same file -- the only one of these that destroys no bytes */
+    uint32_t stat_swept;        /* a heard offer forgotten for age alone, whatever it claimed */
+    uint32_t stat_tooSoon;      /* an origination refused for coming round again too fast */
+    uint32_t stat_stale;        /* an offer dropped because the bytes under it had been replaced */
+    uint32_t stat_foreign;      /* an id claimed by the wrong station -- either way round */
+    uint32_t stat_toldEnough;   /* an offer the cadence has stopped saying: it reached the cap */
+    uint16_t station;           /* who we are, for §4's allocation; 0 = not told, checks off */
     /* THE CONTINUOUS CLOCK AS LAST SHOWN TO THIS TABLE, so the row-stamping sites do not each need
        a second argument threaded down to them -- see iotdata_node_content_manifests_clock(). An
        owner that never calls it leaves this at zero and every row goes unstamped, which the
@@ -896,8 +896,7 @@ static inline iotdata_node_content_manifest_t *_iotdata_node_content_manifest_ev
  * distinguishing part at the END. That is the cost of a bounded row, it is the same cost the
  * listing already pays, and the answer is a shorter name rather than a wider table. */
 static inline bool _iotdata_node_content_manifest_dup_same(const iotdata_node_content_manifest_t *const a, const iotdata_node_content_manifest_t *const b) {
-    return a != NULL && b != NULL && a->id != 0u && b->id != 0u && a->id != b->id && !a->local && !b->local && (a->id >> 12) == (b->id >> 12) && a->name[0] != '\0' &&
-           strcmp(a->name, b->name) == 0;
+    return a != NULL && b != NULL && a->id != 0u && b->id != 0u && a->id != b->id && !a->local && !b->local && (a->id >> 12) == (b->id >> 12) && a->name[0] != '\0' && strcmp(a->name, b->name) == 0;
 }
 
 /* WHICH OF THE TWO TO KEEP: true to keep `a` and drop `b`.
@@ -968,8 +967,7 @@ static inline bool _iotdata_node_content_manifest_dup_invested(iotdata_node_cont
  * AND A DISPLACEMENT MAKES ROOM EXACTLY WHERE THE ARRIVAL NEEDS IT, which is why neither cap has to
  * run afterwards: the freed row belonged to the same originator, so that station's share has one
  * more in it and the table's total has one more in it, by construction. */
-static inline int _iotdata_node_content_manifest_dup(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const iotdata_node_content_manifest_t *const in,
-                                                     iotdata_node_content_manifest_t **const victim) {
+static inline int _iotdata_node_content_manifest_dup(iotdata_node_content_manifests_t *const t, iotdata_node_content_t *const c, const iotdata_node_content_manifest_t *const in, iotdata_node_content_manifest_t **const victim) {
     if (t == NULL || in == NULL || victim == NULL)
         return 0;
     *victim = NULL;
@@ -1448,16 +1446,16 @@ static inline size_t _iotdata_node_content_manifest_wire(const iotdata_node_cont
 #define IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_ROW_MAX 64u
 
 typedef struct {
-    uint8_t count;                                                                      /* rows in use, <= MANIFESTS_MAX */
-    uint8_t len[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                    /* packed bytes per row; 0 = empty */
-    uint8_t flags[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                  /* bit 0: authored here */
-    uint8_t told[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                   /* how often it has been said */
-    uint32_t stated_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                       /* continuous clock, not the tick */
-    uint32_t advertised_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                   /* the same, for the floor */
+    uint8_t count;                                                                                  /* rows in use, <= MANIFESTS_MAX */
+    uint8_t len[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                                /* packed bytes per row; 0 = empty */
+    uint8_t flags[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                              /* bit 0: authored here */
+    uint8_t told[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                               /* how often it has been said */
+    uint32_t stated_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                                   /* continuous clock, not the tick */
+    uint32_t advertised_clock_ms[IOTDATA_NODE_CONTENT_MANIFESTS_MAX];                               /* the same, for the floor */
     uint8_t row[IOTDATA_NODE_CONTENT_MANIFESTS_MAX][IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_ROW_MAX]; /* the MANIFEST value */
 } iotdata_node_content_manifests_state_t;
 
-#define IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_LOCAL 0x01u
+#define IOTDATA_NODE_CONTENT_MANIFEST_PERSIST_LOCAL  0x01u
 
 /* THE TAG AND THE VERSION. A tag is four characters so a dump is readable; the version is bumped
    whenever this struct's LAYOUT moves, because the state loader defaults a block whose stored size
@@ -1521,8 +1519,7 @@ static inline size_t iotdata_node_content_manifests_persist_pack(const iotdata_n
  * AGE IS CLAMPED TO THE STATED EXPIRY rather than allowed to exceed it, so a row restored past its
  * promise expires on the next sweep instead of arriving with a negative life and reading as fresh
  * through unsigned arithmetic. */
-static inline int iotdata_node_content_manifests_persist_restore(iotdata_node_content_manifests_t *const t, const iotdata_node_content_manifests_state_t *const in, const uint32_t clock_ms,
-                                                                const uint32_t now_ms) {
+static inline int iotdata_node_content_manifests_persist_restore(iotdata_node_content_manifests_t *const t, const iotdata_node_content_manifests_state_t *const in, const uint32_t clock_ms, const uint32_t now_ms) {
     if (t == NULL || in == NULL)
         return 0;
     int taken = 0;
@@ -1895,10 +1892,10 @@ static inline size_t iotdata_node_content_manifest_advertise(iotdata_node_conten
     /* Only once the frame is actually built: a bump spent on a manifest that would not fit the
        buffer would make the next one look like a refresh of something nobody ever heard. */
     row->generation = next;
-    row->stated_ms = now_ms;      /* we are re-stating the offer, so the offset runs from now */
+    row->stated_ms = now_ms;                                  /* we are re-stating the offer, so the offset runs from now */
     row->stated_clock_ms = t->clock_known ? t->clock_ms : 0u; /* and on the clock that outlives a sleep */
-    row->advertised_ms = now_ms;  /* and the floor runs from here, not from when it was described */
-    if (row->advertised_ms == 0u) /* a clock of exactly 0 would read as "never originated" */
+    row->advertised_ms = now_ms;                              /* and the floor runs from here, not from when it was described */
+    if (row->advertised_ms == 0u)                             /* a clock of exactly 0 would read as "never originated" */
         row->advertised_ms = 1u;
     row->advertised_clock_ms = t->clock_known ? t->clock_ms : 0u;
     if (t->clock_known && row->advertised_clock_ms == 0u)

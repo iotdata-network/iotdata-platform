@@ -311,10 +311,10 @@ static void test_window_provenance(void) {
     iotdata_node_receive_t now_rx, later_rx;
     memset(&now_rx, 0, sizeof(now_rx));
     now_rx.has_duration = true;
-    now_rx.duration_s = 30u;            /* and NO delay: it is listening as we hear it */
+    now_rx.duration_s = 30u; /* and NO delay: it is listening as we hear it */
     memcpy(&later_rx, &now_rx, sizeof(later_rx));
     later_rx.has_delay = true;
-    later_rx.delay_s = 60u;             /* a countdown, which is what a real report carries */
+    later_rx.delay_s = 60u; /* a countdown, which is what a real report carries */
 
     /* ONE HELPER FOR BOTH CASES, so the only difference between them is the advert. Returns true
        when the table kept a copy of the frame. */
@@ -323,8 +323,8 @@ static void test_window_provenance(void) {
         const iotdata_node_receive_t *rx;
         uint32_t offer_at_ms;
     } cases[2] = {
-        { 0x57Du, &now_rx, 11000u },    /* window opens at 10000, so 1s into a 30s window */
-        { 0x0F1u, &later_rx, 71000u },  /* opens at 10000+60000, so 1s into ITS 30s window */
+        { 0x57Du, &now_rx, 11000u },   /* window opens at 10000, so 1s into a 30s window */
+        { 0x0F1u, &later_rx, 71000u }, /* opens at 10000+60000, so 1s into ITS 30s window */
     };
     bool held[2] = { false, false };
     for (int i = 0; i < 2; i++) {
