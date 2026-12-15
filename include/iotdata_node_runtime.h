@@ -468,6 +468,16 @@ typedef struct {
        not abandon another subject's owed report -- and because an unbuildable subject would
        otherwise ask its builder on every pass for ever. See THE GIVE-UP in the tick. */
     uint8_t sched_tries[IOTDATA_NODE_SETTINGS_REPORT_MAX][IOTDATA_NODE_SETTINGS_RULES_MAX];
+    /* WHEN THIS RULE LAST SPENT ONE, which is what makes the budget above a span of TIME and not a
+       count of loop passes. Without it the budget is denominated in the application's cadence --
+       and the relay's app_exec() has no delay in it at all, so eight tries elapsed in about eight
+       MILLISECONDS against a radio that was merely busy with the frame the rule before it had just
+       queued. See THE GIVE-UP in the tick for the failure that found this. Per rule for the same
+       reason the counter is: a single per-node stamp would let the rule that happens to come first
+       in the table charge every interval and a later one never charge at all, so an unbuildable
+       subject sitting behind a busy one would ask its builder for ever -- which is the exact thing
+       the budget exists to stop. 128 bytes at 16 subjects and 2 rules, in a struct of 3.6KB. */
+    uint32_t sched_try_ms[IOTDATA_NODE_SETTINGS_REPORT_MAX][IOTDATA_NODE_SETTINGS_RULES_MAX];
     /* THE STATUS MODULE'S OWN STORAGE, and it is here because `build_status` has nowhere else: the
        last persistence health this node reported, so a CHANGE in it can be noticed. The module
        contract's first obligation -- store WHAT changed -- for the one status fact that is a

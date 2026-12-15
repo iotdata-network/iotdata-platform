@@ -95,6 +95,21 @@
 #define IOTDATA_NODE_SCHEDULE_TRIES 8
 #endif
 
+/* AND HOW FAR APART THEY ARE WORTH COUNTING (2026-12-15). The budget above is only a budget if a
+   try costs something, and an ATTEMPT IS FREE: it is one call to a builder that returns false. So
+   the count alone measures the application's loop rate, not the radio's patience -- and on the
+   relay, whose app_exec() has no delay in it whatever, eight tries were spent in about eight
+   milliseconds while a 171-byte frame needs ~570ms of air at 2.4kbps plus the 180ms inter-frame
+   floor. A rule was therefore abandoned for a radio that was simply busy sending the frame the rule
+   before it had queued, which is reproducible in a long run and invisible on an idle bench.
+   One frame's worth of air is the natural unit, so a try is charged at most once per interval and
+   the eight become eight SECONDS of a radio that will not take a frame. The attempt itself is still
+   made on every pass -- it is free, that is the whole point -- so a rule still goes the instant the
+   radio frees rather than waiting out the rest of its interval. */
+#ifndef IOTDATA_NODE_SCHEDULE_TRY_INTERVAL_MS
+#define IOTDATA_NODE_SCHEDULE_TRY_INTERVAL_MS 1000u
+#endif
+
 /* THE CONTINUOUS CLOCK, derived from whatever the caller's platform clock says. Mutating on
    purpose: every entry point passes its now_ms through here first, and a second call in the same
    pass adds nothing, so the conversion costs one subtraction wherever it happens. */
@@ -312,6 +327,7 @@ static inline void iotdata_node_schedule_begin(iotdata_node_t *const n, const ui
         for (uint8_t ri = 0; ri < set->report_count && ri < (uint8_t)IOTDATA_NODE_SETTINGS_REPORT_MAX; ri++)
             for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
                 n->sched_last_ms[ri][j] = now_ms;
+                n->sched_try_ms[ri][j] = now_ms;
                 n->sched_tries[ri][j] = 0;
                 if (set->report[ri].rule[j].trigger == IOTDATA_NODE_TRIGGER_AT_STARTUP)
                     _iotdata_node_sched_pend(n, _iotdata_node_sched_slot(ri, j), true);
@@ -377,6 +393,7 @@ static inline void iotdata_node_schedule_rules_changed(iotdata_node_t *const n, 
                 for (uint8_t j = 0; j < (uint8_t)IOTDATA_NODE_SETTINGS_RULES_MAX; j++) {
                     const uint8_t slot = _iotdata_node_sched_slot(ri, j);
                     n->sched_last_ms[ri][j] = now_ms;
+                    n->sched_try_ms[ri][j] = now_ms;
                     n->sched_tries[ri][j] = 0;
                     n->sched_stamped[slot / 32u] &= ~((uint32_t)1u << (slot % 32u));
                     _iotdata_node_sched_pend(n, slot, false);
@@ -522,6 +539,7 @@ static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uin
                                 n->sched_last_ms[ri][j] = now_ms;
                                 n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
                                 n->sched_tries[ri][j] = 0;
+                                n->sched_try_ms[ri][j] = now_ms; /* so the next cycle's first refusal is free, as this one's was */
                                 _iotdata_node_sched_pend(n, slot, false);
                                 sent = true;
                                 break;
@@ -533,12 +551,26 @@ static inline bool iotdata_node_schedule_tick(iotdata_node_t *const n, const uin
                              * is transient, a subject with no builder never will be. So a rule gets a fixed budget
                              * of consecutive refusals and then its stamp is spent -- which is a NEXT PERIOD for a
                              * periodic rule and an abandonment for a startup one, each of which is the right answer
-                             * for its trigger without this code having to know which it is looking at. */
-                            if (++n->sched_tries[ri][j] >= (uint8_t)IOTDATA_NODE_SCHEDULE_TRIES) {
-                                n->sched_tries[ri][j] = 0;
-                                n->sched_last_ms[ri][j] = now_ms;
-                                n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
-                                _iotdata_node_sched_pend(n, slot, false);
+                             * for its trigger without this code having to know which it is looking at.
+                             *
+                             * AND IT IS SPENT IN TIME, NOT IN PASSES (2026-12-15). A try is charged at most once
+                             * per TRY_INTERVAL_MS, so the budget is eight seconds of a busy radio rather than
+                             * eight passes of whatever loop happens to be calling this. The attempt above is made
+                             * every pass regardless, because an attempt is free and a rule should go the moment
+                             * the radio frees; what is rationed is the CONCLUSION drawn from a refusal, which is
+                             * the only part that was ever expensive to get wrong. A relay booted into a full
+                             * 42-suite run built one of the two reports its startup rules owed and abandoned the
+                             * other inside ten milliseconds -- the identity being the one abandoned, which is the
+                             * single report a manager gets from a node it has never met. See the unit test named
+                             * A STARTUP RULE IS NOT SPENT BY A BUSY RADIO. */
+                            if ((uint32_t)(now_ms - n->sched_try_ms[ri][j]) >= (uint32_t)IOTDATA_NODE_SCHEDULE_TRY_INTERVAL_MS) {
+                                n->sched_try_ms[ri][j] = now_ms;
+                                if (++n->sched_tries[ri][j] >= (uint8_t)IOTDATA_NODE_SCHEDULE_TRIES) {
+                                    n->sched_tries[ri][j] = 0;
+                                    n->sched_last_ms[ri][j] = now_ms;
+                                    n->sched_stamped[slot / 32u] |= (uint32_t)1u << (slot % 32u);
+                                    _iotdata_node_sched_pend(n, slot, false);
+                                }
                             }
                         }
                     }

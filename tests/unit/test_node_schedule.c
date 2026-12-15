@@ -320,6 +320,38 @@ int main(void) {
         CHECK(!iotdata_node_schedule_tick(&g_node, now), "and then it is done -- a refusal did not cost it, and a success did not repeat it");
     }
 
+    printf("\nAND A STARTUP RULE IS NOT SPENT BY A BUSY RADIO -- the budget is in ATTEMPTS, and attempts are FREE\n");
+    {
+        /* THE QUESTION test_12's FIRST FULL-RUN FAILURE ASKS (2026-12-15). A relay booted into a
+           full 42-suite run built ONE startup report where two rules were owed: reports=1,
+           reports_failed=0, and the gateway heard VARIANT and never VERSION. reports_failed only
+           moves for a frame that was BUILT and then refused, so the missing one was never built --
+           and the only path that declines before building is a refusal from the emitter, which
+           charges sched_tries and, at IOTDATA_NODE_SCHEDULE_TRIES, SPENDS THE STAMP.
+           For a periodic rule spending the stamp means "next period", which is the right answer and
+           is what the block below asserts. For an AT_STARTUP rule there is no next period: spending
+           it is ABANDONMENT, and the report abandoned is the only one a manager ever gets from a
+           node it has never met.
+           AND THE BUDGET IS COUNTED IN ATTEMPTS, WHICH COST NOTHING. Every tick of the application's
+           loop is one attempt, and the relay's loop (app_exec) has no delay in it at all, while a
+           171-byte frame needs ~570ms of air at 2.4kbps. So eight attempts are eight MILLISECONDS
+           of a radio that is simply busy with the frame the rule before it just queued -- which is
+           why this is reproducible in a long run and not on an idle bench.
+           EVERY TICK HERE IS AT THE SAME INSTANT, deliberately: that is what a tight loop is, and it
+           is the thing the give-up test below cannot see, because it steps a second at a time. */
+        node_fresh();
+        rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
+        BEGIN(now);
+        now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
+        g_refuse = true;
+        for (int i = 0; i < IOTDATA_NODE_SCHEDULE_TRIES; i++)
+            (void)iotdata_node_schedule_tick(&g_node, now);
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 0, "nothing went while the radio was busy, which is correct and is not the claim");
+        g_refuse = false;
+        (void)iotdata_node_schedule_tick(&g_node, now);
+        CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 1, "and the identity STILL GOES once the radio frees: a startup rule has no next period to fall back on");
+    }
+
     printf("\nAND A PERIODIC RULE IS NOT RETRIED FOR EVER EITHER: the give-up is per rule\n");
     {
         /* THE CASE EVERY NODE ALREADY HAS. The default settings give RECEIVE a period and nothing
@@ -366,15 +398,26 @@ int main(void) {
         CHECK(went == 12, "every due report went, neither subject starving the other");
     }
 
-    printf("\nand a startup report is not retried for ever\n");
+    printf("\nand a startup report is not retried for ever EITHER -- but giving up takes TIME, not passes\n");
     {
+        /* THE PROPERTY HELD AND ITS MEASURE WAS WRONG (2026-12-15). This block ticked TRIES+2 times
+           at ONE INSTANT and asserted the give-up, which turned the defect the section above
+           describes into a guarantee: it was asserting that eight passes of a tight loop are enough
+           to conclude a node's identity will never be heard. They are not, and a relay in a full run
+           proved it. What is worth asserting has not changed -- a refusal that never stops being a
+           refusal has to be given up on, or an unbuildable subject asks its builder for ever -- so
+           the clock now MOVES between the attempts, which is what the budget was always meant to
+           measure. The two blocks together are the whole claim: eight tries at one instant abandon
+           nothing, and eight tries a second apart abandon the rule. */
         node_fresh();
         rule(IOTDATA_NODE_TLV_VERSION, IOTDATA_NODE_TRIGGER_AT_STARTUP, 0, 0, 0);
         BEGIN(now);
         now += OFFSET_MS + 1000u; /* past this node's moment in the startup window */
         g_refuse = true;
-        for (int i = 0; i < IOTDATA_NODE_SCHEDULE_TRIES + 2; i++)
+        for (int i = 0; i < IOTDATA_NODE_SCHEDULE_TRIES + 2; i++) {
             (void)iotdata_node_schedule_tick(&g_node, now);
+            now += (uint32_t)IOTDATA_NODE_SCHEDULE_TRY_INTERVAL_MS; /* a try costs one frame's worth of air */
+        }
         g_refuse = false;
         CHECK(!iotdata_node_schedule_tick(&g_node, now), "after enough refusals it gives up rather than spending a battery on an identity the air is not carrying");
         CHECK(sink_count(IOTDATA_NODE_TLV_VERSION) == 0, "and it never went");
