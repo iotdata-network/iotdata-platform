@@ -94,8 +94,9 @@ static void test_nothing_is_dropped_until_something_is_armed(void) {
 
     /* AND A RULE THAT CANNOT FIRE IS REFUSED RATHER THAN STORED, because a test would otherwise arm
        it and wait for a loss that was never going to come. */
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 0u) < 0, "a count of zero is refused");
-    CHECK(iotdata_node_drop_add(0u, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u) < 0, "and so is a rule aimed in no direction");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 0u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) < 0,
+          "a count of zero is refused");
+    CHECK(iotdata_node_drop_add(0u, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) < 0, "and so is a rule aimed in no direction");
     CHECK(!iotdata_node_drop_armed(), "neither left anything behind");
 }
 
@@ -104,7 +105,7 @@ static void test_nothing_is_dropped_until_something_is_armed(void) {
 static void test_the_first_n_matches_go_and_then_it_stops(void) {
     printf("\nfirst n: the opening n matches are lost and everything after arrives\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 2u) == 0, "armed at slot 0");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 2u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed at slot 0");
     CHECK(iotdata_node_drop_armed(), "and the node says so");
     unsigned dropped = 0;
     for (unsigned i = 0; i < 6u; i++) {
@@ -124,7 +125,7 @@ static void test_the_first_n_matches_go_and_then_it_stops(void) {
 static void test_only_the_nth_match_goes(void) {
     printf("\nnth n: one specific frame of a burst is lost and no other\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, ID_A, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 2u) == 0, "armed on the second");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, ID_A, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 2u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed on the second");
     bool went[5] = { false, false, false, false, false };
     for (unsigned i = 0; i < 5u; i++) {
         const size_t len = chunks_of(ID_A, (uint16_t)(i * 4u), 4u);
@@ -140,7 +141,7 @@ static void test_only_the_nth_match_goes(void) {
 static void test_every_nth_match_goes_for_ever(void) {
     printf("\nevery n: a steady fraction is lost, indefinitely\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 3u) == 0, "armed on every third");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 3u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed on every third");
     unsigned dropped = 0;
     for (unsigned i = 0; i < 12u; i++) {
         const size_t len = chunks_of(ID_A, (uint16_t)(i * 4u), 4u);
@@ -156,7 +157,7 @@ static void test_every_nth_match_goes_for_ever(void) {
 static void test_a_rule_is_aimed_and_misses_everything_else(void) {
     printf("\na rule aimed at one kind, one id and one direction leaves the rest alone\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, ID_A, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "armed");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, ID_A, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed");
 
     size_t len = chunks_of(ID_A, 0u, 4u);
     CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, len), "its own target goes");
@@ -172,7 +173,7 @@ static void test_a_rule_is_aimed_and_misses_everything_else(void) {
 
     /* `any` AND NO ID: the widest rule there is, which must still respect the direction. */
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "armed wide, outbound");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed wide, outbound");
     len = manifest_of(ID_B);
     CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_TX, buf, len), "a manifest goes");
     CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, len), "but only outbound");
@@ -185,7 +186,7 @@ static void test_a_rule_is_aimed_and_misses_everything_else(void) {
 static void test_a_single_chunk_can_be_aimed_at_through_whatever_frame_carries_it(void) {
     printf("\nchunk n: the loss follows the chunk, whichever run happens to carry it\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, 5, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "armed on chunk 5");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, 5, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed on chunk 5");
 
     size_t len = chunks_of(ID_A, 0u, 4u);
     CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, len), "a run of 0..3 does not carry it");
@@ -205,7 +206,7 @@ static void test_a_single_chunk_can_be_aimed_at_through_whatever_frame_carries_i
     /* AND THE SAME AIM WORKS ON AN ASK, which is how a test loses the REQUEST for one chunk rather
        than the answer -- a different failure mode, and one the re-ask pacing has never met. */
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, IOTDATA_CONTENT_RANGES, 0u, 9, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "armed on an ask covering chunk 9");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, IOTDATA_CONTENT_RANGES, 0u, 9, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed on an ask covering chunk 9");
     len = ranges_of(ID_A, 8u, 4u);
     CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_TX, buf, len), "a range of 8..11 asks for it, so the ask never leaves");
     len = ranges_of(ID_A, 0u, 4u);
@@ -214,7 +215,7 @@ static void test_a_single_chunk_can_be_aimed_at_through_whatever_frame_carries_i
     /* A MANIFEST NAMES NO CHUNKS, so a chunk-aimed rule never takes one. Correct rather than a gap:
        a rule like that is asking about the byte conversation, and a manifest is not part of it. */
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, 0, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "armed on chunk 0, any kind");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, 0, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "armed on chunk 0, any kind");
     len = manifest_of(ID_A);
     CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, len), "a manifest is not taken by a chunk-aimed rule");
     len = chunks_of(ID_A, 0u, 1u);
@@ -228,8 +229,8 @@ static void test_a_single_chunk_can_be_aimed_at_through_whatever_frame_carries_i
 static void test_several_rules_are_all_consulted(void) {
     printf("\nseveral rules: the decision is their OR, and all of them keep honest counts\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 1u) == 0, "rule 0: the first chunks value");
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 2u) == 1, "rule 1: the second");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0, "rule 0: the first chunks value");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_NTH, 2u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 1, "rule 1: the second");
     size_t len = chunks_of(ID_A, 0u, 4u);
     CHECK(iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, len), "the first goes, by rule 0");
     len = chunks_of(ID_A, 4u, 4u);
@@ -244,8 +245,9 @@ static void test_several_rules_are_all_consulted(void) {
        then prove a scenario nobody wrote. */
     iotdata_node_drop_clear();
     for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_DROP_RULES_MAX; i++)
-        CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u) == (int)i, "a slot each");
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u) < 0, "and the one past the end is REFUSED");
+        CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == (int)i, "a slot each");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) < 0,
+          "and the one past the end is REFUSED");
     iotdata_node_drop_clear();
     CHECK(!iotdata_node_drop_armed(), "clear empties the table");
 }
@@ -256,7 +258,8 @@ static void test_several_rules_are_all_consulted(void) {
 static void test_what_is_not_a_content_value_is_left_alone(void) {
     printf("\nwhat is not a content value is never dropped, however wide the rule\n");
     iotdata_node_drop_clear();
-    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u) == 0, "the widest rule there is");
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0,
+          "the widest rule there is");
     CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, NULL, 0u), "nothing at all");
     uint8_t one = 0x00u;
     CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, &one, 0u), "a zero length");
@@ -479,6 +482,115 @@ static void test_clear_forgets_everything(void) {
     CHECK(n > 0u && !iotdata_node_drop_should(IOTDATA_NODE_DROP_RX, buf, n), "and nothing is being dropped afterwards");
 }
 
+/* ------------------------------------------------------------------------------------------- */
+
+/* CORRUPTION IS THE OTHER FAULT (I.59), and what has to be proved about it is a NEGATIVE: that
+   nothing goes wrong with the value except the bytes. The scenario being staged is an object that
+   arrives whole, assembles perfectly, and fails at commit -- so an instrument that broke the
+   structure would stage a parse failure instead, and a parse failure is a thing the fleet already
+   reports loudly. The interesting half of this test is therefore everything that did NOT change. */
+static void test_a_corrupt_rule_changes_the_bytes_and_nothing_else(void) {
+    printf("\na corrupt rule changes the bytes and nothing else about the value\n");
+    iotdata_node_drop_clear();
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT) == 0,
+          "armed to corrupt every outbound chunks value");
+    const size_t len = chunks_of(ID_A, 0u, 4u);
+    CHECK(len > 0u, "the fixture built");
+    uint8_t before[sizeof(buf)];
+    memcpy(before, buf, len);
+    size_t runs_before = 0u, chunks_before = 0u;
+    iotdata_content_chunks_tally(before, len, &runs_before, &chunks_before);
+
+    CHECK(iotdata_node_drop_corrupt(IOTDATA_NODE_DROP_TX, buf, len), "it says it changed something");
+
+    size_t differ = 0u, where = 0u;
+    for (size_t i = 0; i < len; i++)
+        if (buf[i] != before[i]) {
+            differ++;
+            where = i;
+        }
+    CHECK(differ == 1u, "exactly one byte moved -- more than one would be a different experiment, and a vaguer one");
+    CHECK(where == len - 1u, "and it is the LAST byte, which a run boundary makes a payload byte by construction");
+    CHECK((uint8_t)(buf[where] ^ before[where]) == 0x01u, "by a single bit, which is the flip a crc64 is guaranteed to catch rather than likely to");
+
+    uint8_t kind = 0u;
+    uint32_t id = 0u;
+    CHECK(iotdata_content_header_decode(buf, len, &kind, NULL, &id) && kind == IOTDATA_CONTENT_CHUNKS && id == ID_A, "it still decodes, as the same sub-kind, for the same object");
+    CHECK(iotdata_content_chunks_valid(buf, len), "it still ends exactly on a run boundary");
+    size_t runs_after = 0u, chunks_after = 0u;
+    iotdata_content_chunks_tally(buf, len, &runs_after, &chunks_after);
+    CHECK(runs_after == runs_before && chunks_after == chunks_before, "and names the same runs and the same chunks, so it will land on the requester's high-water mark and `skipped` will stay 0");
+    CHECK(_iotdata_node_drop_rules[0].seen == 1u && _iotdata_node_drop_rules[0].dropped == 1u, "and the rule counted it exactly once");
+}
+
+/* THE TWO ACTIONS ARE WALKED SEPARATELY, and the counters are half of why that matters: a suite
+   asserts `dropped` to prove its own premise, so a discard rule quietly counting corruptions (or
+   the reverse) would make every one of those assertions ambiguous -- and ambiguous in the direction
+   that reads as success, which is this project's standing complaint about green denominators. */
+static void test_the_two_actions_are_walked_separately(void) {
+    printf("\na corrupt rule does not discard, a discard rule does not corrupt, and neither counts the other's traffic\n");
+    iotdata_node_drop_clear();
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT) == 0, "a corrupt rule");
+    const size_t len = chunks_of(ID_A, 0u, 2u);
+    CHECK(len > 0u, "the fixture built");
+    uint8_t before[sizeof(buf)];
+    memcpy(before, buf, len);
+    CHECK(!iotdata_node_drop_should(IOTDATA_NODE_DROP_TX, buf, len), "`should` says no: a corrupt rule never makes a value vanish");
+    CHECK(memcmp(buf, before, len) == 0, "and the asking cost the value nothing");
+    CHECK(_iotdata_node_drop_rules[0].seen == 0u, "the corrupt rule is not even counted as having seen it: the discard walk skips it BEFORE the tally");
+
+    iotdata_node_drop_clear();
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, IOTDATA_CONTENT_CHUNKS, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD) == 0,
+          "and the other way about: a discard rule");
+    CHECK(!iotdata_node_drop_corrupt(IOTDATA_NODE_DROP_TX, buf, len), "`corrupt` says no");
+    CHECK(memcmp(buf, before, len) == 0, "and not a byte moved");
+    CHECK(_iotdata_node_drop_rules[0].seen == 0u, "nor did the discard rule count it");
+}
+
+/* A VALUE WITH NO PAYLOAD IS LEFT ALONE, and the case is real rather than theoretical: a four-byte
+   CHUNKS value is I.56's NAK, which a holder sends to say it has none of what was asked. Its only
+   bytes are its header, so mangling it would change the id or the sub-kind -- a mis-routed or
+   ignored frame, which is a parse fault wearing a checksum fault's name. That is the one thing this
+   instrument must not be able to stage by accident. */
+static void test_a_value_with_no_payload_is_not_corrupted(void) {
+    printf("\na header-only value has nothing to corrupt, and is not counted as though it had\n");
+    iotdata_node_drop_clear();
+    CHECK(iotdata_node_drop_add(IOTDATA_NODE_DROP_TX, (uint8_t)IOTDATA_NODE_DROP_KIND_ANY, 0u, IOTDATA_NODE_DROP_CHUNK_ANY, (uint8_t)IOTDATA_NODE_DROP_SEL_EVERY, 1u, (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT) == 0,
+          "armed as wide as this verb goes");
+    const size_t len = iotdata_content_chunks_begin(buf, sizeof(buf), 1u, ID_A);
+    CHECK(len == (size_t)IOTDATA_CONTENT_CHUNKS_SIZE, "a NAK is the header and nothing else");
+    uint8_t before[sizeof(buf)];
+    memcpy(before, buf, len);
+    CHECK(!iotdata_node_drop_corrupt(IOTDATA_NODE_DROP_TX, buf, len), "it refuses to mangle it");
+    CHECK(memcmp(buf, before, len) == 0, "so the NAK still says exactly what it said");
+    CHECK(_iotdata_node_drop_rules[0].seen == 0u, "and it is not counted, because `seen` must not mean two things depending on the action");
+}
+
+/* THE WORD AT THE DOOR, AND THE LINE IT READS BACK. A suite confirms what it armed by reading that
+   line, so the action has to be in it -- and the counter beside it has to be called `corrupted`,
+   because a reader checking the premise of a corruption test must not be told that something went
+   missing when the entire claim is that nothing did. */
+static void test_the_corrupt_word_arms_a_corrupt_rule(void) {
+    printf("\n`corrupt` is a word at the door, and the rule reads back as one\n");
+    iotdata_node_drop_clear();
+    command("tx chunks corrupt every 1");
+    CHECK(iotdata_node_drop_armed(), "armed");
+    CHECK(_iotdata_node_drop_rules[0].act == (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT, "as a corrupt rule");
+    CHECK(said("chunks corrupt every 1"), "and it reads back with the action in it, in the words that were typed");
+    CHECK(said("corrupted 0"), "its counter named for what it will have done, not for what it will not");
+    CHECK(said("FAIL ITS CHECKSUM"), "and the warning names a symptom that is nothing like a discard's");
+
+    iotdata_node_drop_clear();
+    command("tx chunks 001011 corrupt chunk 3 nth 2");
+    CHECK(iotdata_node_drop_armed() && _iotdata_node_drop_rules[0].act == (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT, "`corrupt` sits anywhere among the optional words, like every other one of them");
+    CHECK(said("001011") && said("chunk 3") && said("chunks corrupt nth 2"), "and takes nothing away from the rest of the rule");
+
+    iotdata_node_drop_clear();
+    command("tx chunks every 1");
+    CHECK(_iotdata_node_drop_rules[0].act == (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD, "and the word's ABSENCE still means discard, which is the default that has to stay the default");
+    CHECK(said("dropped 0") && !said("corrupt"), "reading back as a drop, with a drop's counter and no mention of the other fault");
+}
+
 int main(void) {
     printf("test_node_drop\n");
     test_nothing_is_dropped_until_something_is_armed();
@@ -496,6 +608,10 @@ int main(void) {
     test_the_table_fills_and_refuses_out_loud();
     test_no_words_is_the_question_a_suite_asks();
     test_clear_forgets_everything();
+    test_a_corrupt_rule_changes_the_bytes_and_nothing_else();
+    test_the_two_actions_are_walked_separately();
+    test_a_value_with_no_payload_is_not_corrupted();
+    test_the_corrupt_word_arms_a_corrupt_rule();
     printf(fails ? "\nFAILED (%d)\n" : "\nall ok\n", fails);
     return fails ? 1 : 0;
 }

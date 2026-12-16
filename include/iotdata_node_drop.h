@@ -57,8 +57,8 @@
 /* WHICH WAY. A mask rather than an enum, because `txrx` is a real and common thing to want -- the
    same rule aimed at both halves of one exchange -- and the alternative is two rules that have to
    be kept in step by hand. */
-#define IOTDATA_NODE_DROP_RX        0x1u
-#define IOTDATA_NODE_DROP_TX        0x2u
+#define IOTDATA_NODE_DROP_RX          0x1u
+#define IOTDATA_NODE_DROP_TX          0x2u
 
 /* WHICH MATCH TO TAKE, and the three are not interchangeable:
  *
@@ -69,28 +69,59 @@
  *   EVERY n   every nth, for ever. A steady-state lossy link, for a test about whether a transfer
  *             finishes at all rather than about one recovery.
  */
-#define IOTDATA_NODE_DROP_SEL_FIRST 0u
-#define IOTDATA_NODE_DROP_SEL_NTH   1u
-#define IOTDATA_NODE_DROP_SEL_EVERY 2u
+#define IOTDATA_NODE_DROP_SEL_FIRST   0u
+#define IOTDATA_NODE_DROP_SEL_NTH     1u
+#define IOTDATA_NODE_DROP_SEL_EVERY   2u
+
+/* AND WHAT A FIRING RULE DOES, which is not a variation on one idea but two opposite faults:
+ *
+ *   DISCARD   the value never existed. The requester waits, re-asks, and recovers -- or does not.
+ *   CORRUPT   the value arrives, parses, lands on the high-water mark and ASSEMBLES. Nothing is
+ *             lost and nothing is late; the object simply fails its checksum at commit.
+ *
+ * WHY CORRUPT EXISTS AT ALL (I.59, built 2026-12-16). The store verifies crc64 at commit, destroys
+ * the scratch on a mismatch, and returns `EVENT_INSERT_FAILED` -- and that path had no test of any
+ * kind, on any class, because nothing in the fleet could provoke it. `diag drop` could throw a
+ * value away, and a thrown-away value never reaches the commit. The whole corruption surface was
+ * therefore reachable only by accident: it happened once, on 2026-12-12, destroyed a 5 KB object
+ * assembled over eleven minutes, and cost an hour of reverse-engineering an absence. The coverage
+ * matrix has carried `ERR_CHECKSUM -- NOT PROVOKABLE` since, and this is what unparks it.
+ *
+ * ONE BIT, AND THAT IS A GUARANTEE RATHER THAN A SAMPLE. A crc is linear, so any single-bit error
+ * in a value shorter than the generator is certain to be detected -- there is no flip this can make
+ * that the checksum might forgive. A test built on it therefore has no flake in it, which a
+ * randomised mangle would, and P.62 is this list's standing argument about randomised tests that
+ * reliably miss the interesting case.
+ *
+ * DISCARD WINS WHERE BOTH ARE ARMED, because a value that never arrived cannot also be wrong. A
+ * caller asks `_should()` first and only reaches `_corrupt()` for a value it is going to use.
+ */
+#define IOTDATA_NODE_DROP_ACT_DISCARD 0u
+#define IOTDATA_NODE_DROP_ACT_CORRUPT 1u
 
 /* NO KIND, NO ID AND NO CHUNK ALL MEAN "ANY", and each has a value that cannot be a real one: a
    content sub-kind is four bits so 0xFF is none of them, §4 makes id 0 unassignable, and a chunk
    index is unsigned on the wire so -1 is not one. Using an impossible value rather than a separate
    `has_*` flag keeps a rule one comparison per field -- and means a zeroed table is not a table of
    rules that match everything, which would be the dangerous way round. */
-#define IOTDATA_NODE_DROP_KIND_ANY  0xFFu
-#define IOTDATA_NODE_DROP_CHUNK_ANY (-1)
+#define IOTDATA_NODE_DROP_KIND_ANY    0xFFu
+#define IOTDATA_NODE_DROP_CHUNK_ANY   (-1)
 
 typedef struct {
     bool armed;
-    uint8_t dir;      /* RX | TX */
-    uint8_t kind;     /* a content sub-kind, or KIND_ANY */
-    uint32_t id;      /* a content id, or 0 for any */
-    int32_t chunk;    /* a chunk index this value must cover, or CHUNK_ANY */
-    uint8_t sel;      /* FIRST | NTH | EVERY */
-    uint16_t n;       /* the selector's count */
-    uint32_t seen;    /* values that matched the rule's shape, dropped or not */
-    uint32_t dropped; /* values this rule actually threw away */
+    uint8_t dir;   /* RX | TX */
+    uint8_t kind;  /* a content sub-kind, or KIND_ANY */
+    uint32_t id;   /* a content id, or 0 for any */
+    int32_t chunk; /* a chunk index this value must cover, or CHUNK_ANY */
+    uint8_t sel;   /* FIRST | NTH | EVERY */
+    uint8_t act;   /* DISCARD | CORRUPT */
+    uint16_t n;    /* the selector's count */
+    /* `seen` COUNTS WHAT THIS RULE COULD HAVE ACTED ON, which for a CORRUPT rule excludes a value
+       carrying no payload (a header-only CHUNKS is I.56's NAK, and there is nothing in it to
+       mangle but the header, which would be a different fault wearing this one's name). Counting
+       those as seen would make the field mean two things depending on the action. */
+    uint32_t seen;    /* values that matched the rule's shape, acted on or not */
+    uint32_t dropped; /* values this rule threw away, or mangled -- `_str` says which it was */
 } iotdata_node_drop_rule_t;
 
 static iotdata_node_drop_rule_t _iotdata_node_drop_rules[IOTDATA_NODE_DROP_RULES_MAX];
@@ -111,10 +142,14 @@ static inline bool iotdata_node_drop_armed(void) {
 }
 
 /* Add a rule. Returns its index, or -1 if the table is full or the request is nonsense. */
-static inline int iotdata_node_drop_add(const uint8_t dir, const uint8_t kind, const uint32_t id, const int32_t chunk, const uint8_t sel, const uint16_t n) {
+static inline int iotdata_node_drop_add(const uint8_t dir, const uint8_t kind, const uint32_t id, const int32_t chunk, const uint8_t sel, const uint16_t n, const uint8_t act) {
     if ((dir & (IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX)) == 0u)
         return -1;
     if (sel > IOTDATA_NODE_DROP_SEL_EVERY)
+        return -1;
+    /* THE ACTION IS STATED AND NOT DEFAULTED, for the same reason `any` must be typed at the door
+       below: a caller that has not said which fault it wants is a caller that has not decided. */
+    if (act > IOTDATA_NODE_DROP_ACT_CORRUPT)
         return -1;
     /* A COUNT OF ZERO IS REFUSED RATHER THAN READ AS "ALL", because every reading of it is a guess:
        `first 0` is nothing, `nth 0` is no frame, `every 0` is a division. A rule that cannot be
@@ -123,7 +158,7 @@ static inline int iotdata_node_drop_add(const uint8_t dir, const uint8_t kind, c
         return -1;
     for (unsigned i = 0; i < (unsigned)IOTDATA_NODE_DROP_RULES_MAX; i++)
         if (!_iotdata_node_drop_rules[i].armed) {
-            _iotdata_node_drop_rules[i] = (iotdata_node_drop_rule_t){ .armed = true, .dir = (uint8_t)(dir & (IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX)), .kind = kind, .id = id, .chunk = chunk, .sel = sel, .n = n };
+            _iotdata_node_drop_rules[i] = (iotdata_node_drop_rule_t){ .armed = true, .dir = (uint8_t)(dir & (IOTDATA_NODE_DROP_RX | IOTDATA_NODE_DROP_TX)), .kind = kind, .id = id, .chunk = chunk, .sel = sel, .act = act, .n = n };
             return (int)i;
         }
     return -1;
@@ -166,17 +201,21 @@ static inline bool _iotdata_node_drop_covers(const uint8_t kind, const uint8_t *
     return false;
 }
 
-/* SHOULD THIS CONTENT VALUE BE THROWN AWAY? `dir` is RX or TX, one of them, from the hook that is
- * asking. True means the caller must behave exactly as if the value had never existed.
+/* DOES A RULE OF THIS ACTION FIRE ON THIS VALUE -- the shared half of both hooks below. The aiming
+ * (direction, sub-kind, id, chunk) and the selector and the counting are identical whatever the
+ * rule then does to the value, and a second copy of all that would be a copy that drifts: see the
+ * note further down about why the vocabulary itself had to move down here for exactly that reason.
  *
  * `seen` IS BUMPED FOR EVERY MATCH AND `dropped` ONLY FOR THE ONES TAKEN, which is what makes `nth`
  * mean what it says: the selector counts MATCHES, not frames in general, so "the 2nd CHUNKS value
  * for this id" is a stable description of a moment however much other traffic is about.
  *
- * EVERY ARMED RULE IS CONSULTED EVEN AFTER ONE HAS MATCHED, so that `seen` is honest on all of them
- * -- a rule that was about to fire on the next frame should not be shown as never having seen this
- * one. The decision is the OR of them, and the loop does not stop early for that reason. */
-static inline bool iotdata_node_drop_should(const uint8_t dir, const uint8_t *const val, const size_t vlen) {
+ * EVERY ARMED RULE OF THE ASKED-FOR ACTION IS CONSULTED EVEN AFTER ONE HAS MATCHED, so that `seen`
+ * is honest on all of them -- a rule that was about to fire on the next frame should not be shown
+ * as never having seen this one. The decision is the OR of them, and the loop does not stop early
+ * for that reason. A rule of the OTHER action is skipped before it is counted, so the two walks
+ * cannot inflate each other's figures. */
+static inline bool _iotdata_node_drop_fires(const uint8_t dir, const uint8_t *const val, const size_t vlen, const uint8_t act) {
     if (val == NULL || vlen == 0u || !iotdata_node_drop_armed())
         return false;
     uint8_t kind = 0u, tag = 0u;
@@ -191,6 +230,8 @@ static inline bool iotdata_node_drop_should(const uint8_t dir, const uint8_t *co
         if (r->kind != (uint8_t)IOTDATA_NODE_DROP_KIND_ANY && r->kind != kind)
             continue;
         if (r->id != 0u && r->id != id)
+            continue;
+        if (r->act != act)
             continue;
         if (!_iotdata_node_drop_covers(kind, val, vlen, r->chunk))
             continue;
@@ -216,6 +257,47 @@ static inline bool iotdata_node_drop_should(const uint8_t dir, const uint8_t *co
     return drop;
 }
 
+/* SHOULD THIS CONTENT VALUE BE THROWN AWAY? `dir` is RX or TX, one of them, from the hook that is
+   asking. True means the caller must behave exactly as if the value had never existed -- and that
+   sentence is why this stayed a bool with one meaning when CORRUPT arrived: every caller in the
+   fleet reads it as "stop here", and widening it into a three-way verdict would have made each of
+   those call sites quietly wrong in the new case rather than loudly. */
+static inline bool iotdata_node_drop_should(const uint8_t dir, const uint8_t *const val, const size_t vlen) {
+    return _iotdata_node_drop_fires(dir, val, vlen, (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD);
+}
+
+/* MANGLE THIS CONTENT VALUE IN PLACE, so that it arrives whole, parses, assembles, and fails its
+ * checksum at commit. True means a byte was changed; the caller then sends or accepts the value
+ * EXACTLY AS IT WOULD HAVE, which is the entire point -- the fault under test is one that no
+ * counter and no log line on the path can see, and an instrument that announced itself in the data
+ * path would not be staging it.
+ *
+ * THE LAST BYTE, AND IT IS A PAYLOAD BYTE BY CONSTRUCTION. `iotdata_content_chunks_valid()`
+ * requires a CHUNKS value to end exactly on a run boundary, and a run is a 3-byte descriptor
+ * followed by whole 32-byte chunks -- so the final byte of any valid CHUNKS value is content, never
+ * structure. The value therefore still decodes, still names the same chunks, and still lands on the
+ * requester's high-water mark: `skipped` stays 0, every counter stays healthy, and the only thing
+ * wrong with the object is the object.
+ *
+ * A HEADER-ONLY VALUE IS LEFT ALONE AND NOT COUNTED. There is nothing in it but the header, and
+ * mangling that would mis-route the value or change its id -- a different fault entirely, and one
+ * that would arrive wearing this one's name. The case is real rather than theoretical: an empty
+ * CHUNKS value is I.56's NAK.
+ *
+ * NOT `const`, OBVIOUSLY, AND THAT IS WHY THIS IS A TX-SIDE INSTRUMENT. A receiver is handed a
+ * pointer into a frame buffer it does not own; a holder is handed the answer it has just built in
+ * its own array. So the hook goes where the bytes are the caller's to change, which is also the
+ * more faithful staging: the requester stays wholly innocent, and the object it assembles is the
+ * object it was sent. */
+static inline bool iotdata_node_drop_corrupt(const uint8_t dir, uint8_t *const buf, const size_t len) {
+    if (buf == NULL || len <= (size_t)IOTDATA_CONTENT_HEADER_SIZE)
+        return false;
+    if (!_iotdata_node_drop_fires(dir, buf, len, (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT))
+        return false;
+    buf[len - 1u] ^= 0x01u;
+    return true;
+}
+
 /* ONE RULE AS A LINE, for the console. The counts are the reason this exists: a reader needs to see
    that a rule has FIRED and not merely that it is there. */
 static inline const char *iotdata_node_drop_str(char *const out, const size_t size, const unsigned i) {
@@ -232,6 +314,11 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
                              : (r->kind == IOTDATA_CONTENT_INVENTORY)         ? "inventory"
                                                                               : "?";
     const char *const sel = (r->sel == IOTDATA_NODE_DROP_SEL_NTH) ? "nth" : (r->sel == IOTDATA_NODE_DROP_SEL_EVERY) ? "every" : "first";
+    /* THE ACTION IS NAMED AND SO IS ITS COUNTER, because `dropped 3` under a corrupt rule would be
+       the one lie this module cannot afford: the whole value of a corruption test is that nothing
+       went missing, and a reader checking the premise must not be told that something did. */
+    const char *const act = (r->act == IOTDATA_NODE_DROP_ACT_CORRUPT) ? " corrupt" : "";
+    const char *const did = (r->act == IOTDATA_NODE_DROP_ACT_CORRUPT) ? "corrupted" : "dropped";
     /* PLAIN `snprintf` AND NOT THE PLATFORM'S `snprintf_inline`, which is the one dependency this
        header deliberately does not take: console_diagnostics.h can rely on an app having pulled
        that helper in first because an app is what includes it, but this module is also included by
@@ -245,8 +332,8 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
         (void)snprintf(chbuf, sizeof(chbuf), " chunk %" PRId32, r->chunk);
     else
         chbuf[0] = '\0';
-    (void)snprintf(out, size, "[%u] %s%s%s%s %s %s %u -- seen %" PRIu32 ", dropped %" PRIu32, i, ((r->dir & IOTDATA_NODE_DROP_RX) != 0u) ? "rx" : "", ((r->dir & IOTDATA_NODE_DROP_TX) != 0u) ? "tx" : "", idbuf, chbuf, kind, sel,
-                   (unsigned)r->n, r->seen, r->dropped);
+    (void)snprintf(out, size, "[%u] %s%s%s%s %s%s %s %u -- seen %" PRIu32 ", %s %" PRIu32, i, ((r->dir & IOTDATA_NODE_DROP_RX) != 0u) ? "rx" : "", ((r->dir & IOTDATA_NODE_DROP_TX) != 0u) ? "tx" : "", idbuf, chbuf, kind, act, sel,
+                   (unsigned)r->n, r->seen, did, r->dropped);
     return out;
 }
 
@@ -278,7 +365,7 @@ static inline const char *iotdata_node_drop_str(char *const out, const size_t si
 
 /* THE USAGE STRING, EXPORTED, because both doors show it and a help text that is copied is a help
    text that lies about one of them. */
-#define IOTDATA_NODE_DROP_HELP "[<rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [first|nth|every <n>] | clear]"
+#define IOTDATA_NODE_DROP_HELP "[<rx|tx|txrx> <manifest|ranges|chunks|inventory|any> [<id>] [chunk <n>] [corrupt] [first|nth|every <n>] | clear]"
 
 typedef void (*iotdata_node_drop_say_fn)(const char *line);
 
@@ -348,8 +435,17 @@ static inline void iotdata_node_drop_command(const int argc, char **const argv, 
     uint32_t id = 0u;
     int32_t chunk = IOTDATA_NODE_DROP_CHUNK_ANY;
     uint8_t sel = (uint8_t)IOTDATA_NODE_DROP_SEL_FIRST;
+    uint8_t act = (uint8_t)IOTDATA_NODE_DROP_ACT_DISCARD;
     unsigned long n = 1u;
     for (int i = 2; i < argc; i++) {
+        /* `corrupt` TAKES NO NUMBER, which is why it is tested before the branch that refuses a
+           keyword with nothing after it -- and it must be a keyword at all, or it would fall
+           through to the bare-word branch and be refused as not-hex, which is the 2026-12-12 bug
+           in its mirror image: there a word became an id, here a word would become an error. */
+        if (strcmp(argv[i], "corrupt") == 0) {
+            act = (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT;
+            continue;
+        }
         const bool is_chunk = (strcmp(argv[i], "chunk") == 0);
         const bool is_first = (strcmp(argv[i], "first") == 0);
         const bool is_nth = (strcmp(argv[i], "nth") == 0);
@@ -401,7 +497,7 @@ static inline void iotdata_node_drop_command(const int argc, char **const argv, 
         say("diag drop: the count is 1..65535 -- a count of zero is a rule that cannot fire");
         return;
     }
-    const int at = iotdata_node_drop_add(dir, kind, id, chunk, sel, (uint16_t)n);
+    const int at = iotdata_node_drop_add(dir, kind, id, chunk, sel, (uint16_t)n, act);
     if (at < 0) {
         (void)snprintf(line, sizeof(line), "diag drop: REFUSED -- the table holds %u and they are all armed (diag drop clear)", (unsigned)IOTDATA_NODE_DROP_RULES_MAX);
         say(line);
@@ -409,8 +505,14 @@ static inline void iotdata_node_drop_command(const int argc, char **const argv, 
     }
     say(iotdata_node_drop_str(line, sizeof(line), (unsigned)at));
     /* SAID OUT LOUD, because this is the one verb that makes a healthy node look broken. Somebody
-       debugging a transfer that will not finish needs the reason to be in the scrollback. */
-    say("diag drop: ARMED -- this node will now discard content it did receive. Not persisted: a reboot or `diag drop clear` ends it");
+       debugging a transfer that will not finish needs the reason to be in the scrollback -- and the
+       TWO FAULTS NEED DIFFERENT SENTENCES, because they present nothing alike: a discard looks like
+       a radio problem and a corruption looks like a storage problem, and the wrong sentence sends a
+       reader to the wrong half of the system. */
+    if (act == (uint8_t)IOTDATA_NODE_DROP_ACT_CORRUPT)
+        say("diag drop: ARMED TO CORRUPT -- content will arrive whole, assemble, and FAIL ITS CHECKSUM at commit. Nothing is lost and no counter will say so. Not persisted: a reboot or `diag drop clear` ends it");
+    else
+        say("diag drop: ARMED -- this node will now discard content it did receive. Not persisted: a reboot or `diag drop clear` ends it");
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
